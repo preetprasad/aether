@@ -1,8 +1,8 @@
 use aether_core::{decrypt_message, encrypt_message};
-use aether_peer::{listen, read_json, send_direct, Profile};
-use anyhow::Result;
+use aether_peer::{listen, read_json, run_device, send_direct, Profile};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Parser)]
 #[command(name = "aether-cli", about = "Aether: local-first encrypted direct-peer messenger MVP")]
@@ -26,11 +26,28 @@ enum Command {
         #[arg(long)] text: String,
         #[arg(long)] peer: Option<String>,
     },
-    /// Retry all queued ciphertext directly to the recipient's listening device.
+    /// Pin an explicit direct IP:port route on THIS device (no directory server).
+    SetPeer {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] to: String,
+        #[arg(long)] address: String,
+    },
+    /// Show a locally stored route for a pinned contact.
+    Peer {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] to: String,
+    },
+    /// Manually retry queued ciphertext; uses saved route unless --peer overrides.
     Flush {
         #[arg(long)] dir: PathBuf,
         #[arg(long)] to: String,
-        #[arg(long)] peer: String,
+        #[arg(long)] peer: Option<String>,
+    },
+    /// Start both the recipient listener and automatic outgoing retry worker.
+    Run {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7878")] bind: String,
+        #[arg(long, default_value_t = 500)] poll_ms: u64,
     },
     /// Accept and persist direct P2P messages, without a centralized relay.
     Listen {
@@ -91,9 +108,35 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Command::SetPeer { dir, to, address } => {
+            let profile = Profile::load(&dir)?;
+            profile.contact(&to)?; // only persist routes for a pinned identity
+            profile.store()?.set_peer_endpoint(&to, &address)?;
+            println!("Saved direct route to {to}: {address} on this device only.");
+            println!("Note: the route is not cryptographic identity verification.");
+        }
+        Command::Peer { dir, to } => {
+            let profile = Profile::load(&dir)?;
+            profile.contact(&to)?;
+            match profile.store()?.peer_endpoint(&to)? {
+                Some(address) => println!("Saved direct route for {to}: {address}"),
+                None => println!("No direct route stored for {to}. Use set-peer."),
+            }
+        }
+        Command::Run { dir, bind, poll_ms } => {
+            let profile = Profile::load(&dir)?;
+            println!("Local-first daemon: no central connection or central message storage.");
+            println!("Polling local outbox every {poll_ms} ms. Press Ctrl+C to stop.");
+            run_device(profile, &bind, Duration::from_millis(poll_ms)).await?;
+        }
         Command::Flush { dir, to, peer } => {
             let profile = Profile::load(&dir)?;
             let recipient = profile.contact(&to)?;
+            let peer = match peer {
+                Some(address) => address,
+                None => profile.store()?.peer_endpoint(&to)?
+                    .context("no stored peer endpoint; use set-peer or --peer IP:port")?,
+            };
             let pending = profile.store()?.queued_for(&to)?;
             if pending.is_empty() { println!("No locally queued messages for this peer."); return Ok(()); }
             let mut delivered = 0;

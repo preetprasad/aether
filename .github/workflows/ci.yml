@@ -16,3 +16,5 @@ jobs:
         run: cargo test --workspace --all-targets
       - name: Check Clippy
         run: cargo clippy --workspace --all-targets
+      - name: Automatic offline-to-online P2P demo
+        run: timeout 50s bash examples/two-peer-demo.sh

@@ -1,148 +1,169 @@
-# Aether v0.2 — Direct peer-to-peer messaging with device-local SQLite
+# Aether MVP 0.3 — automatic, local-first, direct-P2P messaging in Rust
 
-**Research prototype, not production-secure.** This version removes the relay and its offline mailbox entirely. Messages are persisted **only on Alice's or Bob's own device**, never on a central server.
+> **Prototype, not production secure.** No central relay, central message server, central accounts, or cloud database exists in this project. Message history and durable retry state live solely in each user's **own SQLite database**.
+>
+> **Build verification:** This source was created in an environment without `rustc` / Cargo or online crate downloads. The included tests and demo have **not** been executed here. Run the commands below on a machine with a Rust toolchain.
 
-## What is working in source (awaiting local compile/test verification)
+## New in v0.3
 
-- Portable Rust cryptographic envelope and signed public identity cards (`aether-core`).
-- SQLite-only-on-device encrypted-envelope outbox and inbox (`aether-storage`).
-- Direct TCP sender / recipient-hosted TCP listener; signed delivery receipt (`aether-peer`).
-- CLI for creating identities, adding contacts, queueing, retrying, and reading (`aether-cli`).
-- Rust unit tests for encryption, tampering, persistence, signed receipts, and peer delivery/dedup.
+- `aether-cli set-peer`: save the recipient's explicit `IP:port` locally, only after pinning their contact card.
+- `aether-cli run`: on-device TCP listener **and** background local-outbox sender in the same process.
+- A periodic worker automatically retries queued ciphertext whenever a recipient becomes reachable. No manual `flush` is required.
+- SQLite persists routes, retry attempts, and next-attempt deadlines across process restarts. Migrates existing MVP 0.2 SQLite data without deleting messages.
+- Capped exponential backoff (1s, 2s, 4s … up to 60s plus deterministic jitter), bounded delivery batches, and network timeouts.
+- Changing the saved route immediately wakes a pending message. Every retransmission reuses the **original ciphertext and message ID**, preventing unnecessary encryption/nonce churn.
+- A recipient durably stores authenticated ciphertext **before** returning a signed delivery acknowledgement. Duplicate ciphertext is idempotent.
 
-**Known limitations:** Rust toolchain was unavailable in the authoring environment; compilation and tests have not been confirmed. Identity private keys in `identity.json` are unencrypted; the SQLite database stores only encrypted message envelopes, but metadata and unencrypted identities remain sensitive. This is not Signal Protocol, has no ratchet or post-compromise security, no automated IP discovery, no NAT traversal, no background retry, no local DB encryption and no multi-device synchronization. No independent security audit has been conducted.
+## Current message path
 
-## Why no relay?
-
-```
-Alice's Mac/PC                                      Bob's Mac/PC
-┌───────────────────────┐                          ┌─────────────────────┐
-│ encrypted outbox      │                          │ direct TCP listener │
-│ messages.sqlite3      │ -- encrypted envelope -> │ decrypt + validate  │
-│ identity.json         │ <- signed receipt ------ │ messages.sqlite3    │
-└───────────────────────┘                          └─────────────────────┘
-
-No central server exists. Bob must be reachable for transfer. If offline,
-Alice keeps the message locally until another connection attempt succeeds.
-```
-
-The recipient listener is a server process on **Bob's own device**, not a centrally hosted relay or cloud service. Later, encrypted store-and-forward via *user-owned* nearby devices or gateways may be considered, but never via mandatory central message storage.
-
-## Project layout
-
-```
-aether-direct-mvp/
-├── Cargo.toml
-├── crates/
-│   ├── aether-core/     # identity, encryption, signed receipts, protocol formats
-│   ├── aether-storage/  # local SQLite outbox/inbox (ciphertext only)
-│   ├── aether-peer/     # direct TCP transport, pinned contacts, listener
-│   └── aether-cli/      # terminal application
-├── examples/
-│   └── two-peer-demo.sh
-├── docs/
-│   ├── BLUEPRINT.md
-│   └── SECURITY.md
-└── .github/workflows/ci.yml
+```text
+ Alice's device                                       Bob's device
+ ┌───────────────────────────────┐                   ┌─────────────────────────┐
+ │ CLI / future desktop UI       │                   │ Direct TCP listener     │
+ │  encrypt once                  │                   │  decrypt/authenticate   │
+ │  SQLite encrypted outbox       │--- ciphertext --> │  SQLite encrypted inbox │
+ │  retry worker + route table    │<-- signed ACK --- │  sign delivery receipt  │
+ └───────────────────────────────┘                   └─────────────────────────┘
+          ▲                                                     ▲
+          └──────── both user-controlled devices ───────────────┘
+             No central message store; no central relay.
 ```
 
-## macOS / Windows / Linux installation
+If Alice is offline, messages stay in her local outbox. If Bob is offline, Alice retries with backoff. **Alice and Bob must have a communication opportunity** for delivery; this release does not magically deliver messages worldwide without a reachable network path.
 
-Install Rust stable from <https://rustup.rs/>. Cargo will require internet access once to fetch dependencies. On macOS/Linux, install a C compiler if needed for bundled SQLite (`xcode-select --install` on macOS).
+## Requirements
 
-```bash
-cargo fmt --all -- --check
+- Rust stable, Cargo (`https://rustup.rs/`)
+- macOS/Linux/Windows with a C toolchain for bundled SQLite (`xcode-select --install` on macOS)
+- For the demo script, Bash and Python 3. Windows users can run equivalent commands manually.
+- For LAN messaging, each device must be reachable by TCP with a deliberately chosen open port. **Do not expose this experimental listener directly to the public internet.**
+
+## Build / test
+
+```sh
+cargo fmt --all
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets
 cargo run -p aether-cli -- --help
 ```
 
-### Run the local demo (macOS/Linux)
+## One-command demonstration — automatic retry
 
-```bash
+```sh
 bash examples/two-peer-demo.sh
 ```
 
-The demo creates disposable Alice/Bob identities, exchanges public cards, has Alice queue a message **while Bob isn't listening**, starts Bob's listener, then flushes Alice's outbox directly to Bob. No relay is used. The demo automatically trusts cards for convenience; never do this with real peers without independent fingerprint verification.
+This creates two disposable profiles, pins contact cards, queues Alice's message while Bob is offline, runs Alice's background worker, starts Bob later, then checks that **Alice delivers automatically without executing `flush`**. No cloud services, central message storage or central accounts are used. The demo auto-imports self-signed cards for convenience; in real life, always verify fingerprints over an independent trusted channel.
 
-### Manual usage (two separate computers on the same LAN)
+## Two computers on the same LAN (manual setup)
 
-Replace paths and addresses with each device's actual values; exchange public contact cards *out of band*.
+Each user runs the CLI **on their own device**. Example paths below are placeholders.
 
-On Alice's computer:
+**Bob**, on his PC:
 
-```bash
-cargo run -p aether-cli -- init --dir ./alice
-cargo run -p aether-cli -- card --dir ./alice --output ./alice-card.json
-```
-
-On Bob's computer:
-
-```bash
+```sh
 cargo run -p aether-cli -- init --dir ./bob
 cargo run -p aether-cli -- card --dir ./bob --output ./bob-card.json
 ```
 
-Exchange `alice-card.json` and `bob-card.json` securely and **verify the correct identity fingerprints independently**. Then:
+**Alice**, on her PC:
 
-```bash
-# Alice's device, with Bob's public card copied onto it:
+```sh
+cargo run -p aether-cli -- init --dir ./alice
+cargo run -p aether-cli -- card --dir ./alice --output ./alice-card.json
+```
+
+Exchange only the two **public** `*-card.json` files and verify each contact's fingerprint through an independent channel. Never exchange `identity.json` or the SQLite database.
+
+```sh
+# Alice's PC, with Bob's public card copied over:
 cargo run -p aether-cli -- add-contact --dir ./alice --file ./bob-card.json
 
-# Bob's device, with Alice's public card copied onto it:
+# Bob's PC, with Alice's public card copied over:
 cargo run -p aether-cli -- add-contact --dir ./bob --file ./alice-card.json
 ```
 
-Bob runs a listener on his computer (this is NOT a cloud server):
+Bob enables the listener (replace `0.0.0.0` with a specific LAN interface if possible):
 
-```bash
-cargo run -p aether-cli -- listen --dir ./bob --bind 0.0.0.0:7878
+```sh
+cargo run -p aether-cli -- run --dir ./bob --bind 0.0.0.0:7878 --poll-ms 500
 ```
 
-Alice queues a message for Bob using the `id` in `bob-card.json`:
+Alice uses the **ID from Bob's public card** and his **real LAN IP**:
 
-```bash
+```sh
+cargo run -p aether-cli -- set-peer --dir ./alice \
+  --to <BOB_CARD_ID> --address 192.168.1.40:7878
+```
+
+Alice starts the device daemon in a second terminal:
+
+```sh
+cargo run -p aether-cli -- run --dir ./alice --bind 127.0.0.1:7879
+```
+
+Alice queues messages in the first terminal. The already-running daemon detects new SQLite rows automatically:
+
+```sh
 cargo run -p aether-cli -- send --dir ./alice \
-  --to <BOB_ID> --text 'Hello directly, Bob.'
-```
-
-Alice attempts a direct connection over the LAN (replace `192.168.1.40` with Bob's actual IP):
-
-```bash
-cargo run -p aether-cli -- flush --dir ./alice \
-  --to <BOB_ID> --peer 192.168.1.40:7878
-```
-
-Bob checks his own local inbox:
-
-```bash
-cargo run -p aether-cli -- inbox --dir ./bob
-```
-
-Both can inspect local counts:
-
-```bash
+  --to <BOB_CARD_ID> --text 'Hello Bob, directly!'
 cargo run -p aether-cli -- status --dir ./alice
 ```
 
-You can also use `send ... --peer 192.168.1.40:7878` to queue and immediately attempt delivery. If the peer is unavailable or the receipt cannot be verified, the encrypted message stays on **Alice's** device until `flush` succeeds.
+Bob inspects his own local inbox:
 
-For two machines, allow inbound TCP on Bob's firewall and ensure the chosen host address is reachable. TCP across the public internet may require NAT traversal or explicit port forwarding; this MVP does not provide either. **Do not expose this experimental unaudited listener directly to the public internet.**
+```sh
+cargo run -p aether-cli -- inbox --dir ./bob
+```
 
-## Deliverability guarantees
+A failed send stays `queued` until the recipient device returns a verified signed ACK. `delivered` means accepted durably by the recipient device, **not** that the person has read it.
 
-- `queued`: encrypted envelope committed on sender device; *not delivered*.
-- `delivered`: recipient authenticated/decrypted, committed encrypted envelope locally, and returned a verifiable signed receipt. Does **not** mean read by a person.
-- ACK loss: sender may retry identical ciphertext; recipient deduplicates by message ID, while returning another valid receipt.
-- No central offline queue means both peers need a communication opportunity for eventual delivery.
+### All CLI commands
 
-## Key design invariants
+```text
+init        Create a private local identity + SQLite database
+card        Export public signed contact card
+add-contact Import and pin a verified public contact card
+set-peer    Save a direct IP:port route locally for a pinned contact
+peer        Display a saved local route
+send        Encrypt once and persist to the local outbox
+run         On-device listener + periodic automatic outgoing retries
+listen      Recipient listener only (original MVP 0.2 command)
+flush       Manual outbox delivery (optional --peer override)
+inbox       Decrypt locally for console display
+status      Count local queued / delivered / received envelopes
+```
 
-1. Zero central message storage, even ciphertext. No central relay binary in this workspace.
-2. All persisted messages are encrypted envelopes stored on users' devices.
-3. Identity and E2EE logic never depend on TCP or the CLI UI.
-4. Envelopes are encrypted **once**, before queueing; retries reuse the *same envelope and message ID*.
-5. Only an ACK signed by the intended recipient can move the sender's queued status to delivered.
-6. Recipients persist before acknowledging and reject unknown/unpinned senders.
+## Architecture and release sequence
 
-See `docs/BLUEPRINT.md` for the future transport-agnostic design and `docs/SECURITY.md` for security limitations.
+```text
+aether-autodelivery-mvp/
+├── crates/
+│   ├── aether-core/     # versioned protocol, identity cards, envelope E2EE, signed ACKs
+│   ├── aether-storage/  # on-device SQLite, schema migration, routes, retries, dedup
+│   ├── aether-peer/     # direct TCP listener, sender, retry worker, full-duplex daemon
+│   └── aether-cli/      # portable command-line frontend
+├── docs/
+│   ├── BLUEPRINT.md
+│   ├── SECURITY.md
+│   └── ZERO_CENTRAL_STORAGE.md
+├── examples/
+│   └── two-peer-demo.sh
+└── .github/workflows/ci.yml
+```
+
+| Milestone | Description | State |
+|---|---|---|
+| MVP 0.2 | Direct authenticated/encrypted TCP + local SQLite + signed ACK | Source included |
+| **MVP 0.3** | **Automatic retry, persisted routes/backoff, integrated device daemon** | **Source implemented; compile/test pending** |
+| MVP 0.4 | Transport interface, multiple local transport adapters and failover tests | Planned |
+| MVP 0.5 | Secure key storage, reviewed E2EE session ratchet, key rotation | Planned |
+| MVP 0.6 | Desktop GUI, richer discovery and usability | Planned |
+| MVP 0.7 | Android and iOS adapters, local radios where platform permits | Planned |
+
+## Known security and functionality limitations
+
+**Do not rely on this for sensitive communication yet.** Raw private keys are saved **unencrypted** in device-local `identity.json`. The local SQLite database contains plaintext **metadata** (sender/recipient fingerprints, timestamps, status, configured addresses) and encrypted message envelopes; it does not contain the message body as plaintext. It is **not a database-encrypted implementation**. There is no Double Ratchet, PQXDH, forward secrecy against later compromise of the recipient's static key, NAT traversal, mobile background execution, automatic IP discovery, multi-device sync, DoS-resistant authentication handshake, or independent audit.
+
+See [SECURITY.md](docs/SECURITY.md), [BLUEPRINT.md](docs/BLUEPRINT.md), and [ZERO_CENTRAL_STORAGE.md](docs/ZERO_CENTRAL_STORAGE.md).

@@ -1,9 +1,9 @@
-//! SQLite persistence on each end-user device. There is NO central database.
-//! Only encrypted envelopes are stored, never message plaintext.
+//! Per-device SQLite persistence. NO central service or server database.
+//! Only encrypted envelopes enter message rows; keys remain in the local profile.
 use aether_core::Envelope;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::{fs, fs::OpenOptions, path::Path, time::Duration};
+use std::{fs, fs::OpenOptions, net::SocketAddr, path::Path, time::Duration};
 
 pub struct LocalStore {
     db: Connection,
@@ -16,8 +16,30 @@ pub struct Counts {
     pub received: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct DueDelivery {
+    pub envelope: Envelope,
+    pub address: String,
+    pub previous_attempts: u32,
+}
+
+const MAX_BACKOFF_MS: u64 = 60_000;
+const INITIAL_BACKOFF_MS: u64 = 1_000;
+
+/// 1s, 2s, 4s, ..., capped at 60s with up to 20% deterministic jitter.
+/// The same message gets consistent jitter across device restarts.
+pub fn retry_delay_ms(failed_attempts: u32, message_id: &str) -> u64 {
+    let exponent = failed_attempts.saturating_sub(1).min(16);
+    let base = INITIAL_BACKOFF_MS.saturating_mul(1u64 << exponent).min(MAX_BACKOFF_MS);
+    // Deterministic, non-cryptographic desynchronization; not used in security decisions.
+    let hash = message_id.bytes().fold(0xcbf29ce484222325u64, |n, b| {
+        (n ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    base.saturating_add(hash % (base / 5 + 1))
+}
+
 impl LocalStore {
-    /// `profile_dir` must be a private, user-controlled local directory.
+    /// Only use a profile directory controlled by this device's user.
     pub fn open(profile_dir: &Path) -> Result<Self> {
         fs::create_dir_all(profile_dir)?;
         let db_path = profile_dir.join("messages.sqlite3");
@@ -28,8 +50,6 @@ impl LocalStore {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            // A zero-length SQLite file is a valid initial database.
-            // Another process creating it between exists() and open() is fine.
             match opts.open(&db_path) {
                 Ok(_) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
@@ -47,15 +67,40 @@ impl LocalStore {
                  peer_id TEXT NOT NULL,
                  envelope_json TEXT NOT NULL,
                  status TEXT NOT NULL CHECK(status IN ('queued', 'delivered', 'received')),
-                 sent_at_ms INTEGER NOT NULL
+                 sent_at_ms INTEGER NOT NULL,
+                 attempt_count INTEGER NOT NULL DEFAULT 0,
+                 next_attempt_ms INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS peer_endpoints (
+                 peer_id TEXT PRIMARY KEY,
+                 address TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS outgoing_queue
                ON envelopes(direction, status, peer_id, sent_at_ms);"
         )?;
+        // Idempotent migrations for existing MVP 0.2 device databases.
+        // Never delete/rewrite previous messages during migration.
+        for (column, definition) in [
+            ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("next_attempt_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let names = {
+                let mut stmt = db.prepare("PRAGMA table_info(envelopes)")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if !names.iter().any(|name| name == column) {
+                db.execute_batch(&format!("ALTER TABLE envelopes ADD COLUMN {column} {definition}"))?;
+            }
+        }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS due_outgoing
+              ON envelopes(direction, status, next_attempt_ms, sent_at_ms);"
+        )?;
         Ok(Self { db })
     }
 
-    /// Save ciphertext BEFORE a delivery attempt, so crashes cannot silently lose it.
+    /// Save ciphertext BEFORE attempting network I/O.
     pub fn queue_outgoing(&self, envelope: &Envelope) -> Result<()> {
         aether_core::protocol::validate_envelope(envelope)?;
         self.db.execute(
@@ -66,13 +111,10 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Called ONLY after authenticating and decrypting with a pinned sender key.
-    /// Idempotent retries do not create duplicate incoming messages.
-    /// Conflicting bytes with an existing message ID are rejected.
+    /// Called only AFTER decrypting and authenticating using a pinned contact.
+    /// Duplicate deliveries are acknowledged without storing a second copy.
     pub fn accept_incoming(&self, envelope: &Envelope) -> Result<bool> {
         let serialized = serde_json::to_string(envelope)?;
-        // Atomic INSERT OR IGNORE avoids a race when two connections retry
-        // the same message concurrently. Check the stored bytes on conflicts.
         let inserted = self.db.execute(
             "INSERT OR IGNORE INTO envelopes(message_id,direction,peer_id,envelope_json,status,sent_at_ms)
              VALUES (?1,'in',?2,?3,'received',?4)",
@@ -101,14 +143,102 @@ impl LocalStore {
         Ok(result)
     }
 
-    /// Must be invoked only after verifying the signed recipient receipt.
-    pub fn mark_delivered(&self, envelope: &Envelope) -> Result<()> {
+    /// This is a LOCAL address book, not a rendezvous/directory server.
+    /// MVP 0.3 intentionally only accepts explicit IP:port; DNS discovery is future work.
+    pub fn set_peer_endpoint(&self, peer_id: &str, address: &str) -> Result<()> {
+        validate_peer_id(peer_id)?;
+        let socket: SocketAddr = address.parse().context("endpoint must be IP:port (or [IPv6]:port)")?;
+        if socket.port() == 0 { bail!("endpoint port cannot be zero"); }
+        self.db.execute(
+            "INSERT INTO peer_endpoints(peer_id,address) VALUES (?1,?2)
+             ON CONFLICT(peer_id) DO UPDATE SET address=excluded.address",
+            params![peer_id, socket.to_string()],
+        )?;
+        // Route changes should cause an immediate retry, even during backoff.
+        self.db.execute(
+            "UPDATE envelopes SET next_attempt_ms=0
+             WHERE peer_id=?1 AND direction='out' AND status='queued'",
+            params![peer_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn peer_endpoint(&self, peer_id: &str) -> Result<Option<String>> {
+        validate_peer_id(peer_id)?;
+        self.db.query_row(
+            "SELECT address FROM peer_endpoints WHERE peer_id=?1",
+            params![peer_id], |row| row.get(0),
+        ).optional().map_err(Into::into)
+    }
+
+    /// List up to `limit` queued envelopes with a configured address whose
+    /// persisted retry deadlines have elapsed.
+    pub fn due_outgoing(&self, now_ms: u64, limit: usize) -> Result<Vec<DueDelivery>> {
+        let mut stmt = self.db.prepare(
+            "SELECT e.envelope_json, p.address, e.attempt_count
+             FROM envelopes e JOIN peer_endpoints p ON p.peer_id=e.peer_id
+             WHERE e.direction='out' AND e.status='queued' AND e.next_attempt_ms <= ?1
+             ORDER BY e.next_attempt_ms, e.sent_at_ms, e.message_id LIMIT ?2"
+        )?;
+        let limit = i64::try_from(limit.min(256))?;
+        let now = i64::try_from(now_ms)?;
+        let rows = stmt.query_map(params![now, limit], |row| {
+            let json: String = row.get(0)?;
+            let addr: String = row.get(1)?;
+            let attempts: i64 = row.get(2)?;
+            Ok((json, addr, attempts))
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            let (json, address, attempts) = row?;
+            items.push(DueDelivery {
+                envelope: serde_json::from_str(&json)?,
+                address,
+                previous_attempts: u32::try_from(attempts)?,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Schedule a retry using device-local, durable metadata. If the envelope
+    /// was already delivered, don't bring it back into the retry queue.
+    /// Compare-and-swap attempt count avoids clobbering a concurrent worker.
+    pub fn record_failed_attempt(&self, e: &Envelope, now_ms: u64) -> Result<Option<u64>> {
+        let previous: Option<i64> = self.db.query_row(
+            "SELECT attempt_count FROM envelopes
+             WHERE message_id=?1 AND peer_id=?2 AND direction='out' AND status='queued'",
+            params![e.message_id, e.to], |row| row.get(0),
+        ).optional()?;
+        let Some(previous) = previous else { return Ok(None); };
+        let attempts = previous.saturating_add(1).min(1_000_000);
+        let next = now_ms.saturating_add(retry_delay_ms(u32::try_from(attempts)?, &e.message_id));
+        let changed = self.db.execute(
+            "UPDATE envelopes SET attempt_count=?1, next_attempt_ms=?2
+             WHERE message_id=?3 AND peer_id=?4 AND direction='out'
+               AND status='queued' AND attempt_count=?5",
+            params![attempts, i64::try_from(next)?, e.message_id, e.to, previous],
+        )?;
+        Ok(if changed == 1 { Some(next) } else { None })
+    }
+
+    /// Must be invoked only AFTER the caller verifies the recipient-signed ACK.
+    pub fn mark_delivered(&self, e: &Envelope) -> Result<()> {
         let n = self.db.execute(
             "UPDATE envelopes SET status='delivered'
-             WHERE message_id=?1 AND peer_id=?2 AND direction='out' AND status='queued'",
-            params![envelope.message_id, envelope.to],
+             WHERE message_id=?1 AND peer_id=?2 AND direction='out'
+               AND status='queued' AND envelope_json=?3",
+            params![e.message_id, e.to, serde_json::to_string(e)?],
         )?;
-        if n != 1 { bail!("outgoing message was not queued; cannot mark delivered"); }
+        if n == 1 { return Ok(()); }
+        // Multiple concurrent authenticated retries may receive valid receipts.
+        let state: Option<String> = self.db.query_row(
+            "SELECT status FROM envelopes
+             WHERE message_id=?1 AND peer_id=?2 AND direction='out' AND envelope_json=?3",
+            params![e.message_id, e.to, serde_json::to_string(e)?], |row| row.get(0),
+        ).optional()?;
+        if state.as_deref() != Some("delivered") {
+            bail!("outgoing message missing or not queued; cannot mark delivered");
+        }
         Ok(())
     }
 
@@ -136,6 +266,13 @@ impl LocalStore {
             received: count("in", "received")?,
         })
     }
+}
+
+fn validate_peer_id(id: &str) -> Result<()> {
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        bail!("peer ID must be exactly 64 hexadecimal characters");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -177,5 +314,71 @@ mod tests {
         conflict.ciphertext.push_str("00");
         assert!(store.accept_incoming(&conflict).is_err());
         assert_eq!(store.inbox().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn due_time_and_route_persist_after_restart() {
+        let temp = tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "offline").unwrap();
+        let peer_id = bob.contact_card().unwrap().id;
+        {
+            let store = LocalStore::open(temp.path()).unwrap();
+            store.queue_outgoing(&e).unwrap();
+            assert!(store.due_outgoing(10_000, 16).unwrap().is_empty()); // no route
+            assert!(store.set_peer_endpoint(&peer_id, "not-a-host").is_err());
+            store.set_peer_endpoint(&peer_id, "127.0.0.1:7878").unwrap();
+            assert_eq!(store.due_outgoing(10_000, 16).unwrap().len(), 1);
+            let next = store.record_failed_attempt(&e, 10_000).unwrap().unwrap();
+            assert!(next >= 11_000 && next <= 11_200);
+            assert!(store.due_outgoing(10_000, 16).unwrap().is_empty());
+        }
+        let store = LocalStore::open(temp.path()).unwrap();
+        assert_eq!(store.peer_endpoint(&peer_id).unwrap(), Some("127.0.0.1:7878".into()));
+        assert!(store.due_outgoing(10_999, 16).unwrap().is_empty());
+        assert_eq!(store.due_outgoing(11_201, 16).unwrap().len(), 1);
+        store.mark_delivered(&e).unwrap();
+        assert!(store.record_failed_attempt(&e, 20_000).unwrap().is_none());
+        assert!(store.due_outgoing(100_000, 16).unwrap().is_empty());
+    }
+
+    #[test]
+    fn route_change_wakes_waiting_messages_without_changing_identity() {
+        let temp = tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let peer = bob.contact_card().unwrap().id;
+        let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello").unwrap();
+        let store = LocalStore::open(temp.path()).unwrap();
+        store.queue_outgoing(&e).unwrap();
+        store.set_peer_endpoint(&peer, "127.0.0.1:9998").unwrap();
+        store.record_failed_attempt(&e, 1_000_000).unwrap();
+        assert!(store.due_outgoing(1_000_000, 4).unwrap().is_empty());
+        store.set_peer_endpoint(&peer, "127.0.0.1:9999").unwrap();
+        let now_due = store.due_outgoing(1_000_000, 4).unwrap();
+        assert_eq!(now_due.len(), 1);
+        assert_eq!(now_due[0].address, "127.0.0.1:9999");
+    }
+
+    #[test]
+    fn migrates_v02_without_losing_encrypted_outbox() {
+        let temp = tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "keep me").unwrap();
+        {
+            let db = Connection::open(temp.path().join("messages.sqlite3")).unwrap();
+            db.execute_batch("CREATE TABLE envelopes (
+                message_id TEXT PRIMARY KEY, direction TEXT NOT NULL, peer_id TEXT NOT NULL,
+                envelope_json TEXT NOT NULL, status TEXT NOT NULL, sent_at_ms INTEGER NOT NULL
+            );").unwrap();
+            db.execute("INSERT INTO envelopes VALUES (?1, 'out', ?2, ?3, 'queued', ?4)",
+                params![e.message_id, e.to, serde_json::to_string(&e).unwrap(), e.sent_at_ms]).unwrap();
+        }
+        let store = LocalStore::open(temp.path()).unwrap();
+        assert_eq!(store.queued_for(&e.to).unwrap(), vec![e.clone()]);
+        store.set_peer_endpoint(&e.to, "127.0.0.1:1234").unwrap();
+        assert_eq!(store.due_outgoing(u64::MAX / 4, 3).unwrap().len(), 1);
     }
 }

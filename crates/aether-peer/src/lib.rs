@@ -8,11 +8,13 @@ use aether_storage::LocalStore;
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
-use std::{fs, fs::OpenOptions, io::Write, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{fs, fs::OpenOptions, io::Write, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{net::{TcpListener, TcpStream}, sync::Semaphore, time::timeout};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_DELIVERIES_PER_PASS: usize = 16;
 const MAX_CONNECTIONS: usize = 32;
 type FramedTcp = Framed<TcpStream, LengthDelimitedCodec>;
 
@@ -122,7 +124,7 @@ async fn receive_frame(stream: &mut FramedTcp) -> Result<PeerFrame> {
 /// On error the caller MUST leave the message in the local outbox.
 pub async fn send_direct(address: &str, envelope: &Envelope, recipient: &ContactCard) -> Result<()> {
     if envelope.to != recipient.id { bail!("wrong pinned recipient for packet"); }
-    let tcp = timeout(IO_TIMEOUT, TcpStream::connect(address)).await
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
         .context("TCP connection timed out")?
         .with_context(|| format!("cannot connect directly to peer {address}"))?;
     let mut stream = Framed::new(tcp, codec());
@@ -168,6 +170,83 @@ pub async fn listen(profile: Profile, bind: &str) -> Result<()> {
     }
 }
 
+/// Local wall clock for durable retry deadlines (not a cryptographic input).
+pub fn unix_time_ms() -> Result<u64> {
+    Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveryPass {
+    pub attempted: usize,
+    pub delivered: usize,
+    pub deferred: usize,
+}
+
+/// Try only messages due now and with a user-configured local peer endpoint.
+/// A valid signed recipient receipt is required to mark a message delivered.
+/// Any failed connection/verification leaves the same ciphertext in SQLite.
+pub async fn deliver_due_once(profile: &Profile, now_ms: u64) -> Result<DeliveryPass> {
+    // Open one SQLite connection to read a short bounded batch, then close it
+    // before awaiting any network operations.
+    let pending = profile.store()?.due_outgoing(now_ms, MAX_DELIVERIES_PER_PASS)?;
+    let mut report = DeliveryPass::default();
+    for item in pending {
+        report.attempted += 1;
+        let result = match profile.contact(&item.envelope.to) {
+            Ok(contact) => send_direct(&item.address, &item.envelope, &contact).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => {
+                profile.store()?.mark_delivered(&item.envelope)?;
+                report.delivered += 1;
+                println!("Aether delivered {} (recipient-signed ACK)", item.envelope.message_id);
+            }
+            Err(error) => {
+                // Use the actual time of failure, not the time the batch started,
+                // so a slow socket does not cause immediate repeated attempts.
+                let next = profile.store()?.record_failed_attempt(&item.envelope, unix_time_ms()?)?;
+                report.deferred += 1;
+                if let Some(deadline) = next {
+                    eprintln!("Aether delivery deferred {} until {deadline} ms: {error:#}", item.envelope.message_id);
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Outbound-only worker: allows a sender to queue messages in a separate CLI
+/// invocation while this device's daemon watches the local SQLite outbox.
+/// No centralized service, account, discovery provider or mailbox is contacted.
+pub async fn outbound_loop(profile: Profile, interval: Duration) -> Result<()> {
+    if interval < Duration::from_millis(100) || interval > Duration::from_secs(60) {
+        bail!("outbound interval must be between 100ms and 60s");
+    }
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        deliver_due_once(&profile, unix_time_ms()?).await?;
+    }
+}
+
+/// Full-duplex device daemon: incoming direct TCP listener plus outgoing local
+/// queue retry worker. The recipient's device hosts its own listener.
+pub async fn run_device(profile: Profile, bind: &str, interval: Duration) -> Result<()> {
+    let incoming = listen(profile.clone(), bind);
+    let outgoing = outbound_loop(profile, interval);
+    tokio::select! {
+        result = incoming => result,
+        result = outgoing => result,
+        result = tokio::signal::ctrl_c() => {
+            result.context("cannot register Ctrl+C signal handler")?;
+            println!("Aether device daemon stopped. Queued envelopes remain on-device.");
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +288,50 @@ mod tests {
         let stored = Profile::load(b_dir.path()).unwrap().store().unwrap().inbox().unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0], envelope);
+    }
+
+    #[tokio::test]
+    async fn automatic_retry_delivers_when_bob_comes_online() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let alice = Profile::init(a_dir.path()).unwrap();
+        let bob = Profile::init(b_dir.path()).unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "auto retry 🦀").unwrap();
+        alice.store().unwrap().queue_outgoing(&envelope).unwrap();
+
+        // Allocate a transient port, release it, and leave Bob OFFLINE.
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+        alice.store().unwrap().set_peer_endpoint(&envelope.to, &address.to_string()).unwrap();
+
+        let report = deliver_due_once(&alice, unix_time_ms().unwrap()).await.unwrap();
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.delivered, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(alice.store().unwrap().counts().unwrap().queued, 1);
+        assert_eq!(bob.store().unwrap().counts().unwrap().received, 0);
+
+        // Now Bob comes online. Start the sender worker without calling flush.
+        let listener = TcpListener::bind(address).await.unwrap();
+        let bob_server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            receive_connection(tcp, &bob).await.unwrap();
+        });
+        let sender = tokio::spawn(outbound_loop(alice.clone(), Duration::from_millis(100)));
+        let result = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                if alice.store().unwrap().counts().unwrap().delivered == 1 { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await;
+        sender.abort();
+        result.expect("automatic delivery did not occur");
+        bob_server.await.unwrap();
+        assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
+        assert_eq!(Profile::load(b_dir.path()).unwrap().store().unwrap().inbox().unwrap(), vec![envelope]);
     }
 
     #[test]

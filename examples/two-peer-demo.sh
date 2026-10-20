@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Zero central server: Bob hosts the recipient-side TCP listener on this PC.
+# Alice and Bob each run on their OWN device profile. No central relay.
+# An actual P2P delivery occurs over TCP loopback as two independent processes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-PORT="${AETHER_DEMO_PORT:-17878}"
+BOB_PORT="${AETHER_DEMO_BOB_PORT:-17878}"
+ALICE_PORT="${AETHER_DEMO_ALICE_PORT:-17879}"
 ROOT="$(mktemp -d)"
+ALICE_PID=""
 BOB_PID=""
 cleanup() {
-  if [[ -n "$BOB_PID" ]]; then kill "$BOB_PID" 2>/dev/null || true; fi
+  [[ -z "$ALICE_PID" ]] || kill "$ALICE_PID" 2>/dev/null || true
+  [[ -z "$BOB_PID" ]] || kill "$BOB_PID" 2>/dev/null || true
   rm -rf "$ROOT"
 }
 trap cleanup EXIT
@@ -19,25 +23,40 @@ CLI="$(pwd)/target/debug/aether-cli"
 "$CLI" card --dir "$ROOT/bob" --output "$ROOT/bob.json"
 "$CLI" add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json"
 "$CLI" add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json"
-BOB_ID="$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
+BOB_ID="$(python3 -c 'import sys,json;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
+"$CLI" set-peer --dir "$ROOT/alice" --to "$BOB_ID" --address "127.0.0.1:$BOB_PORT"
 
-printf '\n[1] Bob is offline. Alice queues ciphertext LOCALLY.\n'
-"$CLI" send --dir "$ROOT/alice" --to "$BOB_ID" --text 'Hello Bob, no central server!' 
-"$CLI" status --dir "$ROOT/alice"
-"$CLI" status --dir "$ROOT/bob"
-
-printf '\n[2] Bob starts his own direct TCP listener.\n'
-"$CLI" listen --dir "$ROOT/bob" --bind "127.0.0.1:$PORT" >"$ROOT/listener.log" 2>&1 &
-BOB_PID="$!"
+printf '\n[1] Alice runs in the background; Bob is offline.\n'
+"$CLI" run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
+ALICE_PID="$!"
+sleep 0.5
+kill -0 "$ALICE_PID"
+"$CLI" send --dir "$ROOT/alice" --to "$BOB_ID" --text 'Automatic direct delivery, no central server.'
 sleep 1
+printf 'Alice's\''s local status while Bob is offline:\n'
+"$CLI" status --dir "$ROOT/alice"
+
+printf '\n[2] Bob comes online; Alice must automatically retry WITHOUT a flush command.\n'
+"$CLI" run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_PORT" --poll-ms 200 >"$ROOT/bob.log" 2>&1 &
+BOB_PID="$!"
 kill -0 "$BOB_PID"
 
-printf '\n[3] Alice flushes the encrypted local outbox DIRECTLY to Bob.\n'
-"$CLI" flush --dir "$ROOT/alice" --to "$BOB_ID" --peer "127.0.0.1:$PORT"
-
-printf '\n[4] Bob decrypts only for display.\n'
-"$CLI" inbox --dir "$ROOT/bob"
-printf '\n[5] Confirm a signed receipt transitioned Alice from queued to delivered.\n'
+# Poll for the recipient-signed delivery ACK (upper bound 25 seconds).
+SUCCESS=0
+for i in $(seq 1 100); do
+  if "$CLI" status --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'; then
+    SUCCESS=1
+    break
+  fi
+  sleep 0.25
+done
+if [[ "$SUCCESS" -ne 1 ]]; then
+  printf 'Automatic delivery failed.\nAlice log:\n'; cat "$ROOT/alice.log"
+  printf 'Bob log:\n'; cat "$ROOT/bob.log"
+  exit 1
+fi
+printf '\n[3] Alice delivered automatically, with signed ACK.\n'
 "$CLI" status --dir "$ROOT/alice"
+"$CLI" inbox --dir "$ROOT/bob"
 "$CLI" status --dir "$ROOT/bob"
-printf '\nNo relay process, relay database, or central account was used.\n'
+printf '\nSuccess: no central relay, no central database, no manual flush.\n'

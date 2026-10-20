@@ -1,4 +1,4 @@
-use crate::protocol::{decode_array, header_bytes, Envelope, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION};
+use crate::protocol::{decode_array, header_bytes, receipt_bytes, DeliveryReceipt, Envelope, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION};
 use anyhow::{bail, Context, Result};
 use chacha20poly1305::{aead::{Aead, Payload}, ChaCha20Poly1305, Key, KeyInit, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -85,24 +85,34 @@ impl ContactCard {
     }
 }
 
-fn relay_challenge_bytes(nonce_hex: &str) -> Result<Vec<u8>> {
-    let nonce: [u8; 32] = decode_array(nonce_hex)?;
-    let mut message = b"AETHER_RELAY_AUTH_V1".to_vec();
-    message.extend_from_slice(&nonce);
-    Ok(message)
+/// Sign only after the recipient has durably recorded the envelope locally.
+/// A valid receipt attests acceptance, NOT that a human read the message.
+pub fn sign_receipt(recipient: &Identity, envelope: &Envelope) -> Result<DeliveryReceipt> {
+    let recipient_id = recipient.contact_card()?.id;
+    if envelope.to != recipient_id { bail!("cannot acknowledge a different recipient"); }
+    let mut receipt = DeliveryReceipt {
+        version: PROTOCOL_VERSION,
+        message_id: envelope.message_id.clone(),
+        from: recipient_id,
+        to: envelope.from.clone(),
+        signature: String::new(),
+    };
+    receipt.signature = hex::encode(recipient.signing_key()?.sign(&receipt_bytes(&receipt)?).to_bytes());
+    Ok(receipt)
 }
 
-pub fn sign_auth(identity: &Identity, nonce_hex: &str) -> Result<String> {
-    Ok(hex::encode(identity.signing_key()?.sign(&relay_challenge_bytes(nonce_hex)?).to_bytes()))
-}
-
-pub fn verify_auth(card: &ContactCard, nonce_hex: &str, signature_hex: &str) -> Result<()> {
-    card.verify()?;
-    let public_bytes: [u8; 32] = decode_array(&card.signing_public)?;
-    let signature_bytes: [u8; 64] = decode_array(signature_hex)?;
-    VerifyingKey::from_bytes(&public_bytes)?
-        .verify_strict(&relay_challenge_bytes(nonce_hex)?, &Signature::from_bytes(&signature_bytes))
-        .context("relay challenge signature invalid")
+/// Authentication prevents a network attacker from forging successful delivery.
+pub fn verify_receipt(receipt: &DeliveryReceipt, envelope: &Envelope, trusted_recipient: &ContactCard) -> Result<()> {
+    trusted_recipient.verify()?;
+    if receipt.message_id != envelope.message_id || receipt.from != envelope.to
+        || receipt.to != envelope.from || receipt.from != trusted_recipient.id {
+        bail!("receipt does not match sent envelope and trusted recipient");
+    }
+    let sig: [u8; 64] = decode_array(&receipt.signature)?;
+    let verifying_bytes: [u8; 32] = decode_array(&trusted_recipient.signing_public)?;
+    VerifyingKey::from_bytes(&verifying_bytes)?
+        .verify_strict(&receipt_bytes(receipt)?, &Signature::from_bytes(&sig))
+        .context("invalid delivery receipt signature")
 }
 
 fn derive_message_key(shared_secret: &[u8; 32], header: &[u8]) -> Result<[u8; 32]> {
@@ -230,13 +240,17 @@ mod tests {
     }
 
     #[test]
-    fn challenge_authentication_rejects_wrong_key_and_nonce() {
+    fn only_recipient_can_sign_matching_delivery_receipt() {
         let alice = Identity::generate();
         let bob = Identity::generate();
-        let nonce = "42".repeat(32);
-        let signed = sign_auth(&alice, &nonce).unwrap();
-        verify_auth(&alice.contact_card().unwrap(), &nonce, &signed).unwrap();
-        assert!(verify_auth(&bob.contact_card().unwrap(), &nonce, &signed).is_err());
-        assert!(verify_auth(&alice.contact_card().unwrap(), &"00".repeat(32), &signed).is_err());
+        let charlie = Identity::generate();
+        let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello").unwrap();
+        let receipt = sign_receipt(&bob, &e).unwrap();
+        verify_receipt(&receipt, &e, &bob.contact_card().unwrap()).unwrap();
+        assert!(verify_receipt(&receipt, &e, &charlie.contact_card().unwrap()).is_err());
+        let mut fake = receipt.clone();
+        fake.message_id = Uuid::new_v4().to_string();
+        assert!(verify_receipt(&fake, &e, &bob.contact_card().unwrap()).is_err());
+        assert!(sign_receipt(&charlie, &e).is_err());
     }
 }

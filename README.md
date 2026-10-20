@@ -1,164 +1,148 @@
-# Aether — Rust MVP 0.1
+# Aether v0.2 — Direct peer-to-peer messaging with device-local SQLite
 
-**Status:** first runnable implementation candidate; source code is provided but has **not** been compiled in the generation environment because `cargo`/`rustc` and registry network access were unavailable. The included tests and GitHub Actions workflow are ready to execute on a development machine with Rust installed.
+**Research prototype, not production-secure.** This version removes the relay and its offline mailbox entirely. Messages are persisted **only on Alice's or Bob's own device**, never on a central server.
 
-Aether is a research-driven, transport-agnostic encrypted messaging project. This **first vertical slice** demonstrates that two independently created Rust client identities can exchange authenticated ciphertext through a relay even when the receiving client is offline **at the moment of sending**.
+## What is working in source (awaiting local compile/test verification)
 
-This is **not** production-grade secure messaging and does **not** yet work over BLE, LoRa, satellite, or mobile devices.
+- Portable Rust cryptographic envelope and signed public identity cards (`aether-core`).
+- SQLite-only-on-device encrypted-envelope outbox and inbox (`aether-storage`).
+- Direct TCP sender / recipient-hosted TCP listener; signed delivery receipt (`aether-peer`).
+- CLI for creating identities, adding contacts, queueing, retrying, and reading (`aether-cli`).
+- Rust unit tests for encryption, tampering, persistence, signed receipts, and peer delivery/dedup.
 
-## Architecture
+**Known limitations:** Rust toolchain was unavailable in the authoring environment; compilation and tests have not been confirmed. Identity private keys in `identity.json` are unencrypted; the SQLite database stores only encrypted message envelopes, but metadata and unencrypted identities remain sensitive. This is not Signal Protocol, has no ratchet or post-compromise security, no automated IP discovery, no NAT traversal, no background retry, no local DB encryption and no multi-device synchronization. No independent security audit has been conducted.
 
-```text
-Alice CLI                           Relay                            Bob CLI
-Ed25519 / X25519                    TCP                             Ed25519 / X25519
-       |                              |                                      |
-       |<-- random challenge ---------|                                      |
-       |--- signed authentication --->|                                      |
-       |--- signed E2EE envelope ---->|                                      |
-       |<-- queued/accepted ----------|                                      |
-       |                              | (Bob is offline: in-memory queue)   |
-       |                              |<---- signed authentication ---------|
-       |                              |<---- poll mailbox ------------------|
-       |                              |----- opaque envelope -------------->|
-       |                              |                        verify + decrypt
-       |                              |<---- ACK packet IDs ----------------|
-       |                              | (delete from relay queue)           |
+## Why no relay?
+
+```
+Alice's Mac/PC                                      Bob's Mac/PC
+┌───────────────────────┐                          ┌─────────────────────┐
+│ encrypted outbox      │                          │ direct TCP listener │
+│ messages.sqlite3      │ -- encrypted envelope -> │ decrypt + validate  │
+│ identity.json         │ <- signed receipt ------ │ messages.sqlite3    │
+└───────────────────────┘                          └─────────────────────┘
+
+No central server exists. Bob must be reachable for transfer. If offline,
+Alice keeps the message locally until another connection attempt succeeds.
 ```
 
-**Source layout**
+The recipient listener is a server process on **Bob's own device**, not a centrally hosted relay or cloud service. Later, encrypted store-and-forward via *user-owned* nearby devices or gateways may be considered, but never via mandatory central message storage.
 
-```text
-crates/
-  aether-core/
-    src/crypto.rs       # identities, self-signed contact cards, envelope encryption
-    src/protocol.rs     # versioned packet schema, framing, bounded packet sizes
-  aether-relay/
-    src/main.rs         # challenge-response auth and offline mailbox queues
-  aether-cli/
-    src/main.rs         # init, card, add-contact, send, inbox
-examples/
-  two-client-demo.sh    # Alice -> relay -> Bob demo
-.github/workflows/ci.yml
-SECURITY.md
+## Project layout
+
+```
+aether-direct-mvp/
+├── Cargo.toml
+├── crates/
+│   ├── aether-core/     # identity, encryption, signed receipts, protocol formats
+│   ├── aether-storage/  # local SQLite outbox/inbox (ciphertext only)
+│   ├── aether-peer/     # direct TCP transport, pinned contacts, listener
+│   └── aether-cli/      # terminal application
+├── examples/
+│   └── two-peer-demo.sh
+├── docs/
+│   ├── BLUEPRINT.md
+│   └── SECURITY.md
+└── .github/workflows/ci.yml
 ```
 
-## Prerequisites
+## macOS / Windows / Linux installation
 
-- macOS, Linux or Windows with **Rust stable**: <https://rustup.rs/>
-- Internet access to download Cargo dependencies **on the first build**.
-- A terminal; the demo shell script additionally requires Bash and Python 3.
-
-From the project root:
+Install Rust stable from <https://rustup.rs/>. Cargo will require internet access once to fetch dependencies. On macOS/Linux, install a C compiler if needed for bundled SQLite (`xcode-select --install` on macOS).
 
 ```bash
-cargo fmt --all
+cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
-cargo run -p aether-relay -- --help
 cargo run -p aether-cli -- --help
 ```
 
-## Quickest full demo (macOS / Linux)
+### Run the local demo (macOS/Linux)
 
 ```bash
-bash examples/two-client-demo.sh
+bash examples/two-peer-demo.sh
 ```
 
-The script starts a local relay, creates two identities, exchanges their public contact cards, sends ciphertext while Bob has no live connection, then retrieves, authenticates, decrypts and acknowledges the message. Demo identity files are temporary and deleted afterward. **The script imports cards automatically for ease of demonstration; a real contact exchange must verify fingerprints over an independent trusted channel.**
+The demo creates disposable Alice/Bob identities, exchanges public cards, has Alice queue a message **while Bob isn't listening**, starts Bob's listener, then flushes Alice's outbox directly to Bob. No relay is used. The demo automatically trusts cards for convenience; never do this with real peers without independent fingerprint verification.
 
-## Manual walkthrough (two terminals)
+### Manual usage (two separate computers on the same LAN)
 
-### 1. Start a local relay
+Replace paths and addresses with each device's actual values; exchange public contact cards *out of band*.
+
+On Alice's computer:
 
 ```bash
-cargo run -p aether-relay -- --listen 127.0.0.1:7878
+cargo run -p aether-cli -- init --dir ./alice
+cargo run -p aether-cli -- card --dir ./alice --output ./alice-card.json
 ```
 
-Keep this process running. The relay only stores ciphertext, but it sees sender and recipient identifiers and is **not** secured with TLS. Do not expose it to the public internet.
-
-### 2. Generate Alice and Bob
-
-In the second terminal:
+On Bob's computer:
 
 ```bash
-cargo run -p aether-cli -- init --dir ./demo-alice
-cargo run -p aether-cli -- init --dir ./demo-bob
-
-cargo run -p aether-cli -- card --dir ./demo-alice --output ./alice-card.json
-cargo run -p aether-cli -- card --dir ./demo-bob --output ./bob-card.json
+cargo run -p aether-cli -- init --dir ./bob
+cargo run -p aether-cli -- card --dir ./bob --output ./bob-card.json
 ```
 
-`demo-alice/identity.json` and `demo-bob/identity.json` contain **unencrypted private keys**. Never commit or share them. On Unix, the tool creates files with mode `0600` and directories with mode `0700` when newly created.
-
-### 3. Import and verify each other's public card
+Exchange `alice-card.json` and `bob-card.json` securely and **verify the correct identity fingerprints independently**. Then:
 
 ```bash
-cargo run -p aether-cli -- add-contact --dir ./demo-alice --file ./bob-card.json
-cargo run -p aether-cli -- add-contact --dir ./demo-bob --file ./alice-card.json
+# Alice's device, with Bob's public card copied onto it:
+cargo run -p aether-cli -- add-contact --dir ./alice --file ./bob-card.json
+
+# Bob's device, with Alice's public card copied onto it:
+cargo run -p aether-cli -- add-contact --dir ./bob --file ./alice-card.json
 ```
 
-The public `id` printed by the import is 64 hexadecimal characters. **Before relying on an imported contact, independently compare its fingerprint with the intended person's identity.** A contact card is self-signed; an attacker can generate their own valid self-signed card.
-
-### 4. Send from Alice
-
-Copy Bob's `id` from `bob-card.json` and replace `<BOB_ID>` below:
+Bob runs a listener on his computer (this is NOT a cloud server):
 
 ```bash
-cargo run -p aether-cli -- send \
-  --dir ./demo-alice \
-  --to <BOB_ID> \
-  --text "Hello Bob; this is encrypted on Alice's device" \
-  --relay 127.0.0.1:7878
+cargo run -p aether-cli -- listen --dir ./bob --bind 0.0.0.0:7878
 ```
 
-The success response means **relay accepted/queued**, not that Bob received or read it. Bob does not need a running client while Alice sends, but the relay must be reachable at send time.
-
-### 5. Later, Bob receives it
+Alice queues a message for Bob using the `id` in `bob-card.json`:
 
 ```bash
-cargo run -p aether-cli -- inbox --dir ./demo-bob --relay 127.0.0.1:7878
+cargo run -p aether-cli -- send --dir ./alice \
+  --to <BOB_ID> --text 'Hello directly, Bob.'
 ```
 
-The client verifies the known sender's signature, decrypts, stores the message ID in `seen.json` and acknowledges it. Poll again and the mailbox should be empty. If the sender's card is unknown, the packet is **not** acknowledged/deleted.
+Alice attempts a direct connection over the LAN (replace `192.168.1.40` with Bob's actual IP):
 
-## Current functionality and constraints
+```bash
+cargo run -p aether-cli -- flush --dir ./alice \
+  --to <BOB_ID> --peer 192.168.1.40:7878
+```
 
-| Capability | In this version? | Notes |
-|---|---|---|
-| Separate persistent identities | Yes | Ed25519 signing and X25519 encryption keys |
-| Signed public contact cards | Yes | Requires independent fingerprint verification |
-| End-to-end encrypted message body | Yes | X25519 ephemeral-static agreement + HKDF-SHA256 + ChaCha20-Poly1305 |
-| Signed application messages | Yes | Ed25519 over header and ciphertext |
-| Length-bounded TCP frames | Yes | Up to 64 KiB per frame |
-| Authenticated relay mailbox access | Yes | Ed25519 signed per-connection challenge |
-| Receiver temporarily offline | Yes | Relay holds bounded ciphertext queues **in RAM only** |
-| Delivery ACK and retry deduplication | Basic | Explicit ACK from receiver, persistent local seen IDs |
-| Message sender offline before relay is reachable | No | No persistent local outbox yet |
-| Delivery survives relay process restart | **No** | RAM queues are lost on process exit |
-| Secure local private key storage | **No** | Private keys are plaintext files with filesystem permissions on Unix |
-| Forward secrecy / post-compromise security | **No** | Not PQXDH/Double Ratchet; stored ciphertext is at risk if recipient private key leaks |
-| Metadata hiding / traffic obfuscation | No | Relay sees stable IDs and packet timing |
-| Relay authentication / transport TLS | No | Clients don't authenticate the relay server |
-| BLE, LoRa, IP switching | No | TCP is only the initial reference transport |
-| Native Android/iOS | No | Portable core intended for later FFI integration |
+Bob checks his own local inbox:
 
-**Important:** packet ACK is a **client-to-relay deletion request**, not a cryptographically signed end-to-end delivery/read receipt. The relay can drop packets at any point. No availability guarantee is made.
+```bash
+cargo run -p aether-cli -- inbox --dir ./bob
+```
 
-## Next concrete milestones
+Both can inspect local counts:
 
-1. **MVP 0.2 — durability**: SQLite-backed relay mailbox, SQLite client encrypted outbox, bounded retries, crashes/restarts tests, message expiry and tombstones.
-2. **MVP 0.3 — transport boundary**: stable `Transport` API between delivery engine and adapters; implement TCP and an in-process simulated intermittent link; instrument latencies, drop rates and reconnects.
-3. **MVP 0.4 — modern messaging sessions**: peer authentication onboarding and audited forward-secret ratcheting; evaluate `libsignal`, Noise patterns and licensing rather than writing production ratchets from scratch.
-4. **MVP 0.5 — Android/BLE prototype**: expose shared Rust engine via JNI/UniFFI and build native Android BLE transport; store secrets in Android Keystore, enforce permissions and OS background restrictions.
-5. **Later — DTN & gateways**: bounded store-and-forward routing, receipt-based queue management, hop limits, BLE/LoRa gateways, satellite Internet backhaul only through real supporting hardware/services.
+```bash
+cargo run -p aether-cli -- status --dir ./alice
+```
 
-## Engineering guardrails
+You can also use `send ... --peer 192.168.1.40:7878` to queue and immediately attempt delivery. If the peer is unavailable or the receipt cannot be verified, the encrypted message stays on **Alice's** device until `flush` succeeds.
 
-- Never infer secure identity from a self-signed card alone; compare fingerprints out of band.
-- `--text` is visible in process arguments and potentially shell history. It's appropriate for demos only.
-- Message encryption protects message bodies, **not sender/recipient metadata**, timestamps or network metadata.
-- No rate limiting, spam controls, relay disk persistence, key rotation or secure backup exists yet.
-- The first prototype assumes a single trusted local workstation and developer-controlled relay.
-- The code and tests have **not been executed in this environment**. Your local `cargo test` and CI should be treated as the build verification gate.
+For two machines, allow inbound TCP on Bob's firewall and ensure the chosen host address is reachable. TCP across the public internet may require NAT traversal or explicit port forwarding; this MVP does not provide either. **Do not expose this experimental unaudited listener directly to the public internet.**
 
-See [SECURITY.md](SECURITY.md) for the more explicit threat model and [MVP_PLAN.md](MVP_PLAN.md) for acceptance criteria.
+## Deliverability guarantees
+
+- `queued`: encrypted envelope committed on sender device; *not delivered*.
+- `delivered`: recipient authenticated/decrypted, committed encrypted envelope locally, and returned a verifiable signed receipt. Does **not** mean read by a person.
+- ACK loss: sender may retry identical ciphertext; recipient deduplicates by message ID, while returning another valid receipt.
+- No central offline queue means both peers need a communication opportunity for eventual delivery.
+
+## Key design invariants
+
+1. Zero central message storage, even ciphertext. No central relay binary in this workspace.
+2. All persisted messages are encrypted envelopes stored on users' devices.
+3. Identity and E2EE logic never depend on TCP or the CLI UI.
+4. Envelopes are encrypted **once**, before queueing; retries reuse the *same envelope and message ID*.
+5. Only an ACK signed by the intended recipient can move the sender's queued status to delivered.
+6. Recipients persist before acknowledging and reject unknown/unpinned senders.
+
+See `docs/BLUEPRINT.md` for the future transport-agnostic design and `docs/SECURITY.md` for security limitations.

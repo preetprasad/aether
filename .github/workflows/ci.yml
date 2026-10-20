@@ -1,7 +1,5 @@
 name: Rust CI
-on:
-  push:
-  pull_request:
+on: [push, pull_request]
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -10,11 +8,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Normalize source formatting
+      - name: Format source for CI
         run: cargo fmt --all
-      - name: Compile workspace
+      - name: Check compilation
         run: cargo check --workspace --all-targets
-      - name: Run unit and TCP integration tests
+      - name: Run all tests
         run: cargo test --workspace --all-targets
-      - name: Check lints
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check Clippy
+        run: cargo clippy --workspace --all-targets

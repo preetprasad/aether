@@ -1,7 +1,7 @@
 /target/
+/demo-*/
 **/identity.json
-**/seen.json
-**/.seen-*.tmp
-*.log
+**/messages.sqlite3
+**/messages.sqlite3-*
+*.tmp
 .DS_Store
-.env

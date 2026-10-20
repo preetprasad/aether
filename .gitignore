@@ -1,0 +1,7 @@
+/target/
+**/identity.json
+**/seen.json
+**/.seen-*.tmp
+*.log
+.DS_Store
+.env

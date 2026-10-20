@@ -1,0 +1,242 @@
+use crate::protocol::{decode_array, header_bytes, Envelope, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION};
+use anyhow::{bail, Context, Result};
+use chacha20poly1305::{aead::{Aead, Payload}, ChaCha20Poly1305, Key, KeyInit, Nonce};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use hkdf::Hkdf;
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+
+pub use crate::protocol::ContactCard;
+
+/// Prototype on-disk identity. Contains raw private keys: protect this file.
+#[derive(Serialize, Deserialize)]
+pub struct Identity {
+    pub version: u8,
+    pub signing_secret: String,
+    pub encryption_secret: String,
+}
+
+impl Identity {
+    pub fn generate() -> Self {
+        let mut signing_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut signing_bytes);
+        let mut encryption_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut encryption_bytes);
+        Self {
+            version: PROTOCOL_VERSION,
+            signing_secret: hex::encode(signing_bytes),
+            encryption_secret: hex::encode(encryption_bytes),
+        }
+    }
+
+    fn signing_key(&self) -> Result<SigningKey> {
+        if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
+        let secret: [u8; 32] = decode_array(&self.signing_secret)?;
+        Ok(SigningKey::from_bytes(&secret))
+    }
+
+    fn encryption_key(&self) -> Result<StaticSecret> {
+        if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
+        let secret: [u8; 32] = decode_array(&self.encryption_secret)?;
+        Ok(StaticSecret::from(secret))
+    }
+
+    pub fn contact_card(&self) -> Result<ContactCard> {
+        let signing = self.signing_key()?;
+        let signing_public = signing.verifying_key().to_bytes();
+        let encryption_public = X25519PublicKey::from(&self.encryption_key()?).to_bytes();
+        let mut card = ContactCard {
+            version: PROTOCOL_VERSION,
+            id: hex::encode(Sha256::digest(signing_public)),
+            signing_public: hex::encode(signing_public),
+            encryption_public: hex::encode(encryption_public),
+            signature: String::new(),
+        };
+        card.signature = hex::encode(signing.sign(&card_binding_bytes(&card)?).to_bytes());
+        Ok(card)
+    }
+}
+
+fn card_binding_bytes(card: &ContactCard) -> Result<Vec<u8>> {
+    let signing_public: [u8; 32] = decode_array(&card.signing_public)?;
+    let encryption_public: [u8; 32] = decode_array(&card.encryption_public)?;
+    let mut bytes = b"AETHER_CONTACT_V1".to_vec();
+    bytes.extend_from_slice(&signing_public);
+    bytes.extend_from_slice(&encryption_public);
+    Ok(bytes)
+}
+
+impl ContactCard {
+    /// Checks integrity and the signing-to-encryption-key binding, but NOT
+    /// whether this card actually belongs to the person you intend to talk to.
+    pub fn verify(&self) -> Result<()> {
+        if self.version != PROTOCOL_VERSION { bail!("unsupported contact version"); }
+        let signing_bytes: [u8; 32] = decode_array(&self.signing_public)?;
+        let expected_id = hex::encode(Sha256::digest(signing_bytes));
+        if self.id != expected_id { bail!("contact ID does not match signing key"); }
+        let signature_bytes: [u8; 64] = decode_array(&self.signature)?;
+        let verifier = VerifyingKey::from_bytes(&signing_bytes)?;
+        verifier.verify_strict(&card_binding_bytes(self)?, &Signature::from_bytes(&signature_bytes))
+            .context("contact signature invalid")
+    }
+}
+
+fn relay_challenge_bytes(nonce_hex: &str) -> Result<Vec<u8>> {
+    let nonce: [u8; 32] = decode_array(nonce_hex)?;
+    let mut message = b"AETHER_RELAY_AUTH_V1".to_vec();
+    message.extend_from_slice(&nonce);
+    Ok(message)
+}
+
+pub fn sign_auth(identity: &Identity, nonce_hex: &str) -> Result<String> {
+    Ok(hex::encode(identity.signing_key()?.sign(&relay_challenge_bytes(nonce_hex)?).to_bytes()))
+}
+
+pub fn verify_auth(card: &ContactCard, nonce_hex: &str, signature_hex: &str) -> Result<()> {
+    card.verify()?;
+    let public_bytes: [u8; 32] = decode_array(&card.signing_public)?;
+    let signature_bytes: [u8; 64] = decode_array(signature_hex)?;
+    VerifyingKey::from_bytes(&public_bytes)?
+        .verify_strict(&relay_challenge_bytes(nonce_hex)?, &Signature::from_bytes(&signature_bytes))
+        .context("relay challenge signature invalid")
+}
+
+fn derive_message_key(shared_secret: &[u8; 32], header: &[u8]) -> Result<[u8; 32]> {
+    if shared_secret.iter().all(|b| *b == 0) { bail!("invalid X25519 shared secret"); }
+    let hkdf = Hkdf::<Sha256>::new(Some(b"AETHER_MESSAGE_KDF_V1"), shared_secret);
+    let mut key = [0u8; 32];
+    hkdf.expand(header, &mut key).map_err(|_| anyhow::anyhow!("HKDF expansion failed"))?;
+    Ok(key)
+}
+
+/// One-way asynchronous encryption for a recipient's static X25519 public key.
+/// IMPORTANT: this does not offer post-compromise security or Signal-ratchet
+/// forward secrecy if the recipient's static private key is later disclosed.
+pub fn encrypt_message(sender: &Identity, recipient: &ContactCard, plaintext: &str) -> Result<Envelope> {
+    recipient.verify()?;
+    if plaintext.is_empty() || plaintext.len() > MAX_PLAINTEXT_BYTES {
+        bail!("message must be 1..={MAX_PLAINTEXT_BYTES} UTF-8 bytes");
+    }
+    let sender_card = sender.contact_card()?;
+    let recipient_public: [u8; 32] = decode_array(&recipient.encryption_public)?;
+
+    let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+    let ephemeral_public = X25519PublicKey::from(&ephemeral_secret);
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+
+    let mut envelope = Envelope {
+        version: PROTOCOL_VERSION,
+        message_id: Uuid::new_v4().to_string(),
+        from: sender_card.id,
+        to: recipient.id.clone(),
+        sent_at_ms: timestamp,
+        ephemeral_public: hex::encode(ephemeral_public.to_bytes()),
+        nonce: hex::encode(nonce_bytes),
+        ciphertext: String::new(),
+        signature: String::new(),
+    };
+    let header = header_bytes(&envelope)?;
+    let shared = ephemeral_secret.diffie_hellman(&X25519PublicKey::from(recipient_public));
+    let message_key = derive_message_key(shared.as_bytes(), &header)?;
+    let ciphertext = ChaCha20Poly1305::new(Key::from_slice(&message_key))
+        .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: plaintext.as_bytes(), aad: &header })
+        .map_err(|_| anyhow::anyhow!("message encryption failed"))?;
+    envelope.ciphertext = hex::encode(&ciphertext);
+
+    let mut signed_bytes = header;
+    signed_bytes.extend_from_slice(&ciphertext);
+    envelope.signature = hex::encode(sender.signing_key()?.sign(&signed_bytes).to_bytes());
+    Ok(envelope)
+}
+
+pub fn decrypt_message(recipient: &Identity, trusted_sender: &ContactCard, envelope: &Envelope) -> Result<String> {
+    trusted_sender.verify()?;
+    crate::protocol::validate_envelope(envelope)?;
+    if envelope.from != trusted_sender.id { bail!("sender does not match trusted contact"); }
+    if envelope.to != recipient.contact_card()?.id { bail!("recipient identity mismatch"); }
+
+    let header = header_bytes(envelope)?;
+    let ciphertext = hex::decode(&envelope.ciphertext)?;
+    let sender_public: [u8; 32] = decode_array(&trusted_sender.signing_public)?;
+    let signature_bytes: [u8; 64] = decode_array(&envelope.signature)?;
+    let mut signed_bytes = header.clone();
+    signed_bytes.extend_from_slice(&ciphertext);
+    VerifyingKey::from_bytes(&sender_public)?
+        .verify_strict(&signed_bytes, &Signature::from_bytes(&signature_bytes))
+        .context("message signature invalid")?;
+
+    let ephemeral_bytes: [u8; 32] = decode_array(&envelope.ephemeral_public)?;
+    let nonce_bytes: [u8; 12] = decode_array(&envelope.nonce)?;
+    let shared = recipient.encryption_key()?.diffie_hellman(&X25519PublicKey::from(ephemeral_bytes));
+    let key = derive_message_key(shared.as_bytes(), &header)?;
+    let plain = ChaCha20Poly1305::new(Key::from_slice(&key))
+        .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: &ciphertext, aad: &header })
+        .map_err(|_| anyhow::anyhow!("authentication or decryption failed"))?;
+    Ok(String::from_utf8(plain)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encryption_roundtrip_with_offline_recipient() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let envelope = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello from Rust 🦀").unwrap();
+        assert_eq!(decrypt_message(&bob, &alice.contact_card().unwrap(), &envelope).unwrap(), "hello from Rust 🦀");
+    }
+
+    #[test]
+    fn ciphertext_tampering_fails_authentication() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let mut envelope = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello").unwrap();
+        envelope.ciphertext.replace_range(0..2, "ff");
+        assert!(decrypt_message(&bob, &alice.contact_card().unwrap(), &envelope).is_err());
+    }
+
+    #[test]
+    fn changing_signed_metadata_is_rejected() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let mut envelope = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello").unwrap();
+        envelope.sent_at_ms += 1;
+        assert!(decrypt_message(&bob, &alice.contact_card().unwrap(), &envelope).is_err());
+    }
+
+    #[test]
+    fn wrong_recipient_and_sender_are_rejected() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let charlie = Identity::generate();
+        let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello").unwrap();
+        assert!(decrypt_message(&charlie, &alice.contact_card().unwrap(), &e).is_err());
+        assert!(decrypt_message(&bob, &charlie.contact_card().unwrap(), &e).is_err());
+    }
+
+    #[test]
+    fn tampered_contact_card_is_rejected() {
+        let alice = Identity::generate();
+        let mut card = alice.contact_card().unwrap();
+        card.encryption_public = "ff".repeat(32);
+        assert!(card.verify().is_err());
+    }
+
+    #[test]
+    fn challenge_authentication_rejects_wrong_key_and_nonce() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let nonce = "42".repeat(32);
+        let signed = sign_auth(&alice, &nonce).unwrap();
+        verify_auth(&alice.contact_card().unwrap(), &nonce, &signed).unwrap();
+        assert!(verify_auth(&bob.contact_card().unwrap(), &nonce, &signed).is_err());
+        assert!(verify_auth(&alice.contact_card().unwrap(), &"00".repeat(32), &signed).is_err());
+    }
+}

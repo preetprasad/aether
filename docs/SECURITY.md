@@ -1,50 +1,43 @@
-# Aether MVP 0.4 security statement
+# Aether MVP 0.5 — security assessment
 
-**Prototype / not audited / not appropriate for sensitive information.**
+**Prototype only. Not audited. Not appropriate for confidential or high-risk communication.**
 
-## Implemented security properties in source (not execution-certified)
+## Implemented, subject to compilation and test execution
 
-- Locally generated Ed25519 signature identity and static X25519 encryption
-  public key, bound by a signed contact card. **Out-of-band fingerprint
-  verification is required** for actual trust.
-- Per-message ephemeral X25519 and HKDF-SHA256, ChaCha20-Poly1305 authenticated
-  encryption, and Ed25519 envelope signature. The recipient verifies the
-  sender's pinned contact before accepting ciphertext.
-- Recipient-signed acknowledgement bound to message ID and the intended sender,
-  validated using the recipient's pinned Ed25519 public key. This verification
-  happens independent of TCP or UDP transport.
-- Length-limited TCP frames and experimental size-limited UDP datagrams.
-- Persistent on-device ciphertext outbox with retry/backoff and no new
-  encryption event on retransmission, plus idempotent ciphertext-only inbox.
-- No central service or central message storage. All endpoints are configured
-  locally; the host address itself conveys no identity assurance.
+- Locally generated, signed Ed25519/X25519 contact cards; users must
+  independently verify fingerprints to prevent impersonation.
+- Device-local `identity.vault` authenticated encryption (Argon2id-derived key,
+  XChaCha20-Poly1305). Fresh random KDF salt and AEAD nonce; private file modes
+  and symlink rejection for key material on Unix.
+- Per-message experimental ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305
+  ciphertext and Ed25519 signature, verified against pinned contacts.
+- Recipient-signed durable-delivery ACK, unchanged ciphertext across transports,
+  offline on-device outbox and duplicate suppression.
+- TCP framing and constrained UDP payload sizes. No central server/relay/queue.
+- Passwords prompted without terminal echo; `send --stdin` avoids exposing
+  plaintext in command-line arguments.
 
-## Missing security properties / threats
+## Unresolved threats
 
-| Issue | v0.4 status |
+| Threat or property | Current status |
 |---|---|
-| Private keys at rest | **Unencrypted** `identity.json`. File permissions are best-effort. |
-| Local database confidentiality | SQLite not encrypted; only envelope body is AEAD ciphertext. Peer IDs, routing addresses and timestamps are plaintext. |
-| Forward secrecy | **NOT provided** when recipient's static X25519 secret is compromised; previously captured ciphertext may decrypt. |
-| Post-compromise security | None. No Double Ratchet, PQXDH, MLS or session rotation. |
-| User identity assurance | Self-signed cards alone do not prove a real person's identity. Verify fingerprint independently. |
-| Transport privacy | IP addresses and envelope metadata are visible. TCP and UDP not encrypted as channels, but envelope is E2EE. |
-| UDP abuse | No replay expiry, rate limiting, per-source quota, anti-amplification or congestion control. Not for untrusted public networks. |
-| Network reachability | No NAT traversal, device discovery or Internet-wide relay. |
-| Message-size constraints | UDP max 1200 bytes; TCP up to configured length-delimited frame ceiling. No adaptive fragmentation. |
-| Lifecycle | No secure deletion, key rotation, credential revocation, backup protection, or migration to hardware keystore. |
-| Concurrency and latency | TCP per-connection semaphore. UDP is single-threaded and can be CPU/DB blocked by malicious messages. |
-| Test status | Source tests authored; Cargo compilation/execution not possible in this environment. |
+| Compromised unlocked computer | Private keys are in process memory; not protected. |
+| Database confidentiality | **Not encrypted**: metadata, route addresses, IDs, timing visible locally. Envelopes contain authenticated ciphertext. |
+| True forward secrecy | **Not present.** Compromising recipient's static X25519 private key may decrypt captured historical messages. |
+| Post-compromise recovery | Not present. No Double Ratchet / PQXDH / MLS session evolution. |
+| Out-of-band identity verification | Manual. Self-signed public cards do not prove real-world identity. |
+| Transport metadata | Visible. TCP and UDP are not tunnel-encrypted; payload encryption does not hide IPs, timing or peer IDs. |
+| Public-network exposure | No rate limits, replay expiry, DoS throttling, congestion/fragmentation or abuse hardening. |
+| Secure erasure | Old keys may remain in backups, APFS snapshots, SSD wear-leveling, swap, logs or crash dumps. |
+| Passphrase attacks | No remote attack surface on password guessing; stolen vaults permit offline guessing. Strength depends on passphrase and KDF parameters. |
+| Hardware storage | No Secure Enclave, OS Keychain or Android Keystore yet. |
+| Wire/crypto review | No independent security audit, threat-model signoff or fuzzing. |
 
-## Before a production release
+`identity.vault` encryption is independent of the *message* E2EE. Protecting
+storage at rest does not retrofit forward secrecy or anonymous routing.
 
-1. Replace experimental one-off crypto construction with an independently
-   reviewed secure-messaging protocol implementation, with cryptographic
-   security review and an explicit threat model.
-2. Integrate OS keychain/secure enclave or platform keystore for private keys;
-   encrypt local history, routes and metadata at rest.
-3. Enforce expiry/replay protection, parsing quotas, rate limits, network
-   protections and fuzz tests of every external packet boundary.
-4. Perform real integration and chaos tests across supported desktop systems;
-   use measured latency percentiles and simulated packet loss.
-5. Audit third-party dependency versions and licenses and run security review.
+## Required before real-world use
+
+Integrate a publicly reviewed, maintained secure messaging protocol and key
+lifecycle, add local database protection, reduce metadata leakage, rate-limit
+untrusted connections, fuzz parsers, and conduct third-party security review.

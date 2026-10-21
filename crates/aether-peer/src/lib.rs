@@ -1,5 +1,5 @@
 //! Direct peer networking and per-device profiles. No relay or central server.
-//! Wire v0.4: transport-independent immutable envelope + signed durable receipt.
+//! Wire v0.4 retained, with a new encrypted local identity vault in v0.5.
 use aether_core::{
     decrypt_message, sign_receipt, ContactCard, DeliveryReceipt, Envelope, Identity, PeerFrame,
 };
@@ -7,6 +7,7 @@ use aether_storage::PeerRoute;
 use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
 use aether_core::protocol::codec;
 use aether_storage::LocalStore;
+use aether_vault::{open_identity, seal_identity, LEGACY_IDENTITY_FILENAME, MAX_VAULT_BYTES, VAULT_FILENAME};
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
@@ -26,25 +27,53 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub fn init(dir: &Path) -> Result<Self> {
-        if dir.join("identity.json").exists() {
-            bail!("identity already exists: refusing to overwrite private keys");
+    /// Initialize a new profile with an encrypted vault, never a raw identity.json.
+    /// The passphrase is used only to derive a device-local key and is not retained.
+    pub fn init(dir: &Path, passphrase: &str) -> Result<Self> {
+        if dir.join(VAULT_FILENAME).exists() || dir.join(LEGACY_IDENTITY_FILENAME).exists() {
+            bail!("identity already exists: refusing to overwrite keys; use migrate-identity for v0.4");
         }
         private_directory(dir)?;
         private_directory(&dir.join("contacts"))?;
         let identity = Identity::generate();
-        write_new(&dir.join("identity.json"), &serde_json::to_vec_pretty(&identity)?)?;
+        let sealed = seal_identity(&identity, passphrase)?;
+        write_new(&dir.join(VAULT_FILENAME), &sealed)?;
         let profile = Self { dir: dir.to_path_buf(), identity: Arc::new(identity) };
-        // Initialise SQLite on each user's own device.
         LocalStore::open(dir)?;
         Ok(profile)
     }
 
-    pub fn load(dir: &Path) -> Result<Self> {
-        let identity: Identity = read_json(&dir.join("identity.json"))?;
-        // Validate key material, including identity version.
-        identity.contact_card()?;
+    /// Explicitly unlock the encrypted identity on this device. No plaintext fallback.
+    pub fn load(dir: &Path, passphrase: &str) -> Result<Self> {
+        if dir.join(LEGACY_IDENTITY_FILENAME).exists() {
+            bail!("unencrypted identity.json is still present: migrate or securely remove it before unlocking this profile");
+        }
+        check_private_file(&dir.join(VAULT_FILENAME))?;
+        let sealed = fs::read(dir.join(VAULT_FILENAME))?;
+        if sealed.len() > MAX_VAULT_BYTES { bail!("encrypted identity vault too large"); }
+        let identity = open_identity(&sealed, passphrase)?;
         Ok(Self { dir: dir.to_path_buf(), identity: Arc::new(identity) })
+    }
+
+    /// One-time migration from v0.4 plaintext key file. Creates a sealed vault
+    /// BEFORE deleting legacy material. Filesystem snapshots and backups may
+    /// still contain the old plaintext file and cannot be erased by this action.
+    pub fn migrate_legacy_identity(dir: &Path, passphrase: &str) -> Result<Self> {
+        let legacy = dir.join(LEGACY_IDENTITY_FILENAME);
+        let vault = dir.join(VAULT_FILENAME);
+        if vault.exists() { bail!("encrypted vault already exists: refusing to overwrite"); }
+        check_private_file(&legacy)?;
+        let legacy_bytes = fs::read(&legacy)?;
+        if legacy_bytes.len() > MAX_VAULT_BYTES { bail!("legacy identity file too large"); }
+        let identity: Identity = serde_json::from_slice(&legacy_bytes)?;
+        identity.contact_card()?;
+        let sealed = seal_identity(&identity, passphrase)?;
+        write_new(&vault, &sealed)?;
+        fs::remove_file(&legacy).with_context(|| format!(
+            "sealed vault created at {}, but could not remove legacy plaintext file {}; remove it manually",
+            vault.display(), legacy.display()
+        ))?;
+        Self::load(dir, passphrase)
     }
 
     pub fn dir(&self) -> &Path { &self.dir }
@@ -87,6 +116,23 @@ fn private_directory(path: &Path) -> Result<()> {
         builder.mode(0o700);
     }
     builder.create(path)?;
+    Ok(())
+}
+
+/// Refuse insecure permissions and symlinks for private identity files.
+fn check_private_file(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect private file {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("private identity file must be a regular file, not a symlink");
+    }
+    if meta.len() > MAX_VAULT_BYTES as u64 { bail!("private identity file too large"); }
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            bail!("identity vault permissions too broad; run chmod 600 {}", path.display());
+        }
+    }
     Ok(())
 }
 
@@ -331,8 +377,8 @@ mod tests {
     async fn offline_local_outbox_then_direct_delivery_with_signed_ack_and_dedup() {
         let a_dir = tempdir().unwrap();
         let b_dir = tempdir().unwrap();
-        let alice = Profile::init(a_dir.path()).unwrap();
-        let bob = Profile::init(b_dir.path()).unwrap();
+        let alice = Profile::init(a_dir.path(), "test passphrase for alice device").unwrap();
+        let bob = Profile::init(b_dir.path(), "test passphrase for bob device").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
         let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "offline and local 🦀").unwrap();
@@ -358,7 +404,7 @@ mod tests {
         bob_task.await.unwrap();
         assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
         assert_eq!(alice.store().unwrap().counts().unwrap().delivered, 1);
-        let stored = Profile::load(b_dir.path()).unwrap().store().unwrap().inbox().unwrap();
+        let stored = Profile::load(b_dir.path(), "test passphrase for bob device").unwrap().store().unwrap().inbox().unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0], envelope);
     }
@@ -367,8 +413,8 @@ mod tests {
     async fn automatic_retry_delivers_when_bob_comes_online() {
         let a_dir = tempdir().unwrap();
         let b_dir = tempdir().unwrap();
-        let alice = Profile::init(a_dir.path()).unwrap();
-        let bob = Profile::init(b_dir.path()).unwrap();
+        let alice = Profile::init(a_dir.path(), "test passphrase for alice device").unwrap();
+        let bob = Profile::init(b_dir.path(), "test passphrase for bob device").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
         let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "auto retry 🦀").unwrap();
@@ -404,15 +450,15 @@ mod tests {
         result.expect("automatic delivery did not occur");
         bob_server.await.unwrap();
         assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
-        assert_eq!(Profile::load(b_dir.path()).unwrap().store().unwrap().inbox().unwrap(), vec![envelope]);
+        assert_eq!(Profile::load(b_dir.path(), "test passphrase for bob device").unwrap().store().unwrap().inbox().unwrap(), vec![envelope]);
     }
 
     #[tokio::test]
     async fn tcp_ack_lost_then_udp_failover_is_idempotent() {
         let a_dir = tempdir().unwrap();
         let b_dir = tempdir().unwrap();
-        let alice = Profile::init(a_dir.path()).unwrap();
-        let bob = Profile::init(b_dir.path()).unwrap();
+        let alice = Profile::init(a_dir.path(), "test passphrase for alice device").unwrap();
+        let bob = Profile::init(b_dir.path(), "test passphrase for bob device").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
         let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "same envelope over two networks").unwrap();
@@ -459,8 +505,8 @@ mod tests {
     async fn all_routes_unavailable_keeps_ciphertext_queued() {
         let a_dir = tempdir().unwrap();
         let b_dir = tempdir().unwrap();
-        let alice = Profile::init(a_dir.path()).unwrap();
-        let bob = Profile::init(b_dir.path()).unwrap();
+        let alice = Profile::init(a_dir.path(), "test passphrase for alice device").unwrap();
+        let bob = Profile::init(b_dir.path(), "test passphrase for bob device").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
         let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "must survive").unwrap();
@@ -478,7 +524,7 @@ mod tests {
         assert_eq!(report.deferred, 1);
         assert_eq!(alice.store().unwrap().counts().unwrap().queued, 1);
         assert_eq!(bob.store().unwrap().counts().unwrap().received, 0);
-        let reopened = Profile::load(a_dir.path()).unwrap();
+        let reopened = Profile::load(a_dir.path(), "test passphrase for alice device").unwrap();
         assert_eq!(reopened.store().unwrap().queued_for(&envelope.to).unwrap(), vec![envelope]);
     }
 
@@ -492,4 +538,45 @@ mod tests {
         ack.signature = sign_receipt(&charlie, &encrypt_message(&alice, &charlie.contact_card().unwrap(), "hi").unwrap()).unwrap().signature;
         assert!(verify_receipt(&ack, &e, &bob.contact_card().unwrap()).is_err());
     }
+
+    #[test]
+    fn profile_vault_survives_restart_and_refuses_wrong_passphrase() {
+        let dir = tempdir().unwrap();
+        let alice = Profile::init(dir.path(), "this is a long test passphrase").unwrap();
+        let expected = alice.card().unwrap();
+        assert!(!dir.path().join("identity.json").exists());
+        assert!(dir.path().join("identity.vault").exists());
+        assert!(Profile::load(dir.path(), "wrong password").is_err());
+        assert_eq!(Profile::load(dir.path(), "this is a long test passphrase").unwrap().card().unwrap(), expected);
+    }
+
+    #[test]
+    fn plaintext_legacy_migration_requires_explicit_action() {
+        let dir = tempdir().unwrap();
+        let identity = Identity::generate();
+        let expected = identity.contact_card().unwrap();
+        write_new(&dir.path().join("identity.json"), &serde_json::to_vec(&identity).unwrap()).unwrap();
+        assert!(Profile::load(dir.path(), "this is a long test passphrase").is_err());
+        let migrated = Profile::migrate_legacy_identity(dir.path(), "this is a long test passphrase").unwrap();
+        assert_eq!(migrated.card().unwrap(), expected);
+        assert!(!dir.path().join("identity.json").exists());
+        assert!(dir.path().join("identity.vault").exists());
+        assert!(Profile::migrate_legacy_identity(dir.path(), "new passphrase for migration").is_err());
+    }
+
+
+    #[test]
+    fn migrating_legacy_keys_preserves_existing_local_outbox() {
+        let dir = tempdir().unwrap();
+        let old_identity = Identity::generate();
+        let destination = Identity::generate().contact_card().unwrap();
+        write_new(&dir.path().join("identity.json"), &serde_json::to_vec(&old_identity).unwrap()).unwrap();
+        let envelope = encrypt_message(&old_identity, &destination, "queued before migration").unwrap();
+        LocalStore::open(dir.path()).unwrap().queue_outgoing(&envelope).unwrap();
+
+        let unlocked = Profile::migrate_legacy_identity(dir.path(), "new passphrase for this device").unwrap();
+        assert_eq!(unlocked.card().unwrap(), old_identity.contact_card().unwrap());
+        assert_eq!(unlocked.store().unwrap().queued_for(&destination.id).unwrap(), vec![envelope]);
+    }
+
 }

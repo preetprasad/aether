@@ -5,3 +5,11 @@
 **/messages.sqlite3-*
 *.tmp
 .DS_Store
+
+# Never commit user profiles or local passphrases
+**/identity.vault
+**/*.pass
+**/*.passphrase
+**/contacts/
+**/alice-public.json
+**/bob-public.json

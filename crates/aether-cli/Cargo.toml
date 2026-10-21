@@ -10,6 +10,8 @@ aether-peer = { path = "../aether-peer" }
 aether-storage = { path = "../aether-storage" }
 aether-transport = { path = "../aether-transport" }
 anyhow.workspace = true
+rpassword.workspace = true
+zeroize.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

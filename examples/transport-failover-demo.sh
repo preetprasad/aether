@@ -19,38 +19,43 @@ trap cleanup EXIT
 
 cargo build --workspace
 CLI="$(pwd)/target/debug/aether-cli"
-"$CLI" init --dir "$ROOT/alice"
-"$CLI" init --dir "$ROOT/bob"
-"$CLI" card --dir "$ROOT/alice" --output "$ROOT/alice.json"
-"$CLI" card --dir "$ROOT/bob" --output "$ROOT/bob.json"
-"$CLI" add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json"
-"$CLI" add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json"
+printf 'aether demo passphrase for Alice only\n' >"$ROOT/alice.pass"
+printf 'aether demo passphrase for Bob only\n' >"$ROOT/bob.pass"
+chmod 600 "$ROOT/alice.pass" "$ROOT/bob.pass"
+alice() { "$CLI" --passphrase-file "$ROOT/alice.pass" "$@"; }
+bob() { "$CLI" --passphrase-file "$ROOT/bob.pass" "$@"; }
+alice init --dir "$ROOT/alice"
+bob init --dir "$ROOT/bob"
+alice card --dir "$ROOT/alice" --output "$ROOT/alice.json"
+bob card --dir "$ROOT/bob" --output "$ROOT/bob.json"
+alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json"
+bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json"
 BOB_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
 
-"$CLI" add-route --dir "$ROOT/alice" --to "$BOB_ID" --name primary-tcp \
+alice add-route --dir "$ROOT/alice" --to "$BOB_ID" --name primary-tcp \
   --transport tcp --address "127.0.0.1:$DEAD_TCP_PORT" --priority 10
-"$CLI" add-route --dir "$ROOT/alice" --to "$BOB_ID" --name backup-udp \
+alice add-route --dir "$ROOT/alice" --to "$BOB_ID" --name backup-udp \
   --transport udp --address "127.0.0.1:$BOB_UDP_PORT" --priority 20
-"$CLI" routes --dir "$ROOT/alice" --to "$BOB_ID"
+alice routes --dir "$ROOT/alice" --to "$BOB_ID"
 
 printf '\n[1] Alice starts and queues a message while Bob is offline.\n'
-"$CLI" run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
+alice run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
 ALICE_PID="$!"
 sleep 0.5
 kill -0 "$ALICE_PID"
-"$CLI" send --dir "$ROOT/alice" --to "$BOB_ID" --text 'Aether TCP to UDP failover - local storage only.'
+printf '%s' 'Aether TCP to UDP failover - local storage only.' | alice send --dir "$ROOT/alice" --to "$BOB_ID" --stdin
 sleep 0.7
-"$CLI" status --dir "$ROOT/alice"
+alice status --dir "$ROOT/alice"
 
 printf '\n[2] Bob starts a direct UDP listener while the TCP primary stays offline.\n'
-"$CLI" run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_TCP_PORT" \
+bob run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_TCP_PORT" \
   --udp-bind "127.0.0.1:$BOB_UDP_PORT" --poll-ms 200 >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 kill -0 "$BOB_PID"
 
 SUCCESS=0
 for i in $(seq 1 100); do
-  if "$CLI" status --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'; then
+  if alice status --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'; then
     SUCCESS=1
     break
   fi
@@ -64,7 +69,7 @@ fi
 if ! grep -q 'udp:backup-udp' "$ROOT/alice.log"; then
   printf 'Message delivered but selected transport was not UDP.\n'; cat "$ROOT/alice.log"; exit 1
 fi
-"$CLI" status --dir "$ROOT/alice"
-"$CLI" inbox --dir "$ROOT/bob"
-"$CLI" status --dir "$ROOT/bob"
+alice status --dir "$ROOT/alice"
+bob inbox --dir "$ROOT/bob"
+bob status --dir "$ROOT/bob"
 printf '\nSuccess: authenticated TCP->UDP fallback; no relay or central storage.\n'

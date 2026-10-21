@@ -1,33 +1,22 @@
-# Zero-central-storage contract
+# Zero-central-storage contract (unchanged in MVP 0.5)
 
-**Invariant:** Aether does not upload or store a user's private keys, contact
-list, message plaintext, encrypted envelopes, message queue or receipts on a
-central server. MVP 0.4 does not include a central service at all.
+**Non-negotiable invariant:** Aether runs without a central server. No cloud
+mailbox, relay database, central directory, account service, telemetry, message
+backup, key escrow or server-side message handling is implemented.
 
-## Allowed
+- **Alice's device** holds her password-encrypted identity vault, contact
+  cards, local SQLite ciphertext outbox and persistent retry state.
+- **Bob's device** holds his encrypted identity vault and ciphertext inbox.
+- A direct IP connection exchanges immutable signed encrypted envelopes and
+  signed delivery receipts; no intermediary is required on a reachable LAN.
+- Unavailable peer: the sender queues locally, and must eventually reconnect.
+  Aether cannot deliver worldwide/offline without a physical route, peer-owned
+  forwarding or another explicitly designed mechanism.
+- Future peer-owned devices may forward ciphertext only under explicit user
+  consent and separately documented policies. **Not in this MVP.**
 
-- Persist ciphertext and retry metadata in SQLite **on Alice's own device**.
-- Persist ciphertext and incoming delivery state in SQLite **on Bob's own device**.
-- Exchange public contact cards outside the protocol; users verify fingerprints.
-- Direct TCP and UDP over a reachable endpoint-to-endpoint connection.
-- Future optional forwarding only on explicitly participating peer-owned nodes
-  under separately documented consent and retention policy; **not in MVP 0.4**.
-
-## Forbidden in this MVP
-
-- Relay server or cloud message queue, even if ciphertext-only.
-- Central contact directory, analytics, telemetry or hidden cloud sync.
-- External decryption key escrow or server-side identity recovery.
-- Claims of cross-continent offline delivery without any intermediary or path.
-
-All routes are user-configured on the sending device and are not uploaded.
-An internet route needs the recipient to be directly reachable across the
-internet and the appropriate ports/firewalls configured. This is often not
-possible on consumer mobile connections. No NAT traversal is implemented.
-
-## Local risks
-
-`identity.json` currently holds private keys in plaintext, and SQLite routes,
-message IDs and metadata remain unencrypted. Protect both device profiles;
-these are unacceptable for production release until key storage and local
-confidentiality are hardened. A disk snapshot or OS backup may copy them.
+**Important local confidentiality limitation:** While the identity vault is
+passphrase-encrypted, the SQLite database is **not fully encrypted**. IDs,
+message timestamps, route IP addresses and status are readable to anyone who
+can access the database, even though message bodies are ciphertext. Local
+backups must be protected and future database encryption needs design review.

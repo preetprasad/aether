@@ -8,12 +8,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 pub use crate::protocol::ContactCard;
 
-/// Prototype on-disk identity. Contains raw private keys: protect this file.
-#[derive(Serialize, Deserialize)]
+/// Private keys are held in memory only while a local profile is unlocked.
+/// Serialize ONLY inside the authenticated, passphrase-encrypted identity vault.
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct Identity {
     pub version: u8,
     pub signing_secret: String,
@@ -22,27 +24,27 @@ pub struct Identity {
 
 impl Identity {
     pub fn generate() -> Self {
-        let mut signing_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut signing_bytes);
-        let mut encryption_bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut encryption_bytes);
+        let mut signing_bytes = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut signing_bytes[..]);
+        let mut encryption_bytes = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut encryption_bytes[..]);
         Self {
             version: PROTOCOL_VERSION,
-            signing_secret: hex::encode(signing_bytes),
-            encryption_secret: hex::encode(encryption_bytes),
+            signing_secret: hex::encode(&signing_bytes[..]),
+            encryption_secret: hex::encode(&encryption_bytes[..]),
         }
     }
 
     fn signing_key(&self) -> Result<SigningKey> {
         if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
-        let secret: [u8; 32] = decode_array(&self.signing_secret)?;
+        let secret = Zeroizing::new(decode_array::<32>(&self.signing_secret)?);
         Ok(SigningKey::from_bytes(&secret))
     }
 
     fn encryption_key(&self) -> Result<StaticSecret> {
         if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
-        let secret: [u8; 32] = decode_array(&self.encryption_secret)?;
-        Ok(StaticSecret::from(secret))
+        let secret = Zeroizing::new(decode_array::<32>(&self.encryption_secret)?);
+        Ok(StaticSecret::from(*secret))
     }
 
     pub fn contact_card(&self) -> Result<ContactCard> {

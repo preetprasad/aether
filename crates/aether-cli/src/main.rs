@@ -2,13 +2,18 @@ use aether_core::{decrypt_message, encrypt_message};
 use aether_peer::{listen, listen_udp, read_json, run_device_with_udp, send_direct, send_over_routes, Profile};
 use aether_storage::PeerRoute;
 use aether_transport::TransportRegistry;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use std::{path::PathBuf, time::Duration};
+use std::{fs, io::Read, path::{Path, PathBuf}, time::Duration};
+use zeroize::Zeroizing;
 
 #[derive(Parser)]
 #[command(name = "aether-cli", about = "Aether: local-first encrypted direct-peer messenger MVP")]
 struct Args {
+    /// Read the device passphrase from a private file (mode 0600).
+    /// For unattended demos/tests only; prefer a hidden interactive prompt.
+    #[arg(long, global = true, value_name = "PATH")]
+    passphrase_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -17,6 +22,8 @@ struct Args {
 enum Command {
     /// Create a local identity and a private device-side SQLite database.
     Init { #[arg(long)] dir: PathBuf },
+    /// Explicit, one-time conversion of an old unencrypted v0.4 identity.json.
+    MigrateIdentity { #[arg(long)] dir: PathBuf },
     /// Display a shareable PUBLIC contact card, or write a JSON file.
     Card { #[arg(long)] dir: PathBuf, #[arg(long)] output: Option<PathBuf> },
     /// Import a pinned contact; verify its fingerprint out of band first!
@@ -25,7 +32,9 @@ enum Command {
     Send {
         #[arg(long)] dir: PathBuf,
         #[arg(long)] to: String,
-        #[arg(long)] text: String,
+        #[arg(long, conflicts_with = "stdin")] text: Option<String>,
+        /// Read the message from stdin instead of leaking plaintext into process arguments.
+        #[arg(long)] stdin: bool,
         #[arg(long)] peer: Option<String>,
     },
     /// Pin an explicit direct IP:port route on THIS device (no directory server).
@@ -82,17 +91,62 @@ enum Command {
     Status { #[arg(long)] dir: PathBuf },
 }
 
+/// Avoid leaking a private key-unlock passphrase through argv or shell history.
+fn ask_passphrase(path: Option<&Path>, new_identity: bool) -> Result<Zeroizing<String>> {
+    if let Some(path) = path {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("cannot read passphrase file {}", path.display()))?;
+        if !meta.file_type().is_file() { bail!("passphrase file must be a regular file"); }
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                bail!("passphrase file is accessible to others; run chmod 600 {}", path.display());
+            }
+        }
+        if meta.len() > 1026 { bail!("passphrase file too large"); }
+        let mut text = Zeroizing::new(fs::read_to_string(path)?);
+        // A trailing line break is a file convention, not part of the passphrase.
+        while text.ends_with('\n') || text.ends_with('\r') { text.pop(); }
+        return Ok(text);
+    }
+    let pass = Zeroizing::new(rpassword::prompt_password(if new_identity {
+        "Create device passphrase: "
+    } else {
+        "Unlock device passphrase: "
+    })?);
+    if new_identity {
+        let confirmation = Zeroizing::new(rpassword::prompt_password("Confirm device passphrase: ")?);
+        if *pass != *confirmation { bail!("passphrases did not match"); }
+    }
+    Ok(pass)
+}
+
+fn load_profile(dir: &Path, passphrase_file: Option<&Path>) -> Result<Profile> {
+    let pass = ask_passphrase(passphrase_file, false)?;
+    Profile::load(dir, pass.as_str())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Args::parse().command {
+    let Args { passphrase_file, command } = Args::parse();
+    let password_file = passphrase_file.as_deref();
+    match command {
         Command::Init { dir } => {
-            let profile = Profile::init(&dir)?;
+            let pass = ask_passphrase(password_file, true)?;
+            let profile = Profile::init(&dir, pass.as_str())?;
             println!("Created identity {}", profile.card()?.id);
             println!("Local database: {}", dir.join("messages.sqlite3").display());
-            println!("WARNING: private keys are stored unencrypted in identity.json in this prototype.");
+            println!("Private identity sealed in {}", dir.join("identity.vault").display());
+            println!("Keep your passphrase safe: this MVP has no account recovery service.");
+        }
+        Command::MigrateIdentity { dir } => {
+            let pass = ask_passphrase(password_file, true)?;
+            let profile = Profile::migrate_legacy_identity(&dir, pass.as_str())?;
+            println!("Migrated identity {} to encrypted local vault", profile.card()?.id);
+            println!("IMPORTANT: Remove older copies/backups of unencrypted identity.json yourself.");
         }
         Command::Card { dir, output } => {
-            let card = Profile::load(&dir)?.card()?;
+            let card = load_profile(&dir, password_file)?.card()?;
             let json = serde_json::to_string_pretty(&card)?;
             if let Some(path) = output {
                 use std::{fs::OpenOptions, io::Write};
@@ -104,16 +158,26 @@ async fn main() -> Result<()> {
             } else { println!("{json}"); }
         }
         Command::AddContact { dir, file } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             let card = read_json(&file)?;
             profile.add_contact(&card)?;
             println!("Pinned contact {}", card.id);
             println!("Verify the fingerprint over an independent trusted channel.");
         }
-        Command::Send { dir, to, text, peer } => {
-            let profile = Profile::load(&dir)?;
+        Command::Send { dir, to, text, stdin, peer } => {
+            let plaintext = if stdin {
+                let mut input = String::new();
+                std::io::stdin().take(2049).read_to_string(&mut input)?;
+                input
+            } else {
+                text.context("send requires --stdin or --text (prefer --stdin for privacy)")?
+            };
+            let plaintext = Zeroizing::new(plaintext);
+            if plaintext.len() > 2048 { bail!("message is too long (maximum 2048 UTF-8 bytes)"); }
+            if !stdin { eprintln!("WARNING: --text exposes plaintext to shell history/process arguments; use --stdin."); }
+            let profile = load_profile(&dir, password_file)?;
             let card = profile.contact(&to)?;
-            let encrypted = encrypt_message(profile.identity(), &card, &text)?;
+            let encrypted = encrypt_message(profile.identity(), &card, &plaintext)?;
             // Commit BEFORE attempting network I/O.
             profile.store()?.queue_outgoing(&encrypted)?;
             println!("Queued locally (encrypted): {}", encrypted.message_id);
@@ -131,26 +195,26 @@ async fn main() -> Result<()> {
             }
         }
         Command::SetPeer { dir, to, address } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?; // only persist routes for a pinned identity
             profile.store()?.set_peer_endpoint(&to, &address)?;
             println!("Saved direct route to {to}: {address} on this device only.");
             println!("Note: the route is not cryptographic identity verification.");
         }
         Command::AddRoute { dir, to, name, transport, address, priority } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?;
             profile.store()?.upsert_route(&to, &name, &transport, &address, priority)?;
             println!("Local route {name}: {transport}://{address} (priority {priority}) for {to}");
         }
         Command::RemoveRoute { dir, to, name } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?;
             profile.store()?.remove_route(&to, &name)?;
             println!("Removed local route {name} (queued ciphertext retained)");
         }
         Command::Routes { dir, to } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?;
             let routes = profile.store()?.routes_for(&to)?;
             if routes.is_empty() { println!("No direct routes configured for {to}"); }
@@ -159,7 +223,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Peer { dir, to } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?;
             match profile.store()?.peer_endpoint(&to)? {
                 Some(address) => println!("Saved direct route for {to}: {address}"),
@@ -167,13 +231,13 @@ async fn main() -> Result<()> {
             }
         }
         Command::Run { dir, bind, poll_ms, udp_bind } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             println!("Local-first daemon: no central connection or central message storage.");
             println!("Polling local outbox every {poll_ms} ms. Press Ctrl+C to stop.");
             run_device_with_udp(profile, &bind, udp_bind.as_deref(), Duration::from_millis(poll_ms)).await?;
         }
         Command::Flush { dir, to, peer } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             let recipient = profile.contact(&to)?;
             let routes = match peer {
                 Some(address) => vec![PeerRoute {
@@ -199,15 +263,15 @@ async fn main() -> Result<()> {
             println!("Delivered {delivered}/{}; remaining ciphertext stays local.", pending.len());
         }
         Command::Listen { dir, bind } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             listen(profile, &bind).await?;
         }
         Command::ListenUdp { dir, bind } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             listen_udp(profile, &bind).await?;
         }
         Command::Inbox { dir } => {
-            let profile = Profile::load(&dir)?;
+            let profile = load_profile(&dir, password_file)?;
             let messages = profile.store()?.inbox()?;
             if messages.is_empty() { println!("No received messages on this device."); }
             for message in messages {
@@ -222,7 +286,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Status { dir } => {
-            let count = Profile::load(&dir)?.store()?.counts()?;
+            let count = load_profile(&dir, password_file)?.store()?.counts()?;
             println!("On this device: {} queued, {} delivered, {} received", count.queued, count.delivered, count.received);
         }
     }

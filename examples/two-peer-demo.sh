@@ -17,34 +17,39 @@ trap cleanup EXIT
 
 cargo build --workspace
 CLI="$(pwd)/target/debug/aether-cli"
-"$CLI" init --dir "$ROOT/alice"
-"$CLI" init --dir "$ROOT/bob"
-"$CLI" card --dir "$ROOT/alice" --output "$ROOT/alice.json"
-"$CLI" card --dir "$ROOT/bob" --output "$ROOT/bob.json"
-"$CLI" add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json"
-"$CLI" add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json"
+printf 'aether demo passphrase for Alice only\n' >"$ROOT/alice.pass"
+printf 'aether demo passphrase for Bob only\n' >"$ROOT/bob.pass"
+chmod 600 "$ROOT/alice.pass" "$ROOT/bob.pass"
+alice() { "$CLI" --passphrase-file "$ROOT/alice.pass" "$@"; }
+bob() { "$CLI" --passphrase-file "$ROOT/bob.pass" "$@"; }
+alice init --dir "$ROOT/alice"
+bob init --dir "$ROOT/bob"
+alice card --dir "$ROOT/alice" --output "$ROOT/alice.json"
+bob card --dir "$ROOT/bob" --output "$ROOT/bob.json"
+alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json"
+bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json"
 BOB_ID="$(python3 -c 'import sys,json;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
-"$CLI" set-peer --dir "$ROOT/alice" --to "$BOB_ID" --address "127.0.0.1:$BOB_PORT"
+alice set-peer --dir "$ROOT/alice" --to "$BOB_ID" --address "127.0.0.1:$BOB_PORT"
 
 printf '\n[1] Alice runs in the background; Bob is offline.\n'
-"$CLI" run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
+alice run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
 ALICE_PID="$!"
 sleep 0.5
 kill -0 "$ALICE_PID"
-"$CLI" send --dir "$ROOT/alice" --to "$BOB_ID" --text 'Automatic direct delivery, no central server.'
+printf '%s' 'Automatic direct delivery, no central server.' | alice send --dir "$ROOT/alice" --to "$BOB_ID" --stdin
 sleep 1
 printf 'Alice's\''s local status while Bob is offline:\n'
-"$CLI" status --dir "$ROOT/alice"
+alice status --dir "$ROOT/alice"
 
 printf '\n[2] Bob comes online; Alice must automatically retry WITHOUT a flush command.\n'
-"$CLI" run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_PORT" --poll-ms 200 >"$ROOT/bob.log" 2>&1 &
+bob run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_PORT" --poll-ms 200 >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 kill -0 "$BOB_PID"
 
 # Poll for the recipient-signed delivery ACK (upper bound 25 seconds).
 SUCCESS=0
 for i in $(seq 1 100); do
-  if "$CLI" status --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'; then
+  if alice status --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'; then
     SUCCESS=1
     break
   fi
@@ -56,7 +61,7 @@ if [[ "$SUCCESS" -ne 1 ]]; then
   exit 1
 fi
 printf '\n[3] Alice delivered automatically, with signed ACK.\n'
-"$CLI" status --dir "$ROOT/alice"
-"$CLI" inbox --dir "$ROOT/bob"
-"$CLI" status --dir "$ROOT/bob"
+alice status --dir "$ROOT/alice"
+bob inbox --dir "$ROOT/bob"
+bob status --dir "$ROOT/bob"
 printf '\nSuccess: no central relay, no central database, no manual flush.\n'

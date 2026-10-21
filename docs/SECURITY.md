@@ -1,43 +1,31 @@
-# Aether MVP 0.5 — security assessment
+# Aether MVP 0.6 — security status
 
-**Prototype only. Not audited. Not appropriate for confidential or high-risk communication.**
+**Experimental software. Not audited. Do not use for sensitive/high-risk communication.**
 
-## Implemented, subject to compilation and test execution
+The main change from MVP 0.5 is whole-database **SQLCipher** encryption with a device-local, domain-separated HKDF key derived from the unlocked identity. It protects local message/route database pages and refuses the old plaintext DB by default. Existing identities remain passphrase-sealed in `identity.vault` (Argon2id + XChaCha20-Poly1305), and messages remain signed/recipient-encrypted with a prototype E2EE design.
 
-- Locally generated, signed Ed25519/X25519 contact cards; users must
-  independently verify fingerprints to prevent impersonation.
-- Device-local `identity.vault` authenticated encryption (Argon2id-derived key,
-  XChaCha20-Poly1305). Fresh random KDF salt and AEAD nonce; private file modes
-  and symlink rejection for key material on Unix.
-- Per-message experimental ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305
-  ciphertext and Ed25519 signature, verified against pinned contacts.
-- Recipient-signed durable-delivery ACK, unchanged ciphertext across transports,
-  offline on-device outbox and duplicate suppression.
-- TCP framing and constrained UDP payload sizes. No central server/relay/queue.
-- Passwords prompted without terminal echo; `send --stdin` avoids exposing
-  plaintext in command-line arguments.
+## What the database encryption does and does not protect
 
-## Unresolved threats
-
-| Threat or property | Current status |
+| Asset or threat | MVP 0.6 status |
 |---|---|
-| Compromised unlocked computer | Private keys are in process memory; not protected. |
-| Database confidentiality | **Not encrypted**: metadata, route addresses, IDs, timing visible locally. Envelopes contain authenticated ciphertext. |
-| True forward secrecy | **Not present.** Compromising recipient's static X25519 private key may decrypt captured historical messages. |
-| Post-compromise recovery | Not present. No Double Ratchet / PQXDH / MLS session evolution. |
-| Out-of-band identity verification | Manual. Self-signed public cards do not prove real-world identity. |
-| Transport metadata | Visible. TCP and UDP are not tunnel-encrypted; payload encryption does not hide IPs, timing or peer IDs. |
-| Public-network exposure | No rate limits, replay expiry, DoS throttling, congestion/fragmentation or abuse hardening. |
-| Secure erasure | Old keys may remain in backups, APFS snapshots, SSD wear-leveling, swap, logs or crash dumps. |
-| Passphrase attacks | No remote attack surface on password guessing; stolen vaults permit offline guessing. Strength depends on passphrase and KDF parameters. |
-| Hardware storage | No Secure Enclave, OS Keychain or Android Keystore yet. |
-| Wire/crypto review | No independent security audit, threat-model signoff or fuzzing. |
+| Raw DB page contents (envelopes, IDs, routes, retry data, indexes) | SQLCipher-encrypted at rest |
+| Database key persistence | Derivation from private identity; no separately persisted key |
+| Migration from older plaintext SQLite | Explicit, verified export, fail-closed normal startup |
+| Local identity private keys | Passphrase vault at rest |
+| Public contact cards and contact filenames | **Not encrypted; stored separately on device** |
+| Sender/recipient, IP addresses, timings on the network | **Not hidden** |
+| Compromised unlocked device / process memory | **Not protected** |
+| Previous plaintext filesystem backups/snapshots | **Not retroactively protected** |
+| Forward secrecy and post-compromise recovery | **Not implemented** |
+| Strong out-of-band peer identity verification UI | **Not implemented** |
+| Remote denial-of-service / traffic analysis | **Not solved** |
+| HSM / Keychain / Secure Enclave / Android Keystore | **Not implemented** |
+| Third-party cryptographic review / fuzzing | **Not completed** |
 
-`identity.vault` encryption is independent of the *message* E2EE. Protecting
-storage at rest does not retrofit forward secrecy or anonymous routing.
+The database key depends on identity secrets. If those secrets are stolen, an attacker can derive the same key and decrypt old database copies. Encrypting the DB does not fix the custom message protocol's lack of forward secrecy. A user changing only their vault passphrase will not rotate the DB key.
 
-## Required before real-world use
+No component communicates with a central identity provider, relay, or storage server. As a consequence, messages cannot be delivered while both endpoints are unreachable unless future **peer-controlled** forwarding infrastructure is explicitly introduced.
 
-Integrate a publicly reviewed, maintained secure messaging protocol and key
-lifecycle, add local database protection, reduce metadata leakage, rate-limit
-untrusted connections, fuzz parsers, and conduct third-party security review.
+The migration can leave traces in OS snapshots, SSD wear leveling, page caches, crash dumps or separately created backups. Do not mistake deletion of the legacy file for secure erasure.
+
+See `ENCRYPTED_STORAGE_0_6.md` for implementation and migration failure recovery details.

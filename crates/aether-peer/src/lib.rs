@@ -1,5 +1,5 @@
 //! Direct peer networking and per-device profiles. No relay or central server.
-//! Wire v0.4 retained, with a new encrypted local identity vault in v0.5.
+//! Wire v0.4 retained; v0.6 encrypts each device's entire SQLite database.
 use aether_core::{
     decrypt_message, sign_receipt, ContactCard, DeliveryReceipt, Envelope, Identity, PeerFrame,
 };
@@ -39,7 +39,7 @@ impl Profile {
         let sealed = seal_identity(&identity, passphrase)?;
         write_new(&dir.join(VAULT_FILENAME), &sealed)?;
         let profile = Self { dir: dir.to_path_buf(), identity: Arc::new(identity) };
-        LocalStore::open(dir)?;
+        profile.store()?;
         Ok(profile)
     }
 
@@ -79,7 +79,13 @@ impl Profile {
     pub fn dir(&self) -> &Path { &self.dir }
     pub fn identity(&self) -> &Identity { &self.identity }
     pub fn card(&self) -> Result<ContactCard> { self.identity.contact_card() }
-    pub fn store(&self) -> Result<LocalStore> { LocalStore::open(&self.dir) }
+    pub fn store(&self) -> Result<LocalStore> { LocalStore::open(&self.dir, self.identity.as_ref()) }
+
+    /// Explicit conversion of device-local v0.5 plaintext SQLite storage.
+    /// Stop other processes and back up the profile before running.
+    pub fn migrate_local_storage(&self) -> Result<()> {
+        aether_storage::migrate_storage(&self.dir, self.identity.as_ref())
+    }
 
     pub fn add_contact(&self, card: &ContactCard) -> Result<()> {
         card.verify()?;
@@ -572,10 +578,25 @@ mod tests {
         let destination = Identity::generate().contact_card().unwrap();
         write_new(&dir.path().join("identity.json"), &serde_json::to_vec(&old_identity).unwrap()).unwrap();
         let envelope = encrypt_message(&old_identity, &destination, "queued before migration").unwrap();
-        LocalStore::open(dir.path()).unwrap().queue_outgoing(&envelope).unwrap();
-
+        {
+            let db = rusqlite::Connection::open(dir.path().join("messages.sqlite3")).unwrap();
+            db.execute_batch("CREATE TABLE envelopes (message_id TEXT PRIMARY KEY, direction TEXT NOT NULL,
+                peer_id TEXT NOT NULL, envelope_json TEXT NOT NULL, status TEXT NOT NULL,
+                sent_at_ms INTEGER NOT NULL); 
+                CREATE TABLE peer_endpoints (peer_id TEXT PRIMARY KEY, address TEXT NOT NULL);
+                CREATE TABLE peer_routes (peer_id TEXT, name TEXT, scheme TEXT, address TEXT, priority INTEGER);").unwrap();
+            db.execute("INSERT INTO envelopes VALUES (?1,'out',?2,?3,'queued',?4)",
+                rusqlite::params![envelope.message_id, envelope.to,
+                serde_json::to_string(&envelope).unwrap(), envelope.sent_at_ms]).unwrap();
+        }
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path().join("messages.sqlite3"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let unlocked = Profile::migrate_legacy_identity(dir.path(), "new passphrase for this device").unwrap();
         assert_eq!(unlocked.card().unwrap(), old_identity.contact_card().unwrap());
+        assert!(unlocked.store().is_err()); // plaintext DB must never be silently opened
+        unlocked.migrate_local_storage().unwrap();
         assert_eq!(unlocked.store().unwrap().queued_for(&destination.id).unwrap(), vec![envelope]);
     }
 

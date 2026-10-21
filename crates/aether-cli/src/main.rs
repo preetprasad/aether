@@ -20,10 +20,13 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a local identity and a private device-side SQLite database.
+    /// Create an encrypted identity and a SQLCipher-protected local database.
     Init { #[arg(long)] dir: PathBuf },
     /// Explicit, one-time conversion of an old unencrypted v0.4 identity.json.
     MigrateIdentity { #[arg(long)] dir: PathBuf },
+    /// Upgrade a plaintext v0.5 SQLite database to whole-file encrypted SQLCipher.
+    /// All other processes using the profile must be stopped first.
+    MigrateStorage { #[arg(long)] dir: PathBuf },
     /// Display a shareable PUBLIC contact card, or write a JSON file.
     Card { #[arg(long)] dir: PathBuf, #[arg(long)] output: Option<PathBuf> },
     /// Import a pinned contact; verify its fingerprint out of band first!
@@ -85,7 +88,7 @@ enum Command {
         #[arg(long)] dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:7879")] bind: String,
     },
-    /// Decrypt only for display; SQLite itself contains encrypted envelopes.
+    /// Decrypt only for display; SQLCipher encrypts entire local database pages.
     Inbox { #[arg(long)] dir: PathBuf },
     /// Count messages persisted on THIS device.
     Status { #[arg(long)] dir: PathBuf },
@@ -135,7 +138,7 @@ async fn main() -> Result<()> {
             let pass = ask_passphrase(password_file, true)?;
             let profile = Profile::init(&dir, pass.as_str())?;
             println!("Created identity {}", profile.card()?.id);
-            println!("Local database: {}", dir.join("messages.sqlite3").display());
+            println!("Encrypted local database: {}", dir.join("messages.sqlite3").display());
             println!("Private identity sealed in {}", dir.join("identity.vault").display());
             println!("Keep your passphrase safe: this MVP has no account recovery service.");
         }
@@ -144,6 +147,12 @@ async fn main() -> Result<()> {
             let profile = Profile::migrate_legacy_identity(&dir, pass.as_str())?;
             println!("Migrated identity {} to encrypted local vault", profile.card()?.id);
             println!("IMPORTANT: Remove older copies/backups of unencrypted identity.json yourself.");
+        }
+        Command::MigrateStorage { dir } => {
+            let profile = load_profile(&dir, password_file)?;
+            profile.migrate_local_storage()?;
+            println!("Device-local SQLite migrated and verified with SQLCipher encryption.");
+            println!("NOTE: Pre-migration copies may remain in OS backups/snapshots; handle them separately.");
         }
         Command::Card { dir, output } => {
             let card = load_profile(&dir, password_file)?.card()?;

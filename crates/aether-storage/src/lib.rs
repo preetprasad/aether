@@ -1,9 +1,11 @@
 //! Per-device SQLite persistence. NO central service or server database.
 //! Only encrypted envelopes enter message rows; keys remain in the local profile.
-use aether_core::Envelope;
+mod cipher;
+pub use cipher::migrate_storage;
+use aether_core::{Envelope, Identity};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::{fs, fs::OpenOptions, net::SocketAddr, path::Path, time::Duration};
+use std::{net::SocketAddr, path::Path};
 
 pub struct LocalStore {
     db: Connection,
@@ -53,25 +55,8 @@ pub fn retry_delay_ms(failed_attempts: u32, message_id: &str) -> u64 {
 
 impl LocalStore {
     /// Only use a profile directory controlled by this device's user.
-    pub fn open(profile_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(profile_dir)?;
-        let db_path = profile_dir.join("messages.sqlite3");
-        if !db_path.exists() {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)] {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            match opts.open(&db_path) {
-                Ok(_) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let db = Connection::open(&db_path)
-            .with_context(|| format!("cannot open local SQLite database at {}", db_path.display()))?;
-        db.busy_timeout(Duration::from_secs(5))?;
+    pub fn open(profile_dir: &Path, identity: &Identity) -> Result<Self> {
+        let db = cipher::open_encrypted(profile_dir, identity)?;
         db.execute_batch(
             "PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS envelopes (
@@ -356,6 +341,7 @@ mod tests {
     use super::*;
     use aether_core::{encrypt_message, Identity};
     use tempfile::tempdir;
+    use std::fs;
 
     #[test]
     fn local_outbox_survives_reopen_and_only_stores_ciphertext() {
@@ -364,11 +350,11 @@ mod tests {
         let bob = Identity::generate();
         let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "private hello").unwrap();
         {
-            let store = LocalStore::open(temp.path()).unwrap();
+            let store = LocalStore::open(temp.path(), &alice).unwrap();
             store.queue_outgoing(&e).unwrap();
             assert_eq!(store.counts().unwrap().queued, 1);
         }
-        let store = LocalStore::open(temp.path()).unwrap();
+        let store = LocalStore::open(temp.path(), &alice).unwrap();
         assert_eq!(store.queued_for(&bob.contact_card().unwrap().id).unwrap(), vec![e.clone()]);
         let bytes = fs::read(temp.path().join("messages.sqlite3")).unwrap();
         assert!(!bytes.windows(b"private hello".len()).any(|slice| slice == b"private hello"));
@@ -380,9 +366,9 @@ mod tests {
     #[test]
     fn incoming_retransmission_is_idempotent_and_rejects_collisions() {
         let temp = tempdir().unwrap();
-        let store = LocalStore::open(temp.path()).unwrap();
         let alice = Identity::generate();
         let bob = Identity::generate();
+        let store = LocalStore::open(temp.path(), &bob).unwrap();
         let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello").unwrap();
         assert!(store.accept_incoming(&e).unwrap());
         assert!(!store.accept_incoming(&e).unwrap());
@@ -400,7 +386,7 @@ mod tests {
         let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "offline").unwrap();
         let peer_id = bob.contact_card().unwrap().id;
         {
-            let store = LocalStore::open(temp.path()).unwrap();
+            let store = LocalStore::open(temp.path(), &alice).unwrap();
             store.queue_outgoing(&e).unwrap();
             assert!(store.due_outgoing(10_000, 16).unwrap().is_empty()); // no route
             assert!(store.set_peer_endpoint(&peer_id, "not-a-host").is_err());
@@ -410,7 +396,7 @@ mod tests {
             assert!(next >= 11_000 && next <= 11_200);
             assert!(store.due_outgoing(10_000, 16).unwrap().is_empty());
         }
-        let store = LocalStore::open(temp.path()).unwrap();
+        let store = LocalStore::open(temp.path(), &alice).unwrap();
         assert_eq!(store.peer_endpoint(&peer_id).unwrap(), Some("127.0.0.1:7878".into()));
         assert!(store.due_outgoing(10_999, 16).unwrap().is_empty());
         assert_eq!(store.due_outgoing(11_201, 16).unwrap().len(), 1);
@@ -426,7 +412,7 @@ mod tests {
         let bob = Identity::generate();
         let peer = bob.contact_card().unwrap().id;
         let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello").unwrap();
-        let store = LocalStore::open(temp.path()).unwrap();
+        let store = LocalStore::open(temp.path(), &alice).unwrap();
         store.queue_outgoing(&e).unwrap();
         store.set_peer_endpoint(&peer, "127.0.0.1:9998").unwrap();
         store.record_failed_attempt(&e, 1_000_000).unwrap();
@@ -445,20 +431,65 @@ mod tests {
         let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "routing").unwrap();
         let peer = bob.contact_card().unwrap().id;
         {
-            let store = LocalStore::open(temp.path()).unwrap();
+            let store = LocalStore::open(temp.path(), &alice).unwrap();
             store.queue_outgoing(&e).unwrap();
             store.set_peer_endpoint(&peer, "127.0.0.1:4441").unwrap();
             store.upsert_route(&peer, "fast-udp", "udp", "127.0.0.1:4442", 10).unwrap();
             let routes = store.routes_for(&peer).unwrap();
             assert_eq!(routes.iter().map(|r| r.scheme.as_str()).collect::<Vec<_>>(), vec!["udp", "tcp"]);
         }
-        let store = LocalStore::open(temp.path()).unwrap();
+        let store = LocalStore::open(temp.path(), &alice).unwrap();
         let pending = store.due_outgoing(1_000_000, 10).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].routes.len(), 2);
         store.remove_route(&peer, "fast-udp").unwrap();
         assert_eq!(store.routes_for(&peer).unwrap().len(), 1);
         assert_eq!(store.queued_for(&peer).unwrap(), vec![e]);
+    }
+
+    #[test]
+    fn whole_database_encryption_hides_routes_and_rejects_foreign_identity() {
+        let dir = tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let peer = bob.contact_card().unwrap().id;
+        let message = encrypt_message(&alice, &bob.contact_card().unwrap(), "payload").unwrap();
+        {
+            let store = LocalStore::open(dir.path(), &alice).unwrap();
+            store.queue_outgoing(&message).unwrap();
+            store.upsert_route(&peer, "backup", "tcp", "127.0.0.1:7788", 10).unwrap();
+        }
+        let contents = fs::read(dir.path().join("messages.sqlite3")).unwrap();
+        assert!(!contents.starts_with(b"SQLite format 3\0"));
+        assert!(!contents.windows(peer.len()).any(|part| part == peer.as_bytes()));
+        assert!(!contents.windows(14).any(|part| part == b"127.0.0.1:7788"));
+        assert!(LocalStore::open(dir.path(), &bob).is_err());
+        let reopened = LocalStore::open(dir.path(), &alice).unwrap();
+        assert_eq!(reopened.queued_for(&peer).unwrap(), vec![message]);
+        assert_eq!(reopened.routes_for(&peer).unwrap()[0].address, "127.0.0.1:7788");
+    }
+
+    #[test]
+    fn refuses_plaintext_database_until_explicit_migration() {
+        let dir = tempdir().unwrap();
+        let alice = Identity::generate();
+        let legacy = Connection::open(dir.path().join("messages.sqlite3")).unwrap();
+        legacy.execute_batch("CREATE TABLE envelopes (
+            message_id TEXT PRIMARY KEY, direction TEXT, peer_id TEXT,
+            envelope_json TEXT, status TEXT, sent_at_ms INTEGER
+        );").unwrap();
+        drop(legacy);
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path().join("messages.sqlite3"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(LocalStore::open(dir.path(), &alice).is_err());
+        migrate_storage(dir.path(), &alice).unwrap();
+        assert!(!fs::read(dir.path().join("messages.sqlite3")).unwrap().starts_with(b"SQLite format 3\0"));
+        assert!(!dir.path().join("messages.sqlite3.legacy-plaintext").exists());
+        assert!(LocalStore::open(dir.path(), &alice).is_ok());
+        // Idempotent command is safe when the database is already encrypted.
+        migrate_storage(dir.path(), &alice).unwrap();
     }
 
     #[test]
@@ -476,7 +507,13 @@ mod tests {
             db.execute("INSERT INTO envelopes VALUES (?1, 'out', ?2, ?3, 'queued', ?4)",
                 params![e.message_id, e.to, serde_json::to_string(&e).unwrap(), e.sent_at_ms]).unwrap();
         }
-        let store = LocalStore::open(temp.path()).unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp.path().join("messages.sqlite3"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(LocalStore::open(temp.path(), &alice).is_err());
+        migrate_storage(temp.path(), &alice).unwrap();
+        let store = LocalStore::open(temp.path(), &alice).unwrap();
         assert_eq!(store.queued_for(&e.to).unwrap(), vec![e.clone()]);
         store.set_peer_endpoint(&e.to, "127.0.0.1:1234").unwrap();
         assert_eq!(store.due_outgoing(u64::MAX / 4, 3).unwrap().len(), 1);

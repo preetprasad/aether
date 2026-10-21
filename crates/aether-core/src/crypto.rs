@@ -47,6 +47,24 @@ impl Identity {
         Ok(StaticSecret::from(*secret))
     }
 
+    /// A separate, domain-separated key for SQLCipher's on-device database.
+    /// Never put this key in a CLI argument, log, network frame, or filesystem.
+    /// The encrypted identity vault is the only durable home of its inputs.
+    /// Rotating this identity changes the database key: export/re-encrypt first.
+    pub fn local_database_key(&self) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
+        let signing = Zeroizing::new(decode_array::<32>(&self.signing_secret)?);
+        let encryption = Zeroizing::new(decode_array::<32>(&self.encryption_secret)?);
+        let mut seed = Zeroizing::new([0u8; 64]);
+        seed[..32].copy_from_slice(&signing[..]);
+        seed[32..].copy_from_slice(&encryption[..]);
+        let hkdf = Hkdf::<Sha256>::new(Some(b"AETHER_LOCAL_STORAGE_KEY_V1"), &seed[..]);
+        let mut key = Zeroizing::new([0u8; 32]);
+        hkdf.expand(b"SQLCipher 4 / aether device database / 0.6", &mut key[..])
+            .map_err(|_| anyhow::anyhow!("could not derive local database key"))?;
+        Ok(key)
+    }
+
     pub fn contact_card(&self) -> Result<ContactCard> {
         let signing = self.signing_key()?;
         let signing_public = signing.verifying_key().to_bytes();
@@ -196,6 +214,17 @@ pub fn decrypt_message(recipient: &Identity, trusted_sender: &ContactCard, envel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_key_is_stable_local_and_distinct_between_identities() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let first = alice.local_database_key().unwrap();
+        let repeated = alice.local_database_key().unwrap();
+        assert_eq!(&first[..], &repeated[..]);
+        assert_ne!(&first[..], &bob.local_database_key().unwrap()[..]);
+        assert!(first.iter().any(|x| *x != 0));
+    }
 
     #[test]
     fn encryption_roundtrip_with_offline_recipient() {

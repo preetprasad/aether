@@ -1,163 +1,110 @@
-# Aether MVP 0.5 — encrypted local identities and direct P2P transport (Rust)
+# Aether MVP 0.6 — device-local encrypted storage, no central server
 
-**No central server, relay, cloud mailbox, central database or telemetry.**
+**Rust desktop-first, direct peer-to-peer encrypted-envelope messenger.** Each device owns its own identity, outbox, inbox and direct TCP/UDP routes. **There is no relay, account service, central mailbox, cloud sync, message server, or central message database.**
 
-Aether's first PC-focused prototype runs independently on each device. Each device owns
-an **Argon2id + XChaCha20-Poly1305 encrypted identity vault**, a local SQLite
-outbox/inbox of encrypted envelopes, pinned public contact cards and locally configured
-TCP/UDP routes. There is no third-party storage, registration or network service.
+> **Prototype security notice:** Aether has not received an independent security audit. Message encryption still uses a custom prototype design rather than an established ratcheting E2EE protocol. Do not use it for sensitive conversations. Full-page database encryption is an at-rest protection, **not** proof of secure end-to-end communication.
 
-> **SECURITY NOTICE:** Experimental, not audited, **not** suitable for sensitive
-> personal messages. While identity keys are now encrypted at rest, local SQLite
-> still exposes message metadata and there is no secure ratcheting, forward
-> secrecy, hardware-backed key protection, user verification UI or network
-> abuse resistance. See [docs/SECURITY.md](docs/SECURITY.md).
+## MVP status
+
+| Capability | Implemented in source |
+|---|---|
+| Device identity and signed public contact cards | 0.1 onward |
+| Direct TCP + UDP peers with priority-based failover | 0.4 |
+| Device-local SQLite encrypted-envelope inbox/outbox | 0.2 onward |
+| Automatic retry, signed ACK, deduplication | 0.3/0.4 |
+| Passphrase-protected Argon2id/XChaCha20 identity vault | 0.5 |
+| **Whole-file encrypted local SQLite/SQLCipher database** | **New in 0.6** |
+| Deterministic, separate HKDF-derived DB key from unlocked identity | **New** |
+| Refuse old plaintext databases until explicit local migration | **New** |
+| Migration retaining existing outbox, routes and retry data | **New** |
+| Mobile apps, Keychain / Keystore, forward-secret ratchet, LAN discovery | Not yet |
 
 ## Requirements
 
-- Stable Rust toolchain from https://rustup.rs/ (Cargo)
-- macOS, Linux or Windows (native target; cross-platform CI matrix)
-- For the included Unix demos: Bash and Python 3
-- Reachable local IP path (loopback/LAN). No NAT traversal, BLE or radio adapters yet.
+- Stable Rust toolchain: <https://rustup.rs> (Cargo, rustc)
+- For the bundled SQLCipher build: working C build toolchain, Perl and Make/OpenSSL compilation prerequisites. Builds compile bundled SQLCipher and vendored OpenSSL and can take longer the first time.
+- macOS, Linux, or Windows desktop. Included Bash demos require Bash and Python 3.
+- Local IP connectivity for network demos. No internet connection is needed to send messages once dependencies are installed.
 
-## Build & tests
+## Build and run tests
 
-```sh
+```bash
 cargo fmt --all
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
+
+bash examples/storage-encryption-smoke.sh
+bash examples/vault-security-smoke.sh
 bash examples/two-peer-demo.sh
 bash examples/transport-failover-demo.sh
-bash examples/vault-security-smoke.sh
 ```
 
-The peer demos generate temporary **0600-protected test passphrase files** for unattended
-CLI runs; they are deleted when the demos finish.
-The third script checks the encrypted identity vault and rejected wrong passwords. Production users should **not** leave
-plaintext passphrase files lying around. Use the interactive prompt instead.
+CI runs platform checks and tests on GitHub Actions. Runtime verification still needs to happen on a machine with Rust/Cargo; this authoring environment did not have the Rust compiler or registry access.
 
-## Project structure
+## New profile — encrypted database from the beginning
 
-```text
-aether-mvp-0.5/
-├── crates/
-│   ├── aether-core/       # Contact cards, signing, prototype E2EE
-│   ├── aether-vault/      # Argon2id + XChaCha20-Poly1305 local identity vault [NEW]
-│   ├── aether-storage/    # SQLite encrypted-envelope inbox/outbox and retry metadata
-│   ├── aether-transport/  # TCP/UDP interchangeable direct transports
-│   ├── aether-peer/       # Encrypted profile unlock, P2P listeners, routing, retries
-│   └── aether-cli/        # Desktop-first CLI and password prompts
-├── docs/
-├── examples/
-└── .github/workflows/ci.yml
-```
-
-## First use — interactive, no passphrase in shell history
-
-```sh
-cargo build --workspace
+```bash
+cargo build -p aether-cli
 CLI=./target/debug/aether-cli
-
-# Two profiles, each protected by its OWN device passphrase.
 $CLI init --dir ./alice
 $CLI init --dir ./bob
-
-# Public contact cards are NOT secret; fingerprint verification is required.
 $CLI card --dir ./alice --output ./alice-public.json
 $CLI card --dir ./bob --output ./bob-public.json
 $CLI add-contact --dir ./alice --file ./bob-public.json
 $CLI add-contact --dir ./bob --file ./alice-public.json
 ```
 
-On Windows, run `target\\debug\\aether-cli.exe`. On different PCs, run `init` on
-**each own device**; exchange only the public contact card with each other and
-verify the full fingerprint through an independent trustworthy channel.
+Each `init` prompts for a passphrase locally and creates a protected `identity.vault` and encrypted `messages.sqlite3`. Exported contact cards contain **public keys only** and must be verified out of band; self-signed cards do not establish real-world identity.
 
-In Bob's `bob-public.json`, find the `id` value and substitute it for `<BOB_ID>`.
-Configure addresses directly **on Alice's device** (nothing is uploaded anywhere):
+Replace `<BOB_ID>` below with the `id` in Bob's exported card. On two different PCs, use Bob's reachable LAN address rather than localhost:
 
-```sh
-$CLI add-route --dir ./alice --to <BOB_ID> --name primary-tcp \
+```bash
+$CLI add-route --dir ./alice --to <BOB_ID> --name tcp \
   --transport tcp --address 192.168.1.40:7878 --priority 10
-$CLI add-route --dir ./alice --to <BOB_ID> --name fallback-udp \
+$CLI add-route --dir ./alice --to <BOB_ID> --name udp \
   --transport udp --address 192.168.1.40:7879 --priority 20
 
-# On Bob's PC: listen on reachable LAN interfaces (trusted networks only).
+# Bob's PC (terminal 1)
 $CLI run --dir ./bob --bind 0.0.0.0:7878 --udp-bind 0.0.0.0:7879
 
-# On Alice's PC, in another terminal:
-$CLI run --dir ./alice --bind 127.0.0.1:7888 --poll-ms 250
+# Alice's PC (terminal 2)
+$CLI run --dir ./alice --bind 127.0.0.1:7888
 
-# Queue a private message on Alice's PC without exposing text in argv/history:
-printf '%s' 'Hello Bob via Aether!' | $CLI send --dir ./alice --to <BOB_ID> --stdin
-$CLI status --dir ./alice
-
-# On Bob's PC:
-$CLI inbox --dir ./bob
+# Alice's PC (terminal 3, input through stdin, not argv)
+printf '%s' 'Hello Bob!' | $CLI send --dir ./alice --to <BOB_ID> --stdin
 ```
 
-**Important:** The CLI requests the device passphrase on each invocation. Use
-`--passphrase-file /private/path` only for automated tests and local demo tooling;
-on Unix the file must have mode `0600`. This option deliberately does NOT allow a
-literal `--passphrase` CLI argument or an environment-variable passphrase.
+Incoming messages and routes are accessible only to the appropriate device's unlocked process; received content is decrypted for CLI display. `identity.vault` and the encrypted database must stay together for access. See `docs/ENCRYPTED_STORAGE_0_6.md`.
 
-The daemon holds the unlocked identity in process memory for the duration of the
-session. A passphrase isn't sent to peers. Encrypt-then-queue occurs **before**
-attempting I/O; retries send the **same** envelope and require the recipient's
-verified signature before marking local delivery. Paths are not trusted identities.
+## Upgrading an existing MVP 0.5 profile
 
-## Upgrade from v0.4 — explicit identity migration
+**Make a securely protected backup and stop all Aether daemons before upgrading.** On each profile/device:
 
-Old profiles may have `identity.json` containing **unencrypted** private keys.
-The new CLI will refuse to unlock this format implicitly. Back up the device
-securely first, then on each device separately:
-
-```sh
-$CLI migrate-identity --dir ./alice
-$CLI migrate-identity --dir ./bob
+```bash
+cargo build -p aether-cli
+./target/debug/aether-cli migrate-storage --dir ./alice
+./target/debug/aether-cli status --dir ./alice
 ```
 
-This creates `identity.vault` using a new passphrase and attempts to delete the
-legacy file **only after successfully writing the encrypted vault**. It retains
-the same identity/fingerprint and existing SQLite messages and routes. It will
-never overwrite an existing vault. It cannot scrub filesystem snapshots,
-previous backups, journaled writes, crash dumps or copies of the old unencrypted
-file; remove obsolete backups using operating-system security controls.
+The command verifies an encrypted export before replacing the plaintext local database. Normal operation refuses plaintext DBs rather than silently using them. It does not create or use a server. If you are migrating a pre-0.5 profile with a plaintext `identity.json`, first run `migrate-identity --dir ./alice`, then `migrate-storage`.
 
-No automatic migration or cloud recovery exists. **Lose the passphrase = lose
-access to the identity**, unless you have your own securely protected backup.
+**Important:** Deleting an old plaintext file does not securely purge APFS/Time Machine or other backups, disk snapshots, swap or SSD remnants. Database encryption also does not protect the separately stored public contact JSON files.
 
-## Cryptographic key storage implemented here
+## Architecture
 
-- `identity.vault` encrypted with a key derived using **Argon2id**, fixed 64 MiB
-  memory, 3 passes, 1 lane, a fresh 16-byte random salt. Format version 1.
-- Authenticated local encryption using **XChaCha20-Poly1305**, a fresh 24-byte
-  random nonce and domain-separated associated data. Private key fields are
-  absent in plaintext from the vault file.
-- Vault format, KDF and ciphertext sizes are bounded before key derivation.
-  Unsupported parameter sets are rejected rather than obeyed.
-- On Unix, new private files use mode `0600`. Loading refuses symlinked vaults
-  and vault permissions readable by other users.
-- In-process keys and sensitive plaintext buffers use best-effort zeroization;
-  this does not guarantee secrets are absent in memory copies, swap or backups.
+```text
+aether-mvp-0.6/
+├── crates/
+│   ├── aether-core/            # Identities, envelopes, receipts, domain-separated DB KDF
+│   ├── aether-vault/           # Local passphrase-encrypted private keys
+│   ├── aether-storage/         # SQLCipher device-local queue and explicit migration
+│   │   └── src/cipher.rs       # SQLCipher keying, refusal policy, migration/recovery
+│   ├── aether-transport/       # Direct TCP/UDP adapters
+│   ├── aether-peer/            # Local profile, listeners, delivery worker
+│   └── aether-cli/             # Client commands, migration UX
+├── docs/ENCRYPTED_STORAGE_0_6.md
+├── examples/storage-encryption-smoke.sh
+└── .github/workflows/ci.yml
+```
 
-## Known limitations and roadmap
-
-1. **0.5 (this source):** encrypted on-device identity vault, hidden prompts,
-   explicit v0.4 migration, safe `send --stdin`, vault integrity tests.
-2. **0.6:** keychain / Secure Enclave / Android Keystore integration; encrypted
-   local SQLite metadata and history; secure unlock UX.
-3. **0.7:** discovery, session establishment, authenticated peer mobility,
-   rate limiting and bounded replay/expiry rules.
-4. **0.8:** reviewed Signal-style E2EE integration; real forward secrecy and
-   post-compromise security, with compatibility and threat-model review.
-5. **1.0:** desktop GUI, cross-platform field testing, packet fuzzing,
-   latency/energy benchmarks and documented mobile APIs.
-
-**Build status:** Rust/Cargo were not available in the authoring environment.
-The source, manifest files and integration tests are provided but full
-compilation/test results **cannot** be claimed until they run on your Mac/CI.
-
-Read [docs/ARCHITECTURE_0_4.md](docs/ARCHITECTURE_0_4.md),
-[docs/IDENTITY_VAULT_0_5.md](docs/IDENTITY_VAULT_0_5.md), and
-[docs/ZERO_CENTRAL_STORAGE.md](docs/ZERO_CENTRAL_STORAGE.md).
+See `docs/SECURITY.md`, `docs/ENCRYPTED_STORAGE_0_6.md`, and `docs/ZERO_CENTRAL_STORAGE.md` for limitations and threat boundaries.

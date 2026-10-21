@@ -1,11 +1,11 @@
 [workspace]
-members = ["crates/aether-core", "crates/aether-storage", "crates/aether-peer", "crates/aether-cli"]
+members = ["crates/aether-core", "crates/aether-storage", "crates/aether-peer", "crates/aether-cli", "crates/aether-transport"]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "0.3.0"
+version = "0.4.0"
 
 [workspace.dependencies]
 anyhow = "1.0"

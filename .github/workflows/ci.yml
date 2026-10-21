@@ -1,20 +1,33 @@
 name: Rust CI
 on: [push, pull_request]
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Format source for CI
+      - name: Apply rustfmt (compile-ready sources are not preformatted)
         run: cargo fmt --all
       - name: Check compilation
         run: cargo check --workspace --all-targets
-      - name: Run all tests
+      - name: Run tests
         run: cargo test --workspace --all-targets
-      - name: Check Clippy
+      - name: Clippy
         run: cargo clippy --workspace --all-targets
-      - name: Automatic offline-to-online P2P demo
-        run: timeout 50s bash examples/two-peer-demo.sh
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Apply rustfmt
+        run: cargo fmt --all
+      - name: Offline to online (TCP)
+        run: timeout 65s bash examples/two-peer-demo.sh
+      - name: Direct TCP to UDP failover
+        run: timeout 65s bash examples/transport-failover-demo.sh

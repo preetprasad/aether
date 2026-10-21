@@ -1,30 +1,33 @@
-# Architecture decision 001 — Zero central storage
+# Zero-central-storage contract
 
-**Status: accepted for the Aether project.**
+**Invariant:** Aether does not upload or store a user's private keys, contact
+list, message plaintext, encrypted envelopes, message queue or receipts on a
+central server. MVP 0.4 does not include a central service at all.
 
-## Constraint
+## Allowed
 
-An Aether-operated central service must not persist users' message bodies, ciphertext envelopes, private/public contact databases, identities, delivery queues, or conversation history. The MVP has **no central server at all**.
+- Persist ciphertext and retry metadata in SQLite **on Alice's own device**.
+- Persist ciphertext and incoming delivery state in SQLite **on Bob's own device**.
+- Exchange public contact cards outside the protocol; users verify fingerprints.
+- Direct TCP and UDP over a reachable endpoint-to-endpoint connection.
+- Future optional forwarding only on explicitly participating peer-owned nodes
+  under separately documented consent and retention policy; **not in MVP 0.4**.
 
-## Allowed in MVP 0.3
+## Forbidden in this MVP
 
-- Local SQLite on an endpoint user's own device, including encrypted inbox/outbox envelopes, retry state and explicitly configured contact endpoints.
-- Recipient-hosted direct TCP listener on a device controlled by that recipient.
-- Transient bytes in memory and on the wire needed for delivery.
-- Locally saved public contact cards and raw identity secrets (prototype only; encryption-at-rest planned).
+- Relay server or cloud message queue, even if ciphertext-only.
+- Central contact directory, analytics, telemetry or hidden cloud sync.
+- External decryption key escrow or server-side identity recovery.
+- Claims of cross-continent offline delivery without any intermediary or path.
 
-## Not implemented / not allowed
+All routes are user-configured on the sending device and are not uploaded.
+An internet route needs the recipient to be directly reachable across the
+internet and the appropriate ports/firewalls configured. This is often not
+possible on consumer mobile connections. No NAT traversal is implemented.
 
-- Central encrypted message mailboxes or centrally retained backups.
-- A cloud-hosted chat database, login account system, contact discovery database or telemetry collection.
-- Automatic uploading of device profiles, contact cards, local DB, secrets or delivery logs.
+## Local risks
 
-## Future consideration
-
-Optional **user-controlled store-and-forward nodes**, if the users explicitly opt in, are architecturally distinct from a central Aether message server. They would retain opaque ciphertext under strict local storage quotas and TTLs. Nothing of that kind is included in v0.3.
-
-For global direct connectivity, NAT/firewall traversal and peer reachability need deliberate design. A storage-free public signaling service might be technically possible, but should not be introduced without reviewing metadata leakage and the project's decentralization goals.
-
-## Testability
-
-Review the workspace members: `aether-core`, `aether-storage`, `aether-peer`, `aether-cli`. There is no central relay crate or daemon. The demo runs two device profiles and direct TCP loopback only. The SQLite filename `messages.sqlite3` is always formed underneath the **device's profile directory**.
+`identity.json` currently holds private keys in plaintext, and SQLite routes,
+message IDs and metadata remain unencrypted. Protect both device profiles;
+these are unacceptable for production release until key storage and local
+confidentiality are hardened. A disk snapshot or OS backup may copy them.

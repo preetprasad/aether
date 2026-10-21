@@ -1,5 +1,7 @@
 use aether_core::{decrypt_message, encrypt_message};
-use aether_peer::{listen, read_json, run_device, send_direct, Profile};
+use aether_peer::{listen, listen_udp, read_json, run_device_with_udp, send_direct, send_over_routes, Profile};
+use aether_storage::PeerRoute;
+use aether_transport::TransportRegistry;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, time::Duration};
@@ -32,7 +34,20 @@ enum Command {
         #[arg(long)] to: String,
         #[arg(long)] address: String,
     },
-    /// Show a locally stored route for a pinned contact.
+    /// Upsert a named direct route. Lower priority is tried first.
+    AddRoute {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] to: String,
+        #[arg(long)] name: String,
+        #[arg(long)] transport: String,
+        #[arg(long)] address: String,
+        #[arg(long, default_value_t = 100)] priority: u32,
+    },
+    /// Remove one named route without deleting queued messages.
+    RemoveRoute { #[arg(long)] dir: PathBuf, #[arg(long)] to: String, #[arg(long)] name: String },
+    /// Show ordered routes pinned locally for a contact.
+    Routes { #[arg(long)] dir: PathBuf, #[arg(long)] to: String },
+    /// Show the original named TCP route (legacy v0.3 command).
     Peer {
         #[arg(long)] dir: PathBuf,
         #[arg(long)] to: String,
@@ -48,11 +63,18 @@ enum Command {
         #[arg(long)] dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:7878")] bind: String,
         #[arg(long, default_value_t = 500)] poll_ms: u64,
+        /// Also listen for UDP datagrams at this direct address.
+        #[arg(long)] udp_bind: Option<String>,
     },
     /// Accept and persist direct P2P messages, without a centralized relay.
     Listen {
         #[arg(long)] dir: PathBuf,
         #[arg(long, default_value = "127.0.0.1:7878")] bind: String,
+    },
+    /// Accept direct UDP datagrams as an alternative to TCP.
+    ListenUdp {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7879")] bind: String,
     },
     /// Decrypt only for display; SQLite itself contains encrypted envelopes.
     Inbox { #[arg(long)] dir: PathBuf },
@@ -115,6 +137,27 @@ async fn main() -> Result<()> {
             println!("Saved direct route to {to}: {address} on this device only.");
             println!("Note: the route is not cryptographic identity verification.");
         }
+        Command::AddRoute { dir, to, name, transport, address, priority } => {
+            let profile = Profile::load(&dir)?;
+            profile.contact(&to)?;
+            profile.store()?.upsert_route(&to, &name, &transport, &address, priority)?;
+            println!("Local route {name}: {transport}://{address} (priority {priority}) for {to}");
+        }
+        Command::RemoveRoute { dir, to, name } => {
+            let profile = Profile::load(&dir)?;
+            profile.contact(&to)?;
+            profile.store()?.remove_route(&to, &name)?;
+            println!("Removed local route {name} (queued ciphertext retained)");
+        }
+        Command::Routes { dir, to } => {
+            let profile = Profile::load(&dir)?;
+            profile.contact(&to)?;
+            let routes = profile.store()?.routes_for(&to)?;
+            if routes.is_empty() { println!("No direct routes configured for {to}"); }
+            for route in routes {
+                println!("{}: {}://{} [priority {}]", route.name, route.scheme, route.address, route.priority);
+            }
+        }
         Command::Peer { dir, to } => {
             let profile = Profile::load(&dir)?;
             profile.contact(&to)?;
@@ -123,34 +166,34 @@ async fn main() -> Result<()> {
                 None => println!("No direct route stored for {to}. Use set-peer."),
             }
         }
-        Command::Run { dir, bind, poll_ms } => {
+        Command::Run { dir, bind, poll_ms, udp_bind } => {
             let profile = Profile::load(&dir)?;
             println!("Local-first daemon: no central connection or central message storage.");
             println!("Polling local outbox every {poll_ms} ms. Press Ctrl+C to stop.");
-            run_device(profile, &bind, Duration::from_millis(poll_ms)).await?;
+            run_device_with_udp(profile, &bind, udp_bind.as_deref(), Duration::from_millis(poll_ms)).await?;
         }
         Command::Flush { dir, to, peer } => {
             let profile = Profile::load(&dir)?;
             let recipient = profile.contact(&to)?;
-            let peer = match peer {
-                Some(address) => address,
-                None => profile.store()?.peer_endpoint(&to)?
-                    .context("no stored peer endpoint; use set-peer or --peer IP:port")?,
+            let routes = match peer {
+                Some(address) => vec![PeerRoute {
+                    name: "manual-tcp".into(), scheme: "tcp".into(), address, priority: 0,
+                }],
+                None => profile.store()?.routes_for(&to)?,
             };
+            if routes.is_empty() { anyhow::bail!("no direct routes; use add-route"); }
             let pending = profile.store()?.queued_for(&to)?;
             if pending.is_empty() { println!("No locally queued messages for this peer."); return Ok(()); }
+            let transports = TransportRegistry::defaults();
             let mut delivered = 0;
             for envelope in &pending {
-                match send_direct(&peer, envelope, &recipient).await {
-                    Ok(()) => {
+                match send_over_routes(envelope, &recipient, &routes, &transports).await {
+                    Ok(route) => {
                         profile.store()?.mark_delivered(envelope)?;
                         delivered += 1;
-                        println!("Delivered {}", envelope.message_id);
+                        println!("Delivered {} using {route}", envelope.message_id);
                     }
-                    Err(error) => {
-                        eprintln!("Could not deliver {}: {error:#}", envelope.message_id);
-                        // Do not mark as delivered and do not delete.
-                    }
+                    Err(error) => eprintln!("Could not deliver {}: {error:#}", envelope.message_id),
                 }
             }
             println!("Delivered {delivered}/{}; remaining ciphertext stays local.", pending.len());
@@ -158,6 +201,10 @@ async fn main() -> Result<()> {
         Command::Listen { dir, bind } => {
             let profile = Profile::load(&dir)?;
             listen(profile, &bind).await?;
+        }
+        Command::ListenUdp { dir, bind } => {
+            let profile = Profile::load(&dir)?;
+            listen_udp(profile, &bind).await?;
         }
         Command::Inbox { dir } => {
             let profile = Profile::load(&dir)?;

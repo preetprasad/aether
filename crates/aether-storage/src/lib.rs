@@ -19,8 +19,21 @@ pub struct Counts {
 #[derive(Debug, Clone)]
 pub struct DueDelivery {
     pub envelope: Envelope,
+    /// Backwards-compatible first selected address; use `routes` for failover.
     pub address: String,
+    pub routes: Vec<PeerRoute>,
     pub previous_attempts: u32,
+}
+
+/// Routes are addresses, not identities. The pinned contact key remains the
+/// sole authority for authenticating the recipient's delivery receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRoute {
+    pub name: String,
+    pub scheme: String,
+    pub address: String,
+    /// Smaller priorities are attempted first. Ties use a stable name ordering.
+    pub priority: u32,
 }
 
 const MAX_BACKOFF_MS: u64 = 60_000;
@@ -75,6 +88,16 @@ impl LocalStore {
                  peer_id TEXT PRIMARY KEY,
                  address TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS peer_routes (
+                 peer_id TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 scheme TEXT NOT NULL CHECK(scheme IN ('tcp','udp')),
+                 address TEXT NOT NULL,
+                 priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 100000),
+                 PRIMARY KEY(peer_id,name)
+             );
+             CREATE INDEX IF NOT EXISTS peer_route_order
+                ON peer_routes(peer_id, priority, name);
              CREATE INDEX IF NOT EXISTS outgoing_queue
                ON envelopes(direction, status, peer_id, sent_at_ms);"
         )?;
@@ -93,8 +116,12 @@ impl LocalStore {
                 db.execute_batch(&format!("ALTER TABLE envelopes ADD COLUMN {column} {definition}"))?;
             }
         }
+        // v0.3 stored one TCP endpoint per peer. Retain the original table
+        // for older CLI callers and migrate that address without deletion.
         db.execute_batch(
-            "CREATE INDEX IF NOT EXISTS due_outgoing
+            "INSERT OR IGNORE INTO peer_routes(peer_id,name,scheme,address,priority)
+             SELECT peer_id,'legacy-tcp','tcp',address,100 FROM peer_endpoints;
+             CREATE INDEX IF NOT EXISTS due_outgoing
               ON envelopes(direction, status, next_attempt_ms, sent_at_ms);"
         )?;
         Ok(Self { db })
@@ -143,22 +170,61 @@ impl LocalStore {
         Ok(result)
     }
 
-    /// This is a LOCAL address book, not a rendezvous/directory server.
-    /// MVP 0.3 intentionally only accepts explicit IP:port; DNS discovery is future work.
-    pub fn set_peer_endpoint(&self, peer_id: &str, address: &str) -> Result<()> {
+    /// A caller names each route so priorities/addresses can be changed
+    /// without touching identity keys or any queued encrypted envelopes.
+    pub fn upsert_route(&self, peer_id: &str, name: &str, scheme: &str, address: &str, priority: u32) -> Result<()> {
         validate_peer_id(peer_id)?;
-        let socket: SocketAddr = address.parse().context("endpoint must be IP:port (or [IPv6]:port)")?;
-        if socket.port() == 0 { bail!("endpoint port cannot be zero"); }
+        validate_route_name(name)?;
+        if !matches!(scheme, "tcp" | "udp") { bail!("unsupported transport: {scheme}"); }
+        if priority > 100_000 { bail!("priority must be 0..=100000"); }
+        let socket: SocketAddr = address.parse().context("route must be numeric IP:port (or [IPv6]:port)")?;
+        if socket.port() == 0 { bail!("route port cannot be zero"); }
+        self.db.execute(
+            "INSERT INTO peer_routes(peer_id,name,scheme,address,priority) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(peer_id,name) DO UPDATE SET
+               scheme=excluded.scheme,address=excluded.address,priority=excluded.priority",
+            params![peer_id, name, scheme, socket.to_string(), priority],
+        )?;
+        // Address changes override exponential backoff for this contact.
+        self.db.execute(
+            "UPDATE envelopes SET next_attempt_ms=0 WHERE peer_id=?1 AND direction='out' AND status='queued'",
+            params![peer_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_route(&self, peer_id: &str, name: &str) -> Result<()> {
+        validate_peer_id(peer_id)?;
+        validate_route_name(name)?;
+        self.db.execute("DELETE FROM peer_routes WHERE peer_id=?1 AND name=?2", params![peer_id, name])?;
+        // Old endpoint table is legacy only; don't resurrect deleted routes after restart.
+        if name == "legacy-tcp" {
+            self.db.execute("DELETE FROM peer_endpoints WHERE peer_id=?1", params![peer_id])?;
+        }
+        Ok(())
+    }
+
+    pub fn routes_for(&self, peer_id: &str) -> Result<Vec<PeerRoute>> {
+        validate_peer_id(peer_id)?;
+        let mut stmt = self.db.prepare(
+            "SELECT name,scheme,address,priority FROM peer_routes WHERE peer_id=?1 ORDER BY priority,name"
+        )?;
+        let rows = stmt.query_map(params![peer_id], |row| {
+            Ok(PeerRoute {
+                name: row.get(0)?, scheme: row.get(1)?,
+                address: row.get(2)?, priority: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Legacy v0.3 CLI API: saves one named TCP route without deleting others.
+    pub fn set_peer_endpoint(&self, peer_id: &str, address: &str) -> Result<()> {
+        self.upsert_route(peer_id, "legacy-tcp", "tcp", address, 100)?;
         self.db.execute(
             "INSERT INTO peer_endpoints(peer_id,address) VALUES (?1,?2)
              ON CONFLICT(peer_id) DO UPDATE SET address=excluded.address",
-            params![peer_id, socket.to_string()],
-        )?;
-        // Route changes should cause an immediate retry, even during backoff.
-        self.db.execute(
-            "UPDATE envelopes SET next_attempt_ms=0
-             WHERE peer_id=?1 AND direction='out' AND status='queued'",
-            params![peer_id],
+            params![peer_id, address],
         )?;
         Ok(())
     }
@@ -166,7 +232,7 @@ impl LocalStore {
     pub fn peer_endpoint(&self, peer_id: &str) -> Result<Option<String>> {
         validate_peer_id(peer_id)?;
         self.db.query_row(
-            "SELECT address FROM peer_endpoints WHERE peer_id=?1",
+            "SELECT address FROM peer_routes WHERE peer_id=?1 AND name='legacy-tcp'",
             params![peer_id], |row| row.get(0),
         ).optional().map_err(Into::into)
     }
@@ -175,25 +241,28 @@ impl LocalStore {
     /// persisted retry deadlines have elapsed.
     pub fn due_outgoing(&self, now_ms: u64, limit: usize) -> Result<Vec<DueDelivery>> {
         let mut stmt = self.db.prepare(
-            "SELECT e.envelope_json, p.address, e.attempt_count
-             FROM envelopes e JOIN peer_endpoints p ON p.peer_id=e.peer_id
+            "SELECT e.envelope_json, e.attempt_count
+             FROM envelopes e
              WHERE e.direction='out' AND e.status='queued' AND e.next_attempt_ms <= ?1
+               AND EXISTS (SELECT 1 FROM peer_routes p WHERE p.peer_id=e.peer_id)
              ORDER BY e.next_attempt_ms, e.sent_at_ms, e.message_id LIMIT ?2"
         )?;
         let limit = i64::try_from(limit.min(256))?;
         let now = i64::try_from(now_ms)?;
         let rows = stmt.query_map(params![now, limit], |row| {
             let json: String = row.get(0)?;
-            let addr: String = row.get(1)?;
-            let attempts: i64 = row.get(2)?;
-            Ok((json, addr, attempts))
+            let attempts: i64 = row.get(1)?;
+            Ok((json, attempts))
         })?;
         let mut items = Vec::new();
         for row in rows {
-            let (json, address, attempts) = row?;
+            let (json, attempts) = row?;
+            let envelope: Envelope = serde_json::from_str(&json)?;
+            let routes = self.routes_for(&envelope.to)?;
+            let Some(first) = routes.first() else { continue; };
             items.push(DueDelivery {
-                envelope: serde_json::from_str(&json)?,
-                address,
+                address: first.address.clone(),
+                envelope, routes,
                 previous_attempts: u32::try_from(attempts)?,
             });
         }
@@ -266,6 +335,13 @@ impl LocalStore {
             received: count("in", "received")?,
         })
     }
+}
+
+fn validate_route_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 40 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+        bail!("route name must have 1..=40 ASCII letters, digits, - or _");
+    }
+    Ok(())
 }
 
 fn validate_peer_id(id: &str) -> Result<()> {
@@ -359,6 +435,30 @@ mod tests {
         let now_due = store.due_outgoing(1_000_000, 4).unwrap();
         assert_eq!(now_due.len(), 1);
         assert_eq!(now_due[0].address, "127.0.0.1:9999");
+    }
+
+    #[test]
+    fn multi_route_order_and_migration_survive_restart() {
+        let temp = tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "routing").unwrap();
+        let peer = bob.contact_card().unwrap().id;
+        {
+            let store = LocalStore::open(temp.path()).unwrap();
+            store.queue_outgoing(&e).unwrap();
+            store.set_peer_endpoint(&peer, "127.0.0.1:4441").unwrap();
+            store.upsert_route(&peer, "fast-udp", "udp", "127.0.0.1:4442", 10).unwrap();
+            let routes = store.routes_for(&peer).unwrap();
+            assert_eq!(routes.iter().map(|r| r.scheme.as_str()).collect::<Vec<_>>(), vec!["udp", "tcp"]);
+        }
+        let store = LocalStore::open(temp.path()).unwrap();
+        let pending = store.due_outgoing(1_000_000, 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].routes.len(), 2);
+        store.remove_route(&peer, "fast-udp").unwrap();
+        assert_eq!(store.routes_for(&peer).unwrap().len(), 1);
+        assert_eq!(store.queued_for(&peer).unwrap(), vec![e]);
     }
 
     #[test]

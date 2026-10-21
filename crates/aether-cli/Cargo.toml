@@ -6,8 +6,9 @@ license.workspace = true
 
 [dependencies]
 aether-core = { path = "../aether-core" }
-aether-storage = { path = "../aether-storage" }
 aether-peer = { path = "../aether-peer" }
+aether-storage = { path = "../aether-storage" }
+aether-transport = { path = "../aether-transport" }
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true

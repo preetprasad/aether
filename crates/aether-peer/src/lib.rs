@@ -1,19 +1,20 @@
 //! Direct peer networking and per-device profiles. No relay or central server.
-//! Wire v0.2: one authenticated encrypted envelope + signed durable receipt.
+//! Wire v0.4: transport-independent immutable envelope + signed durable receipt.
 use aether_core::{
-    decrypt_message, sign_receipt, verify_receipt, ContactCard, Envelope, Identity, PeerFrame,
+    decrypt_message, sign_receipt, ContactCard, DeliveryReceipt, Envelope, Identity, PeerFrame,
 };
+use aether_storage::PeerRoute;
+use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
 use aether_core::protocol::codec;
 use aether_storage::LocalStore;
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
 use std::{fs, fs::OpenOptions, io::Write, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
-use tokio::{net::{TcpListener, TcpStream}, sync::Semaphore, time::timeout};
+use tokio::{net::{TcpListener, TcpStream, UdpSocket}, sync::Semaphore, time::timeout};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DELIVERIES_PER_PASS: usize = 16;
 const MAX_CONNECTIONS: usize = 32;
 type FramedTcp = Framed<TcpStream, LengthDelimitedCodec>;
@@ -120,19 +121,44 @@ async fn receive_frame(stream: &mut FramedTcp) -> Result<PeerFrame> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// Connect directly to an endpoint; verify a signature from its pinned key.
-/// On error the caller MUST leave the message in the local outbox.
+/// Legacy TCP-only API used by MVP 0.3 callers.
 pub async fn send_direct(address: &str, envelope: &Envelope, recipient: &ContactCard) -> Result<()> {
-    if envelope.to != recipient.id { bail!("wrong pinned recipient for packet"); }
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
-        .context("TCP connection timed out")?
-        .with_context(|| format!("cannot connect directly to peer {address}"))?;
-    let mut stream = Framed::new(tcp, codec());
-    send_frame(&mut stream, &PeerFrame::Envelope { envelope: envelope.clone() }).await?;
-    match receive_frame(&mut stream).await? {
-        PeerFrame::Receipt { receipt } => verify_receipt(&receipt, envelope, recipient),
-        PeerFrame::Envelope { .. } => bail!("expected signed receipt, got an envelope"),
+    send_tcp(address, envelope, recipient).await
+}
+
+/// Try configured routes in priority order. Every adapter sends the EXACT SAME
+/// envelope and must verify Bob's signed receipt before returning success.
+/// Errors never modify the message, the recipient's pinned key, or SQLite.
+pub async fn send_over_routes(
+    envelope: &Envelope,
+    recipient: &ContactCard,
+    routes: &[PeerRoute],
+    registry: &TransportRegistry,
+) -> Result<String> {
+    if envelope.to != recipient.id { bail!("route points at a different pinned recipient"); }
+    if routes.is_empty() { bail!("no route configured for peer"); }
+    let mut errors = Vec::new();
+    for route in routes {
+        let result = match registry.get(&route.scheme) {
+            Some(adapter) => adapter.send(&route.address, envelope, recipient).await,
+            None => Err(anyhow::anyhow!("no registered {} transport", route.scheme)),
+        };
+        match result {
+            Ok(()) => return Ok(format!("{}:{}", route.scheme, route.name)),
+            Err(err) => errors.push(format!("{}:{} => {err:#}", route.scheme, route.name)),
+        }
     }
+    bail!("all {} direct routes failed: {}", routes.len(), errors.join("; "))
+}
+
+/// Authenticate, decrypt and durably store ciphertext before signing a receipt.
+/// This shared acceptance path works identically for TCP and UDP retransmits.
+fn accept_envelope(profile: &Profile, envelope: &Envelope) -> Result<DeliveryReceipt> {
+    if envelope.to != profile.card()?.id { bail!("envelope addressed to another device"); }
+    let trusted_sender = profile.contact(&envelope.from)?;
+    let _plaintext = decrypt_message(profile.identity(), &trusted_sender, envelope)?;
+    profile.store()?.accept_incoming(envelope)?;
+    sign_receipt(profile.identity(), envelope)
 }
 
 /// A recipient can only acknowledge an envelope AFTER local SQLite commit.
@@ -142,13 +168,44 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
         PeerFrame::Envelope { envelope } => envelope,
         PeerFrame::Receipt { .. } => bail!("unexpected delivery receipt"),
     };
-    let trusted_sender = profile.contact(&envelope.from)?;
-    let _plaintext = decrypt_message(profile.identity(), &trusted_sender, &envelope)?;
-    // Store only the authenticated ciphertext. No plaintext enters SQLite.
-    profile.store()?.accept_incoming(&envelope)?;
-    let receipt = sign_receipt(profile.identity(), &envelope)?;
+    let receipt = accept_envelope(profile, &envelope)?;
     send_frame(&mut stream, &PeerFrame::Receipt { receipt }).await?;
     Ok(())
+}
+
+/// UDP datagrams are bounded; there is no intermediate relay or mailbox.
+/// A lost ACK leads to a retransmission of the same idempotent ciphertext.
+pub async fn listen_udp(profile: Profile, bind: &str) -> Result<()> {
+    let socket = UdpSocket::bind(bind).await
+        .with_context(|| format!("cannot bind direct UDP listener to {bind}"))?;
+    serve_udp(profile, socket).await
+}
+
+/// Accept a prebound socket so tests avoid racing over released ephemeral ports.
+pub async fn serve_udp(profile: Profile, socket: UdpSocket) -> Result<()> {
+    println!("Aether UDP direct peer listening at {}", socket.local_addr()?);
+    let mut buf = [0u8; MAX_UDP_DATAGRAM + 1];
+    loop {
+        let (size, remote) = socket.recv_from(&mut buf).await?;
+        if size > MAX_UDP_DATAGRAM { continue; }
+        let response = (|| -> Result<Vec<u8>> {
+            let frame: PeerFrame = serde_json::from_slice(&buf[..size])?;
+            let envelope = match frame {
+                PeerFrame::Envelope { envelope } => envelope,
+                PeerFrame::Receipt { .. } => bail!("unsolicited UDP receipt"),
+            };
+            let receipt = accept_envelope(&profile, &envelope)?;
+            let response = serde_json::to_vec(&PeerFrame::Receipt { receipt })?;
+            if response.len() > MAX_UDP_DATAGRAM { bail!("receipt too large"); }
+            Ok(response)
+        })();
+        match response {
+            Ok(reply) => { if let Err(err) = socket.send_to(&reply, remote).await {
+                eprintln!("UDP receipt send failed: {err}");
+            } }
+            Err(err) => eprintln!("Rejected UDP datagram from {remote}: {err:#}"),
+        }
+    }
 }
 
 /// A listener is hosted ON THE RECIPIENT DEVICE, not a central service.
@@ -190,17 +247,18 @@ pub async fn deliver_due_once(profile: &Profile, now_ms: u64) -> Result<Delivery
     // before awaiting any network operations.
     let pending = profile.store()?.due_outgoing(now_ms, MAX_DELIVERIES_PER_PASS)?;
     let mut report = DeliveryPass::default();
+    let transports = TransportRegistry::defaults();
     for item in pending {
         report.attempted += 1;
         let result = match profile.contact(&item.envelope.to) {
-            Ok(contact) => send_direct(&item.address, &item.envelope, &contact).await,
+            Ok(contact) => send_over_routes(&item.envelope, &contact, &item.routes, &transports).await,
             Err(error) => Err(error),
         };
         match result {
-            Ok(()) => {
+            Ok(route) => {
                 profile.store()?.mark_delivered(&item.envelope)?;
                 report.delivered += 1;
-                println!("Aether delivered {} (recipient-signed ACK)", item.envelope.message_id);
+                println!("Aether delivered {} on {route} (recipient-signed ACK)", item.envelope.message_id);
             }
             Err(error) => {
                 // Use the actual time of failure, not the time the batch started,
@@ -234,10 +292,25 @@ pub async fn outbound_loop(profile: Profile, interval: Duration) -> Result<()> {
 /// Full-duplex device daemon: incoming direct TCP listener plus outgoing local
 /// queue retry worker. The recipient's device hosts its own listener.
 pub async fn run_device(profile: Profile, bind: &str, interval: Duration) -> Result<()> {
-    let incoming = listen(profile.clone(), bind);
+    run_device_with_udp(profile, bind, None, interval).await
+}
+
+/// Run inbound TCP, optional inbound UDP, and the outbound retry worker on the
+/// same endpoint device. UDP is opt-in because it is experimental and unaudited.
+pub async fn run_device_with_udp(
+    profile: Profile, tcp_bind: &str, udp_bind: Option<&str>, interval: Duration,
+) -> Result<()> {
+    let incoming_tcp = listen(profile.clone(), tcp_bind);
+    let incoming_udp = async {
+        match udp_bind {
+            Some(addr) => listen_udp(profile.clone(), addr).await,
+            None => std::future::pending::<Result<()>>().await,
+        }
+    };
     let outgoing = outbound_loop(profile, interval);
     tokio::select! {
-        result = incoming => result,
+        result = incoming_tcp => result,
+        result = incoming_udp => result,
         result = outgoing => result,
         result = tokio::signal::ctrl_c() => {
             result.context("cannot register Ctrl+C signal handler")?;
@@ -250,7 +323,7 @@ pub async fn run_device(profile: Profile, bind: &str, interval: Duration) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aether_core::{encrypt_message, sign_receipt};
+    use aether_core::{encrypt_message, sign_receipt, verify_receipt};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
 
@@ -332,6 +405,81 @@ mod tests {
         bob_server.await.unwrap();
         assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
         assert_eq!(Profile::load(b_dir.path()).unwrap().store().unwrap().inbox().unwrap(), vec![envelope]);
+    }
+
+    #[tokio::test]
+    async fn tcp_ack_lost_then_udp_failover_is_idempotent() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let alice = Profile::init(a_dir.path()).unwrap();
+        let bob = Profile::init(b_dir.path()).unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "same envelope over two networks").unwrap();
+        alice.store().unwrap().queue_outgoing(&envelope).unwrap();
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp.local_addr().unwrap().to_string();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp.local_addr().unwrap().to_string();
+        alice.store().unwrap().upsert_route(&envelope.to, "primary", "tcp", &tcp_addr, 5).unwrap();
+        alice.store().unwrap().upsert_route(&envelope.to, "backup", "udp", &udp_addr, 10).unwrap();
+
+        let bob_tcp = bob.clone();
+        let dropped_ack = tokio::spawn(async move {
+            let (socket, _) = tcp.accept().await.unwrap();
+            let mut frames = Framed::new(socket, codec());
+            let frame = receive_frame(&mut frames).await.unwrap();
+            if let PeerFrame::Envelope { envelope } = frame {
+                // Simulate transport failure after durable acceptance but
+                // before acknowledgement reaches the sender.
+                let _receipt = accept_envelope(&bob_tcp, &envelope).unwrap();
+            } else { panic!("expected an envelope"); }
+            // Drop TCP socket WITHOUT sending the signed ACK.
+        });
+        let bob_udp = tokio::spawn(serve_udp(bob.clone(), udp));
+        let routes = alice.store().unwrap().routes_for(&envelope.to).unwrap();
+        let chosen = send_over_routes(&envelope, &alice.contact(&envelope.to).unwrap(),
+            &routes, &TransportRegistry::defaults()).await.unwrap();
+        assert_eq!(chosen, "udp:backup");
+        alice.store().unwrap().mark_delivered(&envelope).unwrap();
+        dropped_ack.await.unwrap();
+        assert_eq!(alice.store().unwrap().counts().unwrap().delivered, 1);
+        assert_eq!(bob.store().unwrap().inbox().unwrap(), vec![envelope.clone()]);
+
+        // Retransmitting the same ciphertext is harmless, even via UDP.
+        let chosen_again = send_over_routes(&envelope, &alice.contact(&envelope.to).unwrap(),
+            &routes[1..], &TransportRegistry::defaults()).await.unwrap();
+        assert_eq!(chosen_again, "udp:backup");
+        assert_eq!(bob.store().unwrap().inbox().unwrap(), vec![envelope]);
+        bob_udp.abort();
+    }
+
+    #[tokio::test]
+    async fn all_routes_unavailable_keeps_ciphertext_queued() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let alice = Profile::init(a_dir.path()).unwrap();
+        let bob = Profile::init(b_dir.path()).unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "must survive").unwrap();
+        alice.store().unwrap().queue_outgoing(&envelope).unwrap();
+        // Both routes point at an unbound localhost port; the TCP attempt
+        // fails to connect and UDP cannot obtain a signed receipt.
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unavailable = reserved.local_addr().unwrap().to_string();
+        drop(reserved);
+        alice.store().unwrap().upsert_route(&envelope.to, "offline-tcp", "tcp", &unavailable, 10).unwrap();
+        alice.store().unwrap().upsert_route(&envelope.to, "offline-udp", "udp", &unavailable, 20).unwrap();
+        let report = deliver_due_once(&alice, unix_time_ms().unwrap()).await.unwrap();
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.delivered, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(alice.store().unwrap().counts().unwrap().queued, 1);
+        assert_eq!(bob.store().unwrap().counts().unwrap().received, 0);
+        let reopened = Profile::load(a_dir.path()).unwrap();
+        assert_eq!(reopened.store().unwrap().queued_for(&envelope.to).unwrap(), vec![envelope]);
     }
 
     #[test]

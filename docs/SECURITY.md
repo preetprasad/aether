@@ -1,42 +1,50 @@
-# Aether v0.3 Security — prototype boundary
+# Aether MVP 0.4 security statement
 
-**Experimental learning project. Do not use for sensitive personal communication.** Code has not received an independent audit, and the authoring environment had no Rust compiler to confirm tests.
+**Prototype / not audited / not appropriate for sensitive information.**
 
-## Implemented protection in source
+## Implemented security properties in source (not execution-certified)
 
-- Cryptographically self-signed contact cards bind Ed25519 identity keys to a static X25519 public encryption key. Correct identity **must be independently verified**: self-signing alone does not establish real-world trust.
-- Sender encrypts a message using per-message ephemeral X25519 key agreement, HKDF-SHA256, and ChaCha20-Poly1305; ciphertext is signed by the sender's Ed25519 identity. The recipient verifies the pinned sender before persisting the encrypted envelope.
-- Receipt signature is checked against the pinned intended recipient's public key before the sender marks a message delivered.
-- Length-delimited TCP frames have a max size. Invalid frame, signature and AEAD failures are rejected.
-- Encrypted message envelopes are persisted locally, and exact duplicate retransmissions are not inserted twice. The sender always retransmits the same envelope.
-- Offline-delivery retry metadata (attempt counts and deadlines) is durable and local.
+- Locally generated Ed25519 signature identity and static X25519 encryption
+  public key, bound by a signed contact card. **Out-of-band fingerprint
+  verification is required** for actual trust.
+- Per-message ephemeral X25519 and HKDF-SHA256, ChaCha20-Poly1305 authenticated
+  encryption, and Ed25519 envelope signature. The recipient verifies the
+  sender's pinned contact before accepting ciphertext.
+- Recipient-signed acknowledgement bound to message ID and the intended sender,
+  validated using the recipient's pinned Ed25519 public key. This verification
+  happens independent of TCP or UDP transport.
+- Length-limited TCP frames and experimental size-limited UDP datagrams.
+- Persistent on-device ciphertext outbox with retry/backoff and no new
+  encryption event on retransmission, plus idempotent ciphertext-only inbox.
+- No central service or central message storage. All endpoints are configured
+  locally; the host address itself conveys no identity assurance.
 
-## Limitations and threat considerations
+## Missing security properties / threats
 
-| Risk | v0.3 status |
+| Issue | v0.4 status |
 |---|---|
-| Endpoint key at rest | **Not protected by encryption.** `identity.json` holds raw private keys; OS filesystem permissions are best-effort. |
-| Message local DB encryption | **Not encrypted as a database.** Envelope bodies are AEAD ciphertext, but metadata/routes remain plaintext. |
-| Forward secrecy | **Absent against compromise of a recipient static X25519 private key.** Recorded envelopes can be decrypted after that key is stolen. |
-| Post-compromise security | Absent: no secure ratchet or rotating session. |
-| Trust-on-first-use / key verification | Importing a self-signed card does not prove its owner's identity. Verify out of band. |
-| Endpoint authenticity | Message/ACK signatures authenticate pinned identities but the TCP connection itself is not mutually authenticated or transport encrypted. Network metadata remains visible. |
-| Metadata minimization | Source/destination identifiers and timestamps in each envelope are visible in transit and in local SQLite. |
-| Flooding and denial of service | Basic frame limits, per-connection timeout and concurrency cap only. Not hardened for public internet exposure. |
-| Replay | Exact stored ciphertext dedup is implemented, but there is no global replay-window policy or message expiration. |
-| Backups | Device/cloud backup policies may copy profile files; no automatic backup/recovery protection provided. |
-| Remote/global reachability | Requires direct TCP reachability, typically LAN. No NAT traversal or mobile radio adapters. |
-| Peer address changes | Explicit local `set-peer` required; no LAN discovery yet. |
-| Transport abstraction | Only TCP in this milestone. Cross-transport switching is future work. |
-| Compiler/test verification | Not executed in authoring environment. Run `cargo test --workspace` yourself or use included CI. |
+| Private keys at rest | **Unencrypted** `identity.json`. File permissions are best-effort. |
+| Local database confidentiality | SQLite not encrypted; only envelope body is AEAD ciphertext. Peer IDs, routing addresses and timestamps are plaintext. |
+| Forward secrecy | **NOT provided** when recipient's static X25519 secret is compromised; previously captured ciphertext may decrypt. |
+| Post-compromise security | None. No Double Ratchet, PQXDH, MLS or session rotation. |
+| User identity assurance | Self-signed cards alone do not prove a real person's identity. Verify fingerprint independently. |
+| Transport privacy | IP addresses and envelope metadata are visible. TCP and UDP not encrypted as channels, but envelope is E2EE. |
+| UDP abuse | No replay expiry, rate limiting, per-source quota, anti-amplification or congestion control. Not for untrusted public networks. |
+| Network reachability | No NAT traversal, device discovery or Internet-wide relay. |
+| Message-size constraints | UDP max 1200 bytes; TCP up to configured length-delimited frame ceiling. No adaptive fragmentation. |
+| Lifecycle | No secure deletion, key rotation, credential revocation, backup protection, or migration to hardware keystore. |
+| Concurrency and latency | TCP per-connection semaphore. UDP is single-threaded and can be CPU/DB blocked by malicious messages. |
+| Test status | Source tests authored; Cargo compilation/execution not possible in this environment. |
 
-## Engineering hardening requirements before real-world deployment
+## Before a production release
 
-1. Adopt independently reviewed, established ratcheting E2EE sessions with strong key lifecycle and platform-backed private-key protection.
-2. Secure local plaintext storage and metadata, with suitable encryption at rest and OS keychain integration.
-3. Authenticate device enrollment and contact key changes; add explicit fingerprint verification in the UI.
-4. Address DoS, malicious frame parsing, rate limiting, replay windows, expiration and message-size quotas.
-5. Use fuzzing, property tests, security review, CI on all target OSes, and eventually independent cryptographic audit.
-6. Evaluate NAT traversal and local discovery privacy before any external publication or internet deployment.
-
-There is **no central database, message relay or telemetry service** in the source workspace.
+1. Replace experimental one-off crypto construction with an independently
+   reviewed secure-messaging protocol implementation, with cryptographic
+   security review and an explicit threat model.
+2. Integrate OS keychain/secure enclave or platform keystore for private keys;
+   encrypt local history, routes and metadata at rest.
+3. Enforce expiry/replay protection, parsing quotas, rate limits, network
+   protections and fuzz tests of every external packet boundary.
+4. Perform real integration and chaos tests across supported desktop systems;
+   use measured latency percentiles and simulated packet loss.
+5. Audit third-party dependency versions and licenses and run security review.

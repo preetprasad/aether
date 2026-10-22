@@ -1,4 +1,4 @@
-use crate::protocol::{decode_array, header_bytes, receipt_bytes, DeliveryReceipt, Envelope, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION};
+use crate::protocol::{decode_array, header_bytes, receipt_bytes, lan_beacon_bytes, DeliveryReceipt, Envelope, LanBeacon, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION};
 use anyhow::{bail, Context, Result};
 use chacha20poly1305::{aead::{Aead, Payload}, ChaCha20Poly1305, Key, KeyInit, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -135,6 +135,40 @@ pub fn verify_receipt(receipt: &DeliveryReceipt, envelope: &Envelope, trusted_re
         .context("invalid delivery receipt signature")
 }
 
+/// Only the owner's unlocked identity may sign advertisements for its ports.
+/// The IP address is deliberately NOT advertised: receivers use the packet's
+/// observed source address to avoid arbitrary attacker-supplied addresses.
+pub fn sign_lan_beacon(identity: &Identity, tcp_port: u16, udp_port: Option<u16>, now_ms: u64) -> Result<LanBeacon> {
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let mut beacon = LanBeacon {
+        version: PROTOCOL_VERSION,
+        peer_id: identity.contact_card()?.id,
+        tcp_port,
+        udp_port,
+        issued_at_ms: now_ms,
+        nonce: hex::encode(nonce),
+        signature: String::new(),
+    };
+    beacon.signature = hex::encode(identity.signing_key()?.sign(&lan_beacon_bytes(&beacon)?).to_bytes());
+    Ok(beacon)
+}
+
+/// Verify only against a contact card that the local user ALREADY pinned.
+/// 120s clock skew tolerance. A captured valid beacon can still be replayed
+/// during this interval to deny service; it cannot forge a delivery receipt.
+pub fn verify_lan_beacon(beacon: &LanBeacon, pinned: &ContactCard, now_ms: u64) -> Result<()> {
+    pinned.verify()?;
+    if beacon.peer_id != pinned.id { bail!("LAN sender is not the pinned contact"); }
+    if beacon.issued_at_ms.abs_diff(now_ms) > 120_000 { bail!("stale or future LAN announcement"); }
+    let bytes = lan_beacon_bytes(beacon)?;
+    let sig: [u8; 64] = decode_array(&beacon.signature)?;
+    let pubkey: [u8; 32] = decode_array(&pinned.signing_public)?;
+    VerifyingKey::from_bytes(&pubkey)?
+        .verify_strict(&bytes, &Signature::from_bytes(&sig))
+        .context("invalid LAN discovery signature")
+}
+
 fn derive_message_key(shared_secret: &[u8; 32], header: &[u8]) -> Result<[u8; 32]> {
     if shared_secret.iter().all(|b| *b == 0) { bail!("invalid X25519 shared secret"); }
     let hkdf = Hkdf::<Sha256>::new(Some(b"AETHER_MESSAGE_KDF_V1"), shared_secret);
@@ -214,6 +248,26 @@ pub fn decrypt_message(recipient: &Identity, trusted_sender: &ContactCard, envel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_lan_beacon_requires_existing_identity_and_fresh_fields() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let now = 1_800_000_000_000u64;
+        let good = sign_lan_beacon(&alice, 7878, Some(7879), now).unwrap();
+        verify_lan_beacon(&good, &alice.contact_card().unwrap(), now).unwrap();
+        assert!(verify_lan_beacon(&good, &bob.contact_card().unwrap(), now).is_err());
+        assert!(verify_lan_beacon(&good, &alice.contact_card().unwrap(), now + 120_001).is_err());
+        let mut changed = good.clone();
+        changed.tcp_port = 9000;
+        assert!(verify_lan_beacon(&changed, &alice.contact_card().unwrap(), now).is_err());
+        let mut changed = good.clone();
+        changed.nonce = "00".repeat(16);
+        assert!(verify_lan_beacon(&changed, &alice.contact_card().unwrap(), now).is_err());
+        let mut changed = good.clone();
+        changed.udp_port = Some(0);
+        assert!(verify_lan_beacon(&changed, &alice.contact_card().unwrap(), now).is_err());
+    }
 
     #[test]
     fn database_key_is_stable_local_and_distinct_between_identities() {

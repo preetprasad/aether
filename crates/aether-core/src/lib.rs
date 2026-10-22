@@ -5,5 +5,5 @@
 pub mod crypto;
 pub mod protocol;
 
-pub use crypto::{decrypt_message, encrypt_message, sign_receipt, verify_receipt, Identity};
-pub use protocol::{ContactCard, DeliveryReceipt, Envelope, PeerFrame};
+pub use crypto::{decrypt_message, encrypt_message, sign_receipt, verify_receipt, sign_lan_beacon, verify_lan_beacon, Identity};
+pub use protocol::{ContactCard, DeliveryReceipt, Envelope, PeerFrame, LanBeacon};

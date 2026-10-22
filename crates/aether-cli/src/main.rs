@@ -1,10 +1,11 @@
 use aether_core::{decrypt_message, encrypt_message};
-use aether_peer::{listen, listen_udp, read_json, run_device_with_udp, send_direct, send_over_routes, Profile};
+use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, LanConfig, Profile};
+use aether_discovery::{DEFAULT_DISCOVERY_PORT, GROUP};
 use aether_storage::PeerRoute;
 use aether_transport::TransportRegistry;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use std::{fs, io::Read, path::{Path, PathBuf}, time::Duration};
+use std::{fs, io::Read, net::{SocketAddr, SocketAddrV4}, path::{Path, PathBuf}, time::Duration};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
@@ -77,6 +78,14 @@ enum Command {
         #[arg(long, default_value_t = 500)] poll_ms: u64,
         /// Also listen for UDP datagrams at this direct address.
         #[arg(long)] udp_bind: Option<String>,
+        /// Enable peer discovery on the LAN; broadcasts your stable public identity.
+        #[arg(long)] lan_discovery: bool,
+        /// Local discovery UDP listening port (default 49577).
+        #[arg(long, default_value_t = DEFAULT_DISCOVERY_PORT)] discovery_port: u16,
+        /// Override multicast target (IPv4:port) for unicast demos or testing.
+        #[arg(long)] discovery_target: Option<SocketAddr>,
+        /// Announce this device's signed endpoint periodically (milliseconds).
+        #[arg(long, default_value_t = 5000)] announce_ms: u64,
     },
     /// Accept and persist direct P2P messages, without a centralized relay.
     Listen {
@@ -239,11 +248,25 @@ async fn main() -> Result<()> {
                 None => println!("No direct route stored for {to}. Use set-peer."),
             }
         }
-        Command::Run { dir, bind, poll_ms, udp_bind } => {
+        Command::Run { dir, bind, poll_ms, udp_bind, lan_discovery, discovery_port, discovery_target, announce_ms } => {
+            if !lan_discovery && discovery_target.is_some() {
+                bail!("--discovery-target requires --lan-discovery");
+            }
             let profile = load_profile(&dir, password_file)?;
+            let discovery = if lan_discovery {
+                let default_target = SocketAddr::V4(SocketAddrV4::new(GROUP, discovery_port));
+                let target = discovery_target.unwrap_or(default_target);
+                if !target.is_ipv4() { bail!("MVP 0.7 supports IPv4 discovery only"); }
+                println!("LAN discovery enabled: your public fingerprint is visible on this LAN.");
+                Some(LanConfig {
+                    listen_port: discovery_port,
+                    target,
+                    announce_every: Duration::from_millis(announce_ms),
+                })
+            } else { None };
             println!("Local-first daemon: no central connection or central message storage.");
             println!("Polling local outbox every {poll_ms} ms. Press Ctrl+C to stop.");
-            run_device_with_udp(profile, &bind, udp_bind.as_deref(), Duration::from_millis(poll_ms)).await?;
+            run_device_with_discovery(profile, &bind, udp_bind.as_deref(), Duration::from_millis(poll_ms), discovery).await?;
         }
         Command::Flush { dir, to, peer } => {
             let profile = load_profile(&dir, password_file)?;

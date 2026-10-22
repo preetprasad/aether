@@ -42,6 +42,37 @@ pub struct DeliveryReceipt {
     pub signature: String,
 }
 
+/// Opt-in LAN advertisements reveal a stable public device fingerprint to the
+/// local network. They do NOT establish contacts or carry chat messages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LanBeacon {
+    pub version: u8,
+    pub peer_id: String,
+    pub tcp_port: u16,
+    pub udp_port: Option<u16>,
+    pub issued_at_ms: u64,
+    /// 128-bit unpredictable value; prevents identical wire packets on each send.
+    pub nonce: String,
+    pub signature: String,
+}
+
+/// Canonical domain-separated encoding prevents ambiguous signed JSON formats.
+pub(crate) fn lan_beacon_bytes(b: &LanBeacon) -> Result<Vec<u8>> {
+    if b.version != PROTOCOL_VERSION { bail!("unsupported LAN beacon version"); }
+    if b.tcp_port == 0 || b.udp_port == Some(0) { bail!("LAN beacon ports must be non-zero"); }
+    let peer: [u8; 32] = decode_array(&b.peer_id)?;
+    let nonce: [u8; 16] = decode_array(&b.nonce)?;
+    let mut bytes = b"AETHER_SIGNED_LAN_BEACON_V1".to_vec();
+    bytes.push(b.version);
+    bytes.extend_from_slice(&peer);
+    bytes.extend_from_slice(&b.tcp_port.to_be_bytes());
+    bytes.extend_from_slice(&b.udp_port.unwrap_or(0).to_be_bytes());
+    bytes.extend_from_slice(&b.issued_at_ms.to_be_bytes());
+    bytes.extend_from_slice(&nonce);
+    Ok(bytes)
+}
+
 /// Stateless direct peer session: exactly one message and its signed receipt.
 /// No central broker exists in this protocol.
 #[derive(Debug, Serialize, Deserialize)]

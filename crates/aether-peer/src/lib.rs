@@ -1,9 +1,11 @@
 //! Direct peer networking and per-device profiles. No relay or central server.
 //! Wire v0.4 retained; v0.6 encrypts each device's entire SQLite database.
 use aether_core::{
-    decrypt_message, sign_receipt, ContactCard, DeliveryReceipt, Envelope, Identity, PeerFrame,
+    decrypt_message, sign_receipt, sign_lan_beacon, verify_lan_beacon,
+    ContactCard, DeliveryReceipt, Envelope, Identity, LanBeacon, PeerFrame,
 };
 use aether_storage::PeerRoute;
+use aether_discovery::{decode_beacon, is_local_source, LanSocket, MAX_BEACON_BYTES};
 use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
 use aether_core::protocol::codec;
 use aether_storage::LocalStore;
@@ -11,7 +13,7 @@ use aether_vault::{open_identity, seal_identity, LEGACY_IDENTITY_FILENAME, MAX_V
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
-use std::{fs, fs::OpenOptions, io::Write, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{fs, fs::OpenOptions, io::Write, net::{SocketAddr, IpAddr}, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::{net::{TcpListener, TcpStream, UdpSocket}, sync::Semaphore, time::timeout};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -341,6 +343,91 @@ pub async fn outbound_loop(profile: Profile, interval: Duration) -> Result<()> {
     }
 }
 
+/// A signed discovery beacon only updates ephemeral direct routes for a card
+/// that the receiving user previously imported and verified independently.
+/// The destination host is the observed source IP, never an address in JSON.
+/// Returns whether a route was changed or newly rediscovered after expiry.
+pub fn accept_lan_beacon(
+    profile: &Profile, beacon: &LanBeacon, source: SocketAddr, now_ms: u64,
+) -> Result<bool> {
+    if !is_local_source(source) { bail!("discovery packet is not from a local IPv4 network"); }
+    if beacon.peer_id == profile.card()?.id { return Ok(false); }
+    let trusted = match profile.contact(&beacon.peer_id) {
+        Ok(card) => card,
+        Err(_) => return Ok(false), // unpinned identities must NEVER create routes
+    };
+    verify_lan_beacon(beacon, &trusted, now_ms)?;
+    let store = profile.store()?;
+    let tcp_address = SocketAddr::new(source.ip(), beacon.tcp_port).to_string();
+    let mut changed = store.upsert_discovered_route(
+        &beacon.peer_id, "lan-tcp", "tcp", &tcp_address, 30, now_ms, 45_000,
+    )?;
+    if let Some(udp_port) = beacon.udp_port {
+        let udp_address = SocketAddr::new(source.ip(), udp_port).to_string();
+        changed |= store.upsert_discovered_route(
+            &beacon.peer_id, "lan-udp", "udp", &udp_address, 40, now_ms, 45_000,
+        )?;
+    } else {
+        // A previously discovered UDP route should no longer be used.
+        store.remove_route(&beacon.peer_id, "lan-udp")?;
+    }
+    Ok(changed)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LanConfig {
+    pub listen_port: u16,
+    pub target: SocketAddr,
+    pub announce_every: Duration,
+}
+
+/// Multicast LAN discovery is optional because broadcasting a stable public
+/// fingerprint exposes presence to observers on the same network.
+pub async fn lan_discovery_loop(
+    profile: Profile, tcp_bind: &str, udp_bind: Option<&str>, config: LanConfig,
+) -> Result<()> {
+    if config.announce_every < Duration::from_secs(2) || config.announce_every > Duration::from_secs(60) {
+        bail!("discovery interval must be between 2 and 60 seconds");
+    }
+    let tcp_bind: SocketAddr = tcp_bind.parse().context("discovery needs a numeric TCP bind address")?;
+    if tcp_bind.port() == 0 { bail!("discovery cannot advertise TCP port 0"); }
+    if tcp_bind.ip() == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && !config.target.ip().is_loopback() {
+        bail!("LAN discovery needs --bind 0.0.0.0:PORT or a LAN IP, not localhost");
+    }
+    let udp_port = match udp_bind {
+        Some(bind) => {
+            let address: SocketAddr = bind.parse().context("invalid local UDP bind address")?;
+            if address.port() == 0 { bail!("discovery cannot advertise UDP port 0"); }
+            Some(address.port())
+        }
+        None => None,
+    };
+    let channel = LanSocket::bind(config.listen_port, config.target).await?;
+    println!("Aether LAN discovery enabled (opt-in; signed beacons; no central service)");
+    let mut ticker = tokio::time::interval(config.announce_every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut frame = [0u8; MAX_BEACON_BYTES + 1];
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let beacon = sign_lan_beacon(profile.identity(), tcp_bind.port(), udp_port, unix_time_ms()?)?;
+                channel.announce(&beacon).await?;
+            }
+            result = channel.receive(&mut frame) => {
+                let (length, remote) = result?;
+                // Invalid or untrusted network packets must not terminate the daemon.
+                if let Ok(beacon) = decode_beacon(&frame[..length]) {
+                    match accept_lan_beacon(&profile, &beacon, remote, unix_time_ms()?) {
+                        Ok(true) => println!("Refreshed verified LAN route for {}", beacon.peer_id),
+                        Ok(false) => {},
+                        Err(error) => eprintln!("Ignored invalid signed LAN beacon: {error:#}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Full-duplex device daemon: incoming direct TCP listener plus outgoing local
 /// queue retry worker. The recipient's device hosts its own listener.
 pub async fn run_device(profile: Profile, bind: &str, interval: Duration) -> Result<()> {
@@ -352,6 +439,16 @@ pub async fn run_device(profile: Profile, bind: &str, interval: Duration) -> Res
 pub async fn run_device_with_udp(
     profile: Profile, tcp_bind: &str, udp_bind: Option<&str>, interval: Duration,
 ) -> Result<()> {
+    run_device_with_discovery(profile, tcp_bind, udp_bind, interval, None).await
+}
+
+/// Local TCP/UDP servers, durable outbound retries, and optional LAN discovery.
+/// Discovery is strictly local, never contacts a directory, and persists no
+/// message or mailbox outside the participant devices.
+pub async fn run_device_with_discovery(
+    profile: Profile, tcp_bind: &str, udp_bind: Option<&str>, interval: Duration,
+    discovery: Option<LanConfig>,
+) -> Result<()> {
     let incoming_tcp = listen(profile.clone(), tcp_bind);
     let incoming_udp = async {
         match udp_bind {
@@ -359,10 +456,17 @@ pub async fn run_device_with_udp(
             None => std::future::pending::<Result<()>>().await,
         }
     };
+    let discovery_worker = async {
+        match discovery {
+            Some(config) => lan_discovery_loop(profile.clone(), tcp_bind, udp_bind, config).await,
+            None => std::future::pending::<Result<()>>().await,
+        }
+    };
     let outgoing = outbound_loop(profile, interval);
     tokio::select! {
         result = incoming_tcp => result,
         result = incoming_udp => result,
+        result = discovery_worker => result,
         result = outgoing => result,
         result = tokio::signal::ctrl_c() => {
             result.context("cannot register Ctrl+C signal handler")?;
@@ -378,6 +482,53 @@ mod tests {
     use aether_core::{encrypt_message, sign_receipt, verify_receipt};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn discovered_peer_route_delivers_outbox_without_manually_pinning_ip() {
+        let a_dir = tempdir().unwrap();
+        let b_dir = tempdir().unwrap();
+        let alice = Profile::init(a_dir.path(), "secure test passphrase alice").unwrap();
+        let bob = Profile::init(b_dir.path(), "secure test passphrase bob").unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "discovery delivery").unwrap();
+        alice.store().unwrap().queue_outgoing(&envelope).unwrap();
+        assert!(alice.store().unwrap().routes_for(&bob.card().unwrap().id).unwrap().is_empty());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let now = unix_time_ms().unwrap();
+        let beacon = sign_lan_beacon(bob.identity(), port, None, now).unwrap();
+        let forged_source: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+        assert!(accept_lan_beacon(&alice, &beacon, forged_source, now).unwrap());
+        assert!(!accept_lan_beacon(&alice, &beacon, forged_source, now).unwrap());
+        let bob_server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            receive_connection(conn, &bob).await.unwrap();
+        });
+        let report = deliver_due_once(&alice, unix_time_ms().unwrap()).await.unwrap();
+        assert_eq!(report.delivered, 1);
+        bob_server.await.unwrap();
+        let bob_loaded = Profile::load(b_dir.path(), "secure test passphrase bob").unwrap();
+        assert_eq!(bob_loaded.store().unwrap().counts().unwrap().received,1);
+        assert_eq!(alice.store().unwrap().counts().unwrap().queued,0);
+    }
+
+    #[test]
+    fn unpinned_and_tampered_discovery_never_creates_routes() {
+        let root = tempdir().unwrap();
+        let alice = Profile::init(root.path(), "secure alice passphrase").unwrap();
+        let bob = Profile::init(tempdir().unwrap().path(), "secure bob passphrase").unwrap();
+        let now = unix_time_ms().unwrap();
+        let beacon = sign_lan_beacon(bob.identity(), 7878, None, now).unwrap();
+        let source: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        assert!(!accept_lan_beacon(&alice, &beacon, source, now).unwrap());
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        let mut tampered = beacon.clone();
+        tampered.tcp_port = 7879;
+        assert!(accept_lan_beacon(&alice, &tampered, source, now).is_err());
+        assert!(accept_lan_beacon(&alice, &beacon, source, now + 120_001).is_err());
+        assert!(alice.store().unwrap().routes_for(&beacon.peer_id).unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn offline_local_outbox_then_direct_delivery_with_signed_ack_and_dedup() {

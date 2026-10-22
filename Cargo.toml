@@ -1,11 +1,11 @@
 [workspace]
-members = ["crates/aether-core", "crates/aether-storage", "crates/aether-peer", "crates/aether-cli", "crates/aether-transport", "crates/aether-vault"]
+members = ["crates/aether-core", "crates/aether-storage", "crates/aether-peer", "crates/aether-cli", "crates/aether-transport", "crates/aether-vault", "crates/aether-discovery"]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "0.6.0"
+version = "0.7.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -28,3 +28,4 @@ tokio = { version = "1.0", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 uuid = { version = "1.0", features = ["v4", "serde"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+socket2 = "0.5"

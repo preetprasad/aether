@@ -5,7 +5,7 @@ pub use cipher::migrate_storage;
 use aether_core::{Envelope, Identity};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::{net::SocketAddr, path::Path};
+use std::{net::SocketAddr, path::Path, time::{SystemTime, UNIX_EPOCH}};
 
 pub struct LocalStore {
     db: Connection,
@@ -40,6 +40,10 @@ pub struct PeerRoute {
 
 const MAX_BACKOFF_MS: u64 = 60_000;
 const INITIAL_BACKOFF_MS: u64 = 1_000;
+
+fn current_time_ms() -> Result<u64> {
+    Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)
+}
 
 /// 1s, 2s, 4s, ..., capped at 60s with up to 20% deterministic jitter.
 /// The same message gets consistent jitter across device restarts.
@@ -79,6 +83,7 @@ impl LocalStore {
                  scheme TEXT NOT NULL CHECK(scheme IN ('tcp','udp')),
                  address TEXT NOT NULL,
                  priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 100000),
+                 expires_at_ms INTEGER NOT NULL DEFAULT 0,
                  PRIMARY KEY(peer_id,name)
              );
              CREATE INDEX IF NOT EXISTS peer_route_order
@@ -100,6 +105,16 @@ impl LocalStore {
             if !names.iter().any(|name| name == column) {
                 db.execute_batch(&format!("ALTER TABLE envelopes ADD COLUMN {column} {definition}"))?;
             }
+        }
+        // v0.7: manually pinned routes never expire; discovered routes expire.
+        // Adding this column is an in-place local SQLCipher schema upgrade.
+        let route_columns = {
+            let mut stmt = db.prepare("PRAGMA table_info(peer_routes)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !route_columns.iter().any(|column| column == "expires_at_ms") {
+            db.execute_batch("ALTER TABLE peer_routes ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0")?;
         }
         // v0.3 stored one TCP endpoint per peer. Retain the original table
         // for older CLI callers and migrate that address without deletion.
@@ -158,24 +173,60 @@ impl LocalStore {
     /// A caller names each route so priorities/addresses can be changed
     /// without touching identity keys or any queued encrypted envelopes.
     pub fn upsert_route(&self, peer_id: &str, name: &str, scheme: &str, address: &str, priority: u32) -> Result<()> {
+        self.store_route(peer_id, name, scheme, address, priority, 0, current_time_ms()?)?;
+        Ok(())
+    }
+
+    /// Short-lived addresses learned from signed announcements by pinned peers.
+    /// No peer identity, ciphertext or key is written to a central service.
+    /// Returns true only if a route is new, different or previously expired.
+    pub fn upsert_discovered_route(
+        &self, peer_id: &str, name: &str, scheme: &str, address: &str,
+        priority: u32, now_ms: u64, ttl_ms: u64,
+    ) -> Result<bool> {
+        if !(5_000..=120_000).contains(&ttl_ms) { bail!("invalid discovered-route TTL"); }
+        let expiry = now_ms.checked_add(ttl_ms).context("route expiry overflow")?;
+        self.store_route(peer_id, name, scheme, address, priority, i64::try_from(expiry)?, now_ms)
+    }
+
+    fn store_route(
+        &self, peer_id: &str, name: &str, scheme: &str, address: &str,
+        priority: u32, expiry: i64, now_ms: u64,
+    ) -> Result<bool> {
         validate_peer_id(peer_id)?;
         validate_route_name(name)?;
         if !matches!(scheme, "tcp" | "udp") { bail!("unsupported transport: {scheme}"); }
         if priority > 100_000 { bail!("priority must be 0..=100000"); }
         let socket: SocketAddr = address.parse().context("route must be numeric IP:port (or [IPv6]:port)")?;
         if socket.port() == 0 { bail!("route port cannot be zero"); }
+        let address = socket.to_string();
+        let previous: Option<(String, String, u32, i64)> = self.db.query_row(
+            "SELECT scheme,address,priority,expires_at_ms FROM peer_routes WHERE peer_id=?1 AND name=?2",
+            params![peer_id,name], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        ).optional()?;
+        let updated_path = match previous {
+            None => true,
+            Some((old_scheme, old_address, old_priority, old_expiry)) => {
+                old_scheme != scheme || old_address != address || old_priority != priority ||
+                    (old_expiry != 0 && old_expiry <= i64::try_from(now_ms)?)
+            }
+        };
         self.db.execute(
-            "INSERT INTO peer_routes(peer_id,name,scheme,address,priority) VALUES (?1,?2,?3,?4,?5)
+            "INSERT INTO peer_routes(peer_id,name,scheme,address,priority,expires_at_ms)
+             VALUES (?1,?2,?3,?4,?5,?6)
              ON CONFLICT(peer_id,name) DO UPDATE SET
-               scheme=excluded.scheme,address=excluded.address,priority=excluded.priority",
-            params![peer_id, name, scheme, socket.to_string(), priority],
+               scheme=excluded.scheme,address=excluded.address,
+               priority=excluded.priority,expires_at_ms=excluded.expires_at_ms",
+            params![peer_id, name, scheme, address, priority, expiry],
         )?;
-        // Address changes override exponential backoff for this contact.
-        self.db.execute(
-            "UPDATE envelopes SET next_attempt_ms=0 WHERE peer_id=?1 AND direction='out' AND status='queued'",
-            params![peer_id],
-        )?;
-        Ok(())
+        // Identical periodic advertisements must not defeat retry backoff.
+        if updated_path {
+            self.db.execute(
+                "UPDATE envelopes SET next_attempt_ms=0 WHERE peer_id=?1 AND direction='out' AND status='queued'",
+                params![peer_id],
+            )?;
+        }
+        Ok(updated_path)
     }
 
     pub fn remove_route(&self, peer_id: &str, name: &str) -> Result<()> {
@@ -192,9 +243,11 @@ impl LocalStore {
     pub fn routes_for(&self, peer_id: &str) -> Result<Vec<PeerRoute>> {
         validate_peer_id(peer_id)?;
         let mut stmt = self.db.prepare(
-            "SELECT name,scheme,address,priority FROM peer_routes WHERE peer_id=?1 ORDER BY priority,name"
+            "SELECT name,scheme,address,priority FROM peer_routes
+             WHERE peer_id=?1 AND (expires_at_ms=0 OR expires_at_ms>?2)
+             ORDER BY priority,name"
         )?;
-        let rows = stmt.query_map(params![peer_id], |row| {
+        let rows = stmt.query_map(params![peer_id, i64::try_from(current_time_ms()?)?], |row| {
             Ok(PeerRoute {
                 name: row.get(0)?, scheme: row.get(1)?,
                 address: row.get(2)?, priority: row.get(3)?,
@@ -229,7 +282,8 @@ impl LocalStore {
             "SELECT e.envelope_json, e.attempt_count
              FROM envelopes e
              WHERE e.direction='out' AND e.status='queued' AND e.next_attempt_ms <= ?1
-               AND EXISTS (SELECT 1 FROM peer_routes p WHERE p.peer_id=e.peer_id)
+               AND EXISTS (SELECT 1 FROM peer_routes p WHERE p.peer_id=e.peer_id
+                           AND (p.expires_at_ms=0 OR p.expires_at_ms>?1))
              ORDER BY e.next_attempt_ms, e.sent_at_ms, e.message_id LIMIT ?2"
         )?;
         let limit = i64::try_from(limit.min(256))?;
@@ -445,6 +499,42 @@ mod tests {
         store.remove_route(&peer, "fast-udp").unwrap();
         assert_eq!(store.routes_for(&peer).unwrap().len(), 1);
         assert_eq!(store.queued_for(&peer).unwrap(), vec![e]);
+    }
+
+    #[test]
+    fn repeated_discovery_refresh_does_not_reset_retry_deadlines() {
+        let root = tempfile::tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let peer = bob.contact_card().unwrap().id;
+        let store = LocalStore::open(root.path(), &alice).unwrap();
+        let envelope = aether_core::encrypt_message(&alice, &bob.contact_card().unwrap(), "later").unwrap();
+        store.queue_outgoing(&envelope).unwrap();
+        let now = current_time_ms().unwrap();
+        assert!(store.upsert_discovered_route(&peer,"lan-tcp","tcp","127.0.0.1:17878",30,now,45_000).unwrap());
+        assert!(store.record_failed_attempt(&envelope, now).unwrap().is_some());
+        assert!(!store.upsert_discovered_route(&peer,"lan-tcp","tcp","127.0.0.1:17878",30,now+1000,45_000).unwrap());
+        assert!(store.due_outgoing(now+100,5).unwrap().is_empty());
+        assert!(store.upsert_discovered_route(&peer,"lan-tcp","tcp","127.0.0.1:17879",30,now+1001,45_000).unwrap());
+        assert_eq!(store.due_outgoing(now+1001,5).unwrap().len(),1);
+    }
+
+    #[test]
+    fn stale_discovered_route_is_unusable_but_manual_route_survives() {
+        let root = tempfile::tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let peer = bob.contact_card().unwrap().id;
+        let store = LocalStore::open(root.path(), &alice).unwrap();
+        let prior = current_time_ms().unwrap() - 60_000;
+        assert!(store.upsert_discovered_route(
+            &peer,"lan-tcp","tcp","127.0.0.1:7878",30,prior,5_000,
+        ).unwrap());
+        assert!(store.routes_for(&peer).unwrap().is_empty());
+        store.upsert_route(&peer,"manual","tcp","127.0.0.1:7878",100).unwrap();
+        let routes = store.routes_for(&peer).unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].name, "manual");
     }
 
     #[test]

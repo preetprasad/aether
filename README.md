@@ -1,4 +1,59 @@
-# Aether MVP 0.6 — device-local encrypted storage, no central server
+# Aether — MVP 0.7: Authenticated LAN Peer Discovery
+
+**Serverless and device-local by design.** The source includes all of MVP 0.6
+(identity vault, SQLCipher local database, offline outbox, signed receipts, TCP
+and UDP failover) and adds opt-in, **signed IPv4 LAN discovery**.
+
+## Run this milestone
+
+```bash
+cargo fmt --all
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+bash examples/lan-discovery-demo.sh
+```
+
+To advertise yourself on an actual LAN, each device must first exchange public
+contact cards and verify fingerprints over an independent trusted channel. Then
+start both daemons with listeners reachable on the LAN:
+
+```bash
+cargo run -p aether-cli -- run --dir ./alice --bind 0.0.0.0:7878 \
+    --udp-bind 0.0.0.0:7879 --lan-discovery
+```
+
+The daemon uses IPv4 multicast `239.255.77.77:49577` with TTL 1 and broadcasts
+signed beacons every 5 seconds. Allow inbound TCP/UDP through device firewalls;
+LAN multicast may be blocked on hotel, campus, or guest Wi-Fi. Only contacts
+**already imported** with `add-contact` can create discovered routes. New routes
+live for 45 seconds after the latest verified beacon, then expire. Manual
+routes remain persistent. Repeated identical beacons refresh expiry without
+resetting the message retry backoff.
+
+The included demo uses two unicast discovery ports on one computer so that it
+doesn't depend on the operating system's multicast loopback behavior. That is a
+wire-level discovery demonstration, not a benchmark of real Wi-Fi discovery.
+
+**Privacy trade-off:** `--lan-discovery` is opt-in because every nearby network
+observer can see a stable public fingerprint, timestamp and ports. Messages and
+private keys are never advertised. A signed beacon proves control of a pinned
+identity key at signing time, but replay within the 120-second clock-skew window
+can still interfere with routing. A route is *not* proof of reachability; a
+recipient-signed message receipt remains mandatory for delivered status.
+
+**Security status:** experimental. The current encryption is **not**
+Signal/Double Ratchet; no ratchet-based forward secrecy or post-compromise
+security. Do not send sensitive personal information using this MVP.
+
+**No central storage** means there is no intermediary that can retain messages
+when both endpoints are unreachable. Only participant devices store the
+ciphertext, and delivery requires a direct reachable path.
+
+See [MVP 0.7 design and threat model](docs/LAN_DISCOVERY_0_7.md).
+
+---
+
+# MVP 0.6 foundation retained in MVP 0.7
 
 **Rust desktop-first, direct peer-to-peer encrypted-envelope messenger.** Each device owns its own identity, outbox, inbox and direct TCP/UDP routes. **There is no relay, account service, central mailbox, cloud sync, message server, or central message database.**
 
@@ -17,7 +72,8 @@
 | Deterministic, separate HKDF-derived DB key from unlocked identity | **New** |
 | Refuse old plaintext databases until explicit local migration | **New** |
 | Migration retaining existing outbox, routes and retry data | **New** |
-| Mobile apps, Keychain / Keystore, forward-secret ratchet, LAN discovery | Not yet |
+| **Opt-in signed LAN peer discovery + expiring routes** | **New in 0.7** |
+| Mobile apps, Keychain / Keystore, forward-secret ratchet | Not yet |
 
 ## Requirements
 
@@ -37,6 +93,7 @@ bash examples/storage-encryption-smoke.sh
 bash examples/vault-security-smoke.sh
 bash examples/two-peer-demo.sh
 bash examples/transport-failover-demo.sh
+bash examples/lan-discovery-demo.sh
 ```
 
 CI runs platform checks and tests on GitHub Actions. Runtime verification still needs to happen on a machine with Rust/Cargo; this authoring environment did not have the Rust compiler or registry access.
@@ -93,15 +150,17 @@ The command verifies an encrypted export before replacing the plaintext local da
 ## Architecture
 
 ```text
-aether-mvp-0.6/
+aether-mvp-0.7/
 ├── crates/
 │   ├── aether-core/            # Identities, envelopes, receipts, domain-separated DB KDF
 │   ├── aether-vault/           # Local passphrase-encrypted private keys
 │   ├── aether-storage/         # SQLCipher device-local queue and explicit migration
 │   │   └── src/cipher.rs       # SQLCipher keying, refusal policy, migration/recovery
 │   ├── aether-transport/       # Direct TCP/UDP adapters
+│   ├── aether-discovery/       # Signed IPv4 LAN beacons, UDP multicast
 │   ├── aether-peer/            # Local profile, listeners, delivery worker
 │   └── aether-cli/             # Client commands, migration UX
+├── docs/LAN_DISCOVERY_0_7.md
 ├── docs/ENCRYPTED_STORAGE_0_6.md
 ├── examples/storage-encryption-smoke.sh
 └── .github/workflows/ci.yml

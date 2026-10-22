@@ -23,7 +23,7 @@ The product separates five concerns:
 - **0.5:** encrypt private identity keys at rest; explicitly migrate legacy
   plaintext profiles. Local database metadata encryption and reviewed ratcheted
   sessions are future work.
-- **0.6:** local network discovery; contact verification UX.
+- **0.7:** opt-in signed LAN discovery of previously trusted contacts, short-lived routes and local retry wakeup.
 - **0.7:** network mobility, secure reliable framing, perf/fuzz testing.
 - **1.0:** desktop frontend and staged Android/iOS integration; hardware adapters.
 

@@ -1,4 +1,4 @@
-name: Aether MVP 2.2 Rust Build and Security Regression CI
+name: Aether MVP 2.4 Rust + Interactive Desktop Messaging Gates
 on: [push, pull_request]
 jobs:
   source-audit:
@@ -10,6 +10,18 @@ jobs:
           python-version: '3.12'
       - name: Check workspace and prevent accidentally bundling private profiles
         run: python3 scripts/audit_source.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test privacy-minimized, offline diagnostic preview
+        run: |
+          python3 scripts/check_desktop_preview.py
+          node --test apps/desktop-preview/tests/*.test.mjs
+      - name: Validate 2.4 interactive desktop UI and native bridge source
+        run: |
+          python3 scripts/audit_desktop.py
+          node --check apps/desktop/web/app.js
+          node scripts/test_desktop_ui.cjs
   verify:
     strategy:
       fail-fast: false
@@ -38,6 +50,8 @@ jobs:
         run: cargo fmt --all
       - name: Build workspace and tests once for smoke runs
         run: cargo build --workspace --all-targets
+      - name: MVP 2.3 local JSON snapshot for read-only preview
+        run: timeout 120s bash examples/mvp-2.3-snapshot-smoke.sh
       - name: MVP 2.2 local machine-readable offline diagnostics
         run: timeout 120s bash examples/mvp-2.2-diagnostics-smoke.sh
       - name: MVP 2.1 verified contact pinning and fail-closed import
@@ -76,3 +90,11 @@ jobs:
         run: timeout 120s bash examples/storage-encryption-smoke.sh
       - name: LAN discovery + direct delivery without manually set route
         run: timeout 85s bash examples/lan-discovery-demo.sh
+
+  desktop-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile the native Tauri v2 shell (separate workspace)
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml

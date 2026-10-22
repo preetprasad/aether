@@ -99,6 +99,9 @@ enum Command {
         /// Machine-readable local diagnostics; exposes only aggregate counts.
         #[arg(long)] json: bool,
     },
+    /// Read-only privacy-minimized snapshot for the separate offline HTML preview.
+    /// No network communication or sensitive contact/message data is exported.
+    Snapshot { #[arg(long)] dir: PathBuf },
     /// Pin an explicit direct IP:port route on THIS device (no directory server).
     SetPeer {
         #[arg(long)] dir: PathBuf,
@@ -196,7 +199,7 @@ fn ask_passphrase(path: Option<&Path>, new_identity: bool) -> Result<Zeroizing<S
 fn doctor_json(report: &aether_ratchet::RatchetAudit) -> serde_json::Value {
     serde_json::json!({
         "schema": "aether.local-diagnostics.v1",
-        "app_version": "2.2.0",
+        "app_version": env!("CARGO_PKG_VERSION"),
         "status": "ok",
         "database": {"engine": "sqlcipher", "quick_check": "ok"},
         "ratchet": {
@@ -207,6 +210,28 @@ fn doctor_json(report: &aether_ratchet::RatchetAudit) -> serde_json::Value {
             "cached_prekeys": report.cached_prekeys
         },
         "limitations": ["no_rollback_detection", "not_a_security_audit"]
+    })
+}
+
+/// Strict aggregate-only bridge for a user-selected local JSON file.
+fn ui_snapshot_json(
+    report: &aether_ratchet::RatchetAudit,
+    (queued, delivered, received): (i64, i64, i64),
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema": "aether.local-ui-snapshot.v1",
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "status": "ok",
+        "storage": {"engine": "sqlcipher", "integrity": "ok"},
+        "delivery": {"queued": queued, "delivered": delivered, "received": received},
+        "ratchet": {
+            "outbox_packets": report.outbox_packets,
+            "inbox_packets": report.inbox_packets,
+            "accounts": report.accounts,
+            "sessions": report.sessions,
+            "cached_prekeys": report.cached_prekeys,
+        },
+        "limitations": ["not_live", "not_a_security_audit", "no_rollback_detection"],
     })
 }
 
@@ -424,6 +449,13 @@ async fn main() -> Result<()> {
                 println!("Device-local ratchet v2: {queued} queued, {delivered} delivered, {received} received");
             }
         }
+        Command::Snapshot { dir } => {
+            let profile = load_profile(&dir, password_file)?;
+            let store = RatchetStore::open(&dir, profile.identity())?;
+            let audit = store.audit()?;
+            let counts = store.counts()?;
+            println!("{}", serde_json::to_string(&ui_snapshot_json(&audit, counts))?);
+        }
         Command::SetPeer { dir, to, address } => {
             let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?; // only persist routes for a pinned identity
@@ -544,6 +576,25 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod diagnostics_tests {
     use super::*;
+
+    #[test]
+    fn ui_snapshot_exports_aggregates_only() {
+        let audit = aether_ratchet::RatchetAudit {
+            outbox_packets: 7, inbox_packets: 3, accounts: 1,
+            sessions: 2, cached_prekeys: 4,
+        };
+        let obj = ui_snapshot_json(&audit, (2, 5, 3));
+        assert_eq!(obj["schema"], "aether.local-ui-snapshot.v1");
+        assert_eq!(obj["app_version"], "2.3.0");
+        assert_eq!(obj["delivery"]["queued"], 2);
+        assert_eq!(obj["ratchet"]["sessions"], 2);
+        assert_eq!(obj.as_object().unwrap().len(), 7);
+        let encoded = obj.to_string();
+        for forbidden in ["private_key", "identity", "message_id", "plaintext",
+                          "contact", "peer_id", "profile_dir", "ip_address", "route"] {
+            assert!(!encoded.contains(forbidden), "unexpected field: {forbidden}");
+        }
+    }
 
     #[test]
     fn json_diagnostics_emit_only_known_aggregate_fields() {

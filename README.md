@@ -1,3 +1,137 @@
+# Aether MVP 2.4 — Interactive Desktop Messaging (source milestone)
+
+**Architecture:** Direct P2P · Rust · pinned contacts · vodozemac Olm ratchet · Noise IK TCP · device-local SQLCipher · **no central server or hosted message storage**.
+
+> **Release status:** The 2.4 Tauri/Rust source is written but has **not** been compiled or run in this environment. Node frontend tests, source audits, manifests, and SQL query simulations can run; they are not evidence of a working encrypted messaging app or a cryptographic security audit. Do not use it for sensitive communication yet.
+
+## 2.4 additions
+
+The Tauri desktop window is no longer read-only:
+
+- View locally pinned contacts (only fingerprints are surfaced to the UI).
+- Import a signed public contact card **only** after entering an independently verified 64-hex fingerprint. The Rust backend validates the self-signature, pin, and self-import restriction.
+- Save a numeric direct TCP endpoint (such as `127.0.0.1:7878`) in this device's encrypted route database.
+- Compose 1–2,048 UTF-8 bytes; encrypt with the existing Olm session, storing ciphertext and advanced ratchet state in one SQLCipher transaction. If no session/key exists, an authenticated direct prekey fetch can occur when the peer is reachable. No legacy-message downgrade.
+- Queue while offline using a previously usable cryptographic session/prekey, manually attempt `Deliver now` over direct Noise IK TCP, and display signed-receipt delivery status.
+- Read up to 50 locally decrypted incoming entries and 50 outgoing ciphertext statuses. Sent message **plaintext is not saved again** just to display it in the UI. The outgoing list shows message IDs and statuses instead.
+- Start and stop a direct TCP listener inside the desktop application (bind errors are reported before success); the listener and its owned connection tasks are cancelled when the profile is locked. A separate CLI listener is no longer needed for that instance.
+- Clear visible plaintext and contact data immediately on lock. The Rust backend clears its unlocked profile for new operations; *already-started outbound native I/O may finish after lock* and OS memory remnants are not guaranteed erased.
+
+The desktop can run its **own direct TCP listener**. Press **Start listening** after unlock; use `127.0.0.1:7878` for one-computer tests or a LAN-reachable local bind address for two computers. Locking the profile stops the desktop listener and its owned active peer sessions. You can instead run the CLI `listen` or `run` process, but **do not bind both to the same port**. The local encrypted database remains device-owned.
+
+## Build and try on macOS
+
+Install Rust and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/). Native compilation requires network access to download the Rust crates unless they are already cached.
+
+```bash
+cd aether-mvp-2.4
+python3 scripts/audit_source.py
+python3 scripts/audit_desktop.py
+node scripts/test_desktop_ui.cjs
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo install tauri-cli --version '^2' --locked
+cd apps/desktop
+cargo tauri dev
+```
+
+### First direct conversation
+
+1. Create two profiles with the **CLI** (`aether-cli init --dir ./alice`, `aether-cli init --dir ./bob`), using a strong, distinct passphrase for each. For an already-created profile, skip initialization.
+2. Export a **public** contact card for each profile with `aether-cli card --dir ./bob --output bob-card.json` and share it outside Aether. Independently confirm fingerprints via a trusted second channel (for instance, by reading them aloud in person). The demo fixture's use of the same card file to obtain its expected fingerprint is **not** safe for real contact enrolment.
+3. Unlock Alice in the Tauri window. Under **Add a verified contact**, paste Bob's contact-card JSON and enter the independently confirmed fingerprint.
+4. Unlock Bob in a second Aether desktop instance and press **Start listening**, or run the CLI alternative `cargo run -p aether-cli -- listen --dir ./bob --bind 127.0.0.1:7878` in a separate terminal (from the project root). Also pin Alice's verified card on Bob's device so Bob authenticates Alice. On two computers use Bob's reachable LAN address and configure firewalls accordingly.
+5. In Alice's desktop UI select Bob, save `127.0.0.1:7878` as a direct route, type a message, and select **Encrypt & queue**, then **Deliver now**. The send path can fetch Bob's signed prekey directly over Noise if this is their first contact.
+6. View Bob's ratcheted inbox with `aether-cli inbox-ratchet --dir ./bob`, or unlock Bob's profile in a second desktop instance and use Refresh.
+
+`aether-cli` may be invoked with `cargo run -p aether-cli -- <command>` from the repo root. Commands prompt for the passphrase through a hidden input. Never paste the passphrase into terminal arguments or command history. Some commands need explicit contact-card fingerprint checks before use.
+
+**Limitations:** This is a Tauri UI source integration, not an independently verified native build. The desktop has a manually controlled incoming listener and manual direct delivery, not an automatic outbound daemon or OS-backed credential manager. A newly initialized pair still needs to exchange their signed **identity contact cards** through an independently authenticated channel; encryption does not prove the human identity behind a public key. Ratchet session handling, OS key storage, rollback detection, and protocol security need additional review.
+
+## Verification
+
+See `docs/VERIFICATION_2_4.md` for exactly which tests ran and which could not. The 2.3 standalone offline diagnostics preview remains under `apps/desktop-preview/`.
+
+---
+
+## Historical MVP 2.3 documentation (preserved)
+
+# Aether MVP 2.3 — First Native Desktop Shell (Source Milestone)
+
+**What is new:** A read-only desktop window at `apps/desktop/` using Tauri 2
+and the existing Rust engine. Unlock a device-local encrypted profile, inspect
+SQLCipher/ratchet status, and display up to 50 recent messages from the local
+ratcheted inbox. No new network service, hosted key directory, relay, or
+centralized message storage has been added. The CLI remains the mechanism for
+sending messages, contact verification, and background delivery.
+
+**Build status:** This environment has **no Rust/Cargo toolchain and no network
+access to install it**. Tauri and the nine existing crates were not compiled.
+This archive is a source implementation, not a proven running release. Do not
+use it for sensitive communications until the full suite passes and the protocol
+receives a security review.
+
+## Verify / build
+
+```bash
+python3 scripts/audit_source.py
+python3 scripts/audit_desktop.py
+node --check apps/desktop/web/app.js
+node scripts/test_desktop_ui.cjs
+
+# Requires Rust/Cargo:
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+
+# Requires Rust, Tauri CLI and platform dependencies:
+cd apps/desktop
+cargo tauri dev
+```
+
+More detail: [desktop bridge and security notes](docs/MVP_2_3_DESKTOP_BRIDGE.md).
+
+---
+
+# Aether MVP 2.3 — Offline Desktop Preview + Single Local Snapshot
+
+**Status:** The local HTML/JavaScript desktop-preview and schema tests are executable; **the Rust integration remains an uncompiled source change** in this environment because Cargo/Rustc and Rust registry access are unavailable. Aether is not yet certified for sensitive messaging.
+
+The separate browser-based diagnostic viewer is intentionally **read-only**, with a strict privacy boundary. New Rust CLI command `snapshot` reads device-local SQLCipher health and message status after device unlock, returning a single versioned JSON object containing only aggregate counters. The offline desktop UI accepts a JSON file explicitly selected by the user, validates it against a strict schema and presents a device-status dashboard. It cannot access plaintext, identities, contacts, routes or key material. It does not call a server, expose an HTTP endpoint or make network requests.
+
+## Quick start — working offline UI preview
+
+```bash
+# No Cargo, npm or Tauri installation needed for the preview.
+# Open this file in Chromium/Chrome/Firefox/Safari:
+apps/desktop-preview/index.html
+
+# Schema and offline-boundary checks (require Node 22 and Python 3.11+)
+node --test apps/desktop-preview/tests/*.test.mjs
+python3 scripts/audit_source.py
+```
+
+Click **View demo** to load a clearly labelled fake snapshot. The fake counts are NOT device data.
+
+## Real local diagnostic snapshot (Rust compilation required)
+
+```bash
+cargo build -p aether-cli
+cargo run -q -p aether-cli -- snapshot --dir ./alice > snapshot.json
+# Then open apps/desktop-preview/index.html and explicitly choose snapshot.json.
+
+# CLI + JSON contract smoke test:
+bash examples/mvp-2.3-snapshot-smoke.sh
+# Full Rust gate (if Cargo is installed):
+bash scripts/verify.sh --full
+```
+
+Your profile passphrase is prompted for on the device. Keep `snapshot.json` in a private local directory and do not publish it, even though it contains only aggregate counts. The standalone preview is **not** a chat application, live network monitor or a native Tauri executable; a separate, uncompiled Tauri native-shell source project is also included at `apps/desktop/`.
+
+**No central servers, mailboxes, remote message storage, account services or telemetry** were added. All durable messages, ratchets and identity keys stay on participating devices. Read [MVP 2.3 architecture and verification](docs/MVP_2_3_DESKTOP_PREVIEW.md). Previous milestone history follows.
+
+---
+
 # Aether MVP 2.2 — Local Diagnostics & Release Gate
 
 This is a **source milestone, not a verified binary release**. The cryptographic

@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "No filesystem, network, shell, or remote URL plugin permissions. Only explicitly registered Aether commands are exposed.",
+  "windows": ["main"],
+  "permissions": []
+}

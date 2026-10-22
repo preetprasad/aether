@@ -1,0 +1,79 @@
+:root { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #e7edf7; background: #0b111c; font-size: 15px; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; }
+.window { min-height: 100vh; display: grid; grid-template-columns: 232px 1fr; }
+.sidebar { display: flex; flex-direction: column; padding: 34px 22px; background: #0e1827; border-right: 1px solid #213047; }
+.logo { display: flex; align-items: center; gap: 10px; font-size: 19px; font-weight: 800; letter-spacing: .16em; }
+.logo-mark { font-size: 34px; line-height: 1; color: #66d7be; }
+.edition { font-size: 10px; color: #697c91; letter-spacing: .14em; margin: 15px 0 50px; }
+.nav { padding: 13px 12px; margin-bottom: 5px; border-radius: 8px; color: #7f95a7; display: flex; gap: 14px; }
+.nav.active { color: #ddfff5; background: #173c3d; }
+.sidebar-bottom { margin-top: auto; }
+.sidebar-bottom p { color: #8292a3; font-size: 12px; line-height: 1.6; }
+.pill { color: #7ce4c5; display: flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 700; letter-spacing: .10em; }
+.pulse { display: inline-block; width: 8px; height: 8px; border-radius: 100%; background: #5bdbb8; box-shadow: 0 0 10px #5bdbb8aa; }
+main { padding: 48px 56px 64px; max-width: 1250px; width: 100%; margin: auto; }
+header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 38px; }
+.eyebrow { color: #66d7be; font-size: 10px; font-weight: 750; letter-spacing: .22em; }
+h1 { font-size: clamp(25px, 3vw, 38px); letter-spacing: -.038em; font-weight: 680; margin: 10px 0; }
+h2 { font-size: 22px; margin: 0 0 12px; }
+p { line-height: 1.55; }
+.intro, .main-card { border: 1px solid #25344a; background: #121d2c; border-radius: 14px; padding: 32px; }
+.intro { max-width: 620px; }
+.intro>p { color: #9bacbd; max-width: 500px; }
+form { display: grid; gap: 11px; margin-top: 30px; }
+label { font-size: 12px; font-weight: 700; color: #b5c8d6; }
+input { background: #0d1724; border: 1px solid #34435a; border-radius: 8px; padding: 14px; color: #f1f5fc; font: inherit; margin-bottom: 11px; width: 100%; }
+input:focus { outline: 2px solid #5ecfb0; outline-offset: 1px; }
+button { cursor: pointer; padding: 12px 15px; border-radius: 9px; font: inherit; font-weight: 650; }
+button:disabled { opacity: .45; cursor: wait; }
+.primary { background: #79dec0; border: 1px solid #79dec0; color: #102326; }
+.outline { background: transparent; color: #b5c7d6; border: 1px solid #3c5269; }
+.notice { font-size: 12px; margin-top: 30px; }
+.identity { padding: 17px 20px; border: 1px solid #285344; border-radius: 10px; margin-bottom: 22px; background: #132b2e; display: grid; gap: 8px; }
+.identity span { color: #7ce4c5; font-size: 10px; letter-spacing: .11em; font-weight: 700; }
+.identity code { color: #d0e9e0; font-size: 12px; word-break: break-all; }
+.stats { display: grid; grid-template-columns: repeat(3,1fr); gap: 14px; margin-bottom: 22px; }
+.stat { display: flex; flex-direction: column; gap: 11px; border: 1px solid #28394f; border-radius: 12px; background: #172437; padding: 21px; }
+.stat span { color: #acc1ce; font-size: 13px; }
+.stat strong { font-size: 35px; font-weight: 550; }
+.stat small { font-size: 11px; color: #778e9f; }
+.section-title { display: flex; justify-content: space-between; align-items: start; gap: 12px; }
+.section-title p { color: #899eb0; font-size: 12px; margin: 4px 0 25px; }
+.messages { max-height: 420px; overflow-y: auto; }
+.message { border-bottom: 1px solid #2a3649; padding: 15px 0; }
+.message:last-child { border-bottom: none; }
+.message-author { color: #70d6b5; font-size: 10px; font-weight: 750; letter-spacing: .1em; overflow-wrap: anywhere; }
+.message p { margin: 9px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.empty { color: #7e95ab; text-align: center; padding: 35px 0; }
+.health { color: #91a9b9; display: flex; gap: 10px; align-items: center; margin-top: 18px; font-size: 12px; }
+.error { margin-top: 20px; padding: 14px; border: 1px solid #864343; background: #44242c; color: #ffc1bb; border-radius: 8px; overflow-wrap: anywhere; }
+.hidden { display: none !important; }
+@media (max-width: 880px) { .window { grid-template-columns: 70px 1fr; } .sidebar { padding: 30px 10px; } .logo span:last-child, .edition, .nav span, .sidebar-bottom p, .pill { display:none; } main { padding: 30px 24px; } .stats { grid-template-columns: 1fr; } }
+/* 2.4: interactive local messaging, without external assets or network calls. */
+.split-layout { display:grid; grid-template-columns: minmax(260px, .8fr) minmax(380px, 1.4fr); gap:18px; }
+.left-stack,.right-stack { display:grid; align-content:start; gap:18px; }
+.main-card { padding:24px; }
+.main-card h2 { font-size:19px; }
+textarea, select { background:#0d1724; border:1px solid #34435a; border-radius:8px; padding:13px; color:#f1f5fc; font:inherit; width:100%; resize:vertical; }
+textarea:focus,select:focus { outline:2px solid #5ecfb0; outline-offset:1px; }
+select { margin:10px 0 18px; }
+textarea { margin:8px 0; }
+.contact-list { margin:12px 0 16px; max-height:175px; overflow-y:auto; }
+.contact-row { border:1px solid #294250; background:#102636; border-radius:8px; margin-bottom:9px; padding:12px; display:grid; gap:5px; }
+.contact-row code { overflow-wrap:anywhere; color:#c1ead8; font-size:11px; }
+.contact-row small { color:#7596a7; }
+.drawer { border-top:1px solid #263a4a; padding-top:16px; }
+.drawer summary { cursor:pointer; color:#76dfba; font-weight:650; }
+.drawer form { margin-top:18px; }
+.subtle { color:#889dad; font-size:12px; line-height:1.6; }
+.small { font-size:11px; }
+.messages { height:275px; max-height:275px; overflow:auto; border:1px solid #26384e; border-radius:10px; margin-bottom:18px; padding:0 14px; background:#101b29; }
+.message.outgoing { border-left:3px solid #5aa0c5; padding-left:13px; }
+.message.incoming { border-left:3px solid #65cead; padding-left:13px; }
+.message p { margin:7px 0 4px; }
+.message small { color:#8097aa; font-size:10px; }
+.composer-actions { display:flex; flex-wrap:wrap; gap:10px; }
+.notice-bar { margin-top:20px; border:1px solid #2e6c58; background:#123529; color:#b9f1d2; padding:14px; border-radius:8px; }
+@media (max-width:1100px) { .split-layout {grid-template-columns:1fr;} }
+@media (max-width:620px) { main {padding:20px 12px;} .stats {grid-template-columns:1fr;} .window {grid-template-columns:1fr;} .sidebar {display:none;} }

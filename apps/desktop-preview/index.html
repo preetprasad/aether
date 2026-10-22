@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="dark">
+  <title>Aether — Local Desktop Preview</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="app.mjs"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Application information">
+      <div class="brand"><span class="brand-icon">✳</span><span>AETHER</span><span class="brand-dot">•</span></div>
+      <div class="side-label">LOCAL WORKSPACE</div>
+      <div class="nav-item active"><span aria-hidden="true">◫</span> Overview</div>
+      <div class="sidebar-hint">Messaging interface is not wired up yet. This preview only reads locally selected diagnostic JSON.</div>
+      <div class="side-bottom"><span class="private-dot"></span> OFFLINE BY DESIGN <small>No relay. No telemetry.</small></div>
+    </aside>
+    <main class="content">
+      <header class="header">
+        <div><span class="eyebrow">AETHER / ENGINEERING PREVIEW</span><h1>Device overview</h1>
+        <p>Private, on-device status of your Aether messaging engine.</p></div>
+        <span class="pill">◉ No network connection</span>
+      </header>
+      <section class="import-panel" id="drop-zone" aria-labelledby="import-title">
+        <div class="import-copy"><div class="icon-tile" aria-hidden="true">⇧</div>
+          <div><h2 id="import-title">Import a local snapshot</h2>
+          <p>Export JSON from your Rust CLI, then choose it here. Nothing leaves this device.</p></div>
+        </div>
+        <div class="actions">
+          <label for="file-input" class="btn primary">Select JSON file</label>
+          <input id="file-input" type="file" accept=".json,application/json" aria-label="Select local snapshot JSON file">
+          <button id="demo-button" type="button" class="btn secondary">View demo</button>
+          <button id="clear-button" type="button" class="btn ghost" disabled>Clear</button>
+        </div>
+        <p id="error" class="error" role="alert" aria-live="assertive"></p>
+      </section>
+      <section class="summary" aria-label="Current snapshot state">
+        <div class="status-row"><span class="status" data-state="empty" id="import-status">No snapshot loaded</span><span id="storage-check" class="check">No local health report</span></div>
+        <div class="metrics">
+          <article class="metric"><span class="metric-label">Pending delivery</span><div class="metric-number" id="queued">—</div><div class="metric-foot">Stored in the local outbox</div></article>
+          <article class="metric"><span class="metric-label">Delivered</span><div class="metric-number" id="delivered">—</div><div class="metric-foot">Verified receipt recorded</div></article>
+          <article class="metric"><span class="metric-label">Received</span><div class="metric-number" id="received">—</div><div class="metric-foot">Saved on the local device</div></article>
+        </div>
+      </section>
+      <div class="lower-grid">
+        <section class="panel" aria-label="Delivery breakdown">
+          <div class="panel-heading"><div><h2>Delivery breakdown</h2><p>Aggregate local message status</p></div><span class="tiny-label">COUNTS ONLY</span></div>
+          <div class="bars">
+            <div><div class="bar-label"><span>Queued</span><span>Local waiting</span></div><div class="track"><div class="fill pending" id="bar-queued"></div></div></div>
+            <div><div class="bar-label"><span>Delivered</span><span>Confirmed</span></div><div class="track"><div class="fill success" id="bar-delivered"></div></div></div>
+            <div><div class="bar-label"><span>Received</span><span>Saved locally</span></div><div class="track"><div class="fill received" id="bar-received"></div></div></div>
+          </div>
+          <p class="fineprint">Counts are a snapshot, not a continuously updated inbox or latency benchmark.</p>
+        </section>
+        <section class="panel" aria-label="Cryptographic engine state">
+          <div class="panel-heading"><div><h2>Cryptographic engine</h2><p>Locally maintained ratchet records</p></div><span class="tiny-label">SQLCIPHER</span></div>
+          <dl class="engine-list">
+            <div><dt>Ratchet sessions</dt><dd id="sessions">—</dd></div>
+            <div><dt>Local accounts</dt><dd id="accounts">—</dd></div>
+            <div><dt>Cached prekeys</dt><dd id="cached_prekeys">—</dd></div>
+            <div><dt>Outbox packets</dt><dd id="outbox_packets">—</dd></div>
+            <div><dt>Inbox packets</dt><dd id="inbox_packets">—</dd></div>
+          </dl>
+        </section>
+      </div>
+      <div class="privacy-panel"><div class="privacy-icon">◇</div><div><strong>Privacy boundary</strong>
+        <p id="privacy-note">This offline page does not make network requests or retain your selected file.</p>
+        <p id="detail-status">Import a locally exported Aether snapshot to inspect the device status.</p>
+        <p>Health checks do not establish cryptographic security or detect full database rollback.</p></div></div>
+      <footer> AETHER 2.3 · Desktop preview only · Sending messages requires the Rust CLI</footer>
+    </main>
+  </div>
+</body>
+</html>

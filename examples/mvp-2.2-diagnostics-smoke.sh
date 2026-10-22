@@ -19,7 +19,7 @@ health = json.loads(pathlib.Path(sys.argv[1]).read_text())
 status = json.loads(pathlib.Path(sys.argv[2]).read_text())
 assert set(health) == {"schema", "app_version", "status", "database", "ratchet", "limitations"}
 assert health["schema"] == "aether.local-diagnostics.v1"
-assert health["app_version"] == "2.2.0"
+assert health["app_version"] == "2.3.0"
 assert health["status"] == "ok"
 assert health["database"] == {"engine": "sqlcipher", "quick_check": "ok"}
 assert set(health["ratchet"]) == {"outbox_packets", "inbox_packets", "accounts", "sessions", "cached_prekeys"}

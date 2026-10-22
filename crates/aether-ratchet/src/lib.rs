@@ -900,6 +900,37 @@ impl RatchetStore {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
+    /// Read no more than 100 recent plaintext entries after explicitly unlocking
+    /// this DEVICE's SQLCipher database. Never called from the network layer.
+    /// Query limits are enforced before allocating the result vector, rather
+    /// than reading the entire message history into a webview process.
+    pub fn recent_inbox_messages(&self, requested_limit: u32) -> Result<Vec<(String, String, String)>> {
+        let bounded = requested_limit.clamp(1, 100);
+        let mut stmt = self.db.prepare(
+            "SELECT message_id,peer_id,plaintext FROM ratchet_inbox \
+             ORDER BY rowid DESC LIMIT ?1"
+        )?;
+        let rows = stmt.query_map(params![bounded], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
+    /// Bounded sender-side delivery metadata. No plaintext is exposed from the
+    /// ratchet outbox: it contains only persisted ciphertext and its status.
+    /// A desktop app may label outgoing messages without decrypting/re-ratcheting.
+    pub fn recent_outbox_status(&self, requested_limit: u32) -> Result<Vec<(String, String, String)>> {
+        let bounded = requested_limit.clamp(1, 100);
+        let mut stmt = self.db.prepare(
+            "SELECT message_id,peer_id,status FROM ratchet_outbox \
+             ORDER BY rowid DESC LIMIT ?1"
+        )?;
+        let rows = stmt.query_map(params![bounded], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
     pub fn counts(&self) -> Result<(i64, i64, i64)> {
         let queued = self.db.query_row(
             "SELECT COUNT(*) FROM ratchet_outbox WHERE status='queued'", [], |r| r.get(0))?;
@@ -1496,6 +1527,27 @@ mod tests {
         // Deduplication must not re-run a session decrypt.
         assert!(!a.accept_incoming(&alice, &bob.contact_card()?, &bob_bundle, &first_b, 1_500)?.1);
         assert_eq!(a.inbox_count()?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn recent_inbox_is_newest_first_and_bounded_to_one_hundred() -> Result<()> {
+        let dir = tempdir()?;
+        let alice = Identity::generate();
+        let store = RatchetStore::open(dir.path(), &alice)?;
+        for n in 0..150 {
+            store.db.execute(
+                "INSERT INTO ratchet_inbox(message_id,peer_id,packet_json,plaintext) \
+                 VALUES (?1,'test-peer','{}',?2)",
+                params![format!("msg-{n}"), format!("body-{n}")],
+            )?;
+        }
+        let fifty = store.recent_inbox_messages(50)?;
+        assert_eq!(fifty.len(), 50);
+        assert_eq!(fifty[0].0, "msg-149");
+        assert_eq!(fifty[49].0, "msg-100");
+        assert_eq!(store.recent_inbox_messages(0)?.len(), 1);
+        assert_eq!(store.recent_inbox_messages(u32::MAX)?.len(), 100);
         Ok(())
     }
 

@@ -796,20 +796,36 @@ pub async fn serve_udp(profile: Profile, socket: UdpSocket) -> Result<()> {
 pub async fn listen(profile: Profile, bind: &str) -> Result<()> {
     let listener = TcpListener::bind(bind).await
         .with_context(|| format!("cannot bind direct listener to {bind}"))?;
+    serve_listener(profile, listener).await
+}
+
+/// Use an already-bound listener, so desktop callers can report bind errors
+/// *before* telling the UI that its direct peer listener has started.
+/// All active connection tasks are owned by this future. Cancelling it (for
+/// example, when a desktop profile is locked) drops the JoinSet and aborts
+/// its in-flight connections rather than leaving unlocked identity clones
+/// running as detached Tokio tasks.
+pub async fn serve_listener(profile: Profile, listener: TcpListener) -> Result<()> {
     println!("Aether direct peer listening at {}", listener.local_addr()?);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
-        // Acquire capacity BEFORE accepting a socket. Otherwise a flood could
-        // leave an unbounded number of already-accepted sockets waiting here.
+        // Acquire capacity BEFORE accept; a full admission budget cannot
+        // accumulate an unbounded set of accepted but stalled connections.
         let permit = permits.clone().acquire_owned().await?;
         let (tcp, remote) = listener.accept().await?;
         let profile = profile.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _permit = permit;
             if let Err(error) = receive_connection(tcp, &profile).await {
                 eprintln!("Dropped connection from {remote}: {error:#}");
             }
         });
+        // Reap completed tasks opportunistically to avoid retaining all
+        // successful task metadata for the lifetime of a long-running daemon.
+        while let Some(result) = connections.try_join_next() {
+            if let Err(error) = result { eprintln!("Peer task exited: {error}"); }
+        }
     }
 }
 

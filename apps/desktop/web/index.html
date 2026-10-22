@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Aether — Direct P2P</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="window">
+    <aside class="sidebar">
+      <div class="logo"><span class="logo-mark">✦</span><span>AETHER</span></div>
+      <div class="edition">DESKTOP · MVP 2.4</div>
+      <div class="nav active">◈ <span>Direct messages</span></div>
+      <div class="nav">▤ <span>Trusted contacts</span></div>
+      <div class="sidebar-bottom">
+        <div class="pill"><span class="pulse"></span> LOCAL FIRST</div>
+        <p>Encrypted on this device. No cloud account, directory, relay, or hosted mailbox.</p>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <div><p class="eyebrow">SECURE DEVICE WORKSPACE</p><h1>Messages stay with you.</h1></div>
+        <button id="lock" class="outline hidden" type="button">Lock device</button>
+      </header>
+      <section class="intro" id="locked-panel">
+        <h2>Unlock your Aether profile</h2>
+        <p>Use your existing local encrypted profile. The passphrase unlocks the identity vault; it is not saved by the interface.</p>
+        <form id="unlock-form" autocomplete="off">
+          <label for="profile">Profile directory</label>
+          <input id="profile" type="text" placeholder="/Users/you/aether/alice" required spellcheck="false" autocomplete="off" />
+          <label for="secret">Device passphrase</label>
+          <input id="secret" type="password" placeholder="Enter passphrase" required autocomplete="off" />
+          <button class="primary" id="unlock" type="submit">Unlock local profile →</button>
+        </form>
+        <p class="notice">Experimental development build. Initial profile creation uses the Rust CLI; the incoming peer listener can be controlled here after unlock.</p>
+      </section>
+      <section id="unlocked-panel" class="hidden">
+        <div class="identity"><span>YOUR DEVICE IDENTITY</span><code id="fingerprint"></code></div>
+        <div class="stats">
+          <div class="stat"><span>Queued</span><strong id="queued">—</strong><small>encrypted locally</small></div>
+          <div class="stat"><span>Delivered</span><strong id="delivered">—</strong><small>verified receipts</small></div>
+          <div class="stat"><span>Received</span><strong id="received">—</strong><small>on this device</small></div>
+        </div>
+        <div class="split-layout">
+          <div class="left-stack">
+            <section class="main-card">
+              <div class="section-title"><div><h2>Trusted contacts</h2><p>Only independently verified device fingerprints can be imported.</p></div></div>
+              <div id="contact-list" class="contact-list" aria-live="polite"></div>
+              <details class="drawer" id="import-drawer">
+                <summary>Add a verified contact</summary>
+                <form id="contact-form" autocomplete="off">
+                  <label for="contact-json">Signed contact card (JSON)</label>
+                  <textarea id="contact-json" rows="5" maxlength="16384" spellcheck="false" required placeholder="Paste the signed public contact card"></textarea>
+                  <label for="contact-fingerprint">Independently verified fingerprint</label>
+                  <input id="contact-fingerprint" type="text" minlength="64" maxlength="64" spellcheck="false" required placeholder="64 lowercase hexadecimal characters" />
+                  <button class="primary" id="import" type="submit">Verify and import</button>
+                </form>
+              </details>
+            </section>
+            <section class="main-card">
+              <h2>Receive direct messages</h2>
+              <p class="subtle">The listener runs on this device and stops when you lock the profile. It is not a relay or hosted mailbox.</p>
+              <label for="listen-address">Local TCP bind address</label>
+              <input id="listen-address" type="text" value="127.0.0.1:7878" placeholder="127.0.0.1:7878" spellcheck="false" />
+              <p id="listener-status" role="status" aria-live="polite">Listener stopped</p>
+              <div class="composer-actions">
+                <button id="start-listener" class="primary" type="button">Start listening</button>
+                <button id="stop-listener" class="outline" type="button" disabled>Stop listening</button>
+              </div>
+              <p class="subtle small">Use 127.0.0.1 for testing on one PC. For other devices on your LAN, bind to your local interface and allow the port through your firewall.</p>
+            </section>
+            <section class="main-card">
+              <h2>Direct peer route</h2>
+              <p class="subtle">Configure a trusted peer's reachable TCP listener. No discovery or directory service is contacted.</p>
+              <form id="route-form" autocomplete="off">
+                <label for="peer-address">IP address and TCP port</label>
+                <input id="peer-address" type="text" placeholder="192.168.1.40:7878" spellcheck="false" required />
+                <button class="outline" id="save-route" type="submit">Save route locally</button>
+              </form>
+            </section>
+          </div>
+          <div class="right-stack">
+            <section class="main-card">
+              <div class="section-title"><div><h2>Conversation</h2><p>Ratcheted v2 encryption only. No protocol downgrade.</p></div>
+                <button id="refresh" class="outline" type="button">↻ Refresh</button></div>
+              <label for="peer-select">Recipient</label>
+              <select id="peer-select" aria-label="Select recipient"><option value="">Select a verified contact</option></select>
+              <div id="conversation" class="messages" aria-live="polite"><p class="empty">Select a contact to see local messages.</p></div>
+              <form id="send-form" autocomplete="off">
+                <label for="compose">Compose an encrypted message</label>
+                <textarea id="compose" rows="3" maxlength="2048" placeholder="Type a message (up to 2048 UTF-8 bytes)" required></textarea>
+                <div class="composer-actions">
+                  <button class="primary" id="send" type="submit">Encrypt & queue</button>
+                  <button class="outline" id="deliver" type="button">Deliver now</button>
+                </div>
+                <p class="subtle small">Queueing persists ciphertext in device-local SQLCipher. Deliver now tries a direct Noise TCP route. Offline queues can later be retried with the CLI daemon.</p>
+              </form>
+            </section>
+          </div>
+        </div>
+        <div class="health"><span class="pulse"></span><span id="health">Local encrypted database available</span></div>
+      </section>
+      <div id="error" class="error hidden" role="alert" aria-live="polite"></div>
+      <div id="notice" class="notice-bar hidden" role="status" aria-live="polite"></div>
+    </main>
+  </div>
+</body>
+</html>

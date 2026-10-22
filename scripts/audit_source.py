@@ -36,8 +36,21 @@ def run() -> None:
                         fail(f'broken local dependency: {item}: {dep}')
     if names != REQUIRED_CRATES:
         fail(f'unexpected or missing crates: {names ^ REQUIRED_CRATES}')
-    if workspace['workspace']['package']['version'] != '2.1.0':
-        fail('workspace version was not bumped to 2.1.0')
+    if workspace['workspace']['package']['version'] != '2.2.0':
+        fail('workspace version was not bumped to 2.2.0')
+    # Both local diagnostic commands are intentionally opt-in machine-readable
+    # outputs for future desktop UI integrations. This is a source guard, not
+    # an assertion of Rust type correctness or runtime security.
+    cli_source = (ROOT / 'crates/aether-cli/src/main.rs').read_text()
+    required_tokens = (
+        '"aether.local-diagnostics.v1"',
+        '"aether.local-ratchet-status.v1"',
+        'Command::Doctor { dir, json }',
+        'Command::StatusRatchet { dir, json }',
+    )
+    for token in required_tokens:
+        if token not in cli_source:
+            fail(f'missing MVP 2.2 local-only diagnostic API marker: {token}')
     forbidden_dirs = ('relay', 'central-server', 'mailbox-server')
     if any((ROOT / 'crates' / d).exists() for d in forbidden_dirs):
         fail('unexpected central relay/server crate')

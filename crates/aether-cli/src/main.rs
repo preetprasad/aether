@@ -88,9 +88,17 @@ enum Command {
     /// Show locally decrypted ratcheted history from encrypted storage.
     InboxRatchet { #[arg(long)] dir: PathBuf },
     /// Show ratchet v2 queued/delivered/received counts on this device.
-    StatusRatchet { #[arg(long)] dir: PathBuf },
+    StatusRatchet {
+        #[arg(long)] dir: PathBuf,
+        /// Machine-readable queued/delivered/received totals; no plaintext.
+        #[arg(long)] json: bool,
+    },
     /// Offline integrity diagnostics: local encrypted DB and ratchet records.
-    Doctor { #[arg(long)] dir: PathBuf },
+    Doctor {
+        #[arg(long)] dir: PathBuf,
+        /// Machine-readable local diagnostics; exposes only aggregate counts.
+        #[arg(long)] json: bool,
+    },
     /// Pin an explicit direct IP:port route on THIS device (no directory server).
     SetPeer {
         #[arg(long)] dir: PathBuf,
@@ -181,6 +189,25 @@ fn ask_passphrase(path: Option<&Path>, new_identity: bool) -> Result<Zeroizing<S
         if *pass != *confirmation { bail!("passphrases did not match"); }
     }
     Ok(pass)
+}
+
+/// A deliberately narrow data contract for a future desktop frontend.
+/// No contact IDs, keys, routes, timestamps, paths, or plaintext are exported.
+fn doctor_json(report: &aether_ratchet::RatchetAudit) -> serde_json::Value {
+    serde_json::json!({
+        "schema": "aether.local-diagnostics.v1",
+        "app_version": "2.2.0",
+        "status": "ok",
+        "database": {"engine": "sqlcipher", "quick_check": "ok"},
+        "ratchet": {
+            "outbox_packets": report.outbox_packets,
+            "inbox_packets": report.inbox_packets,
+            "accounts": report.accounts,
+            "sessions": report.sessions,
+            "cached_prekeys": report.cached_prekeys
+        },
+        "limitations": ["no_rollback_detection", "not_a_security_audit"]
+    })
 }
 
 fn load_profile(dir: &Path, passphrase_file: Option<&Path>) -> Result<Profile> {
@@ -366,23 +393,36 @@ async fn main() -> Result<()> {
                 println!("v2 FROM {from} [{id}]\n{text}\n");
             }
         }
-        Command::Doctor { dir } => {
+        Command::Doctor { dir, json } => {
             let profile = load_profile(&dir, password_file)?;
             // Profile unlock authenticates the device vault; these checks then
             // access only device-local SQLCipher files. Do not print secrets.
             profile.store()?;
             let report = RatchetStore::open(&dir, profile.identity())?.audit()?;
-            println!("Aether 2.1 local diagnostics: PASS");
-            println!("SQLCipher: unlocked; SQLite quick_check: ok");
-            println!("v2 outbox: {}, inbox: {}, accounts: {}, sessions: {}, cached prekeys: {}",
-                report.outbox_packets, report.inbox_packets, report.accounts,
-                report.sessions, report.cached_prekeys);
-            println!("This does not detect restored database snapshots or certify E2EE security.");
+            if json {
+                println!("{}", serde_json::to_string(&doctor_json(&report))?);
+            } else {
+                println!("Aether 2.2 local diagnostics: PASS");
+                println!("SQLCipher: unlocked; SQLite quick_check: ok");
+                println!("v2 outbox: {}, inbox: {}, accounts: {}, sessions: {}, cached prekeys: {}",
+                    report.outbox_packets, report.inbox_packets, report.accounts,
+                    report.sessions, report.cached_prekeys);
+                println!("This does not detect restored database snapshots or certify E2EE security.");
+            }
         }
-        Command::StatusRatchet { dir } => {
+        Command::StatusRatchet { dir, json } => {
             let profile = load_profile(&dir, password_file)?;
             let (queued, delivered, received) = RatchetStore::open(&dir, profile.identity())?.counts()?;
-            println!("Device-local ratchet v2: {queued} queued, {delivered} delivered, {received} received");
+            if json {
+                println!("{}", serde_json::json!({
+                    "schema": "aether.local-ratchet-status.v1",
+                    "queued": queued,
+                    "delivered": delivered,
+                    "received": received,
+                }));
+            } else {
+                println!("Device-local ratchet v2: {queued} queued, {delivered} delivered, {received} received");
+            }
         }
         Command::SetPeer { dir, to, address } => {
             let profile = load_profile(&dir, password_file)?;
@@ -499,4 +539,27 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+
+    #[test]
+    fn json_diagnostics_emit_only_known_aggregate_fields() {
+        let audit = aether_ratchet::RatchetAudit {
+            outbox_packets: 4, inbox_packets: 2, accounts: 1,
+            sessions: 3, cached_prekeys: 5,
+        };
+        let value = doctor_json(&audit);
+        assert_eq!(value["schema"], "aether.local-diagnostics.v1");
+        assert_eq!(value["ratchet"]["outbox_packets"], 4);
+        assert_eq!(value["database"]["quick_check"], "ok");
+        assert_eq!(value["status"], "ok");
+        let encoded = serde_json::to_string(&value).unwrap();
+        for forbidden in ["private_key", "message_plaintext", "contacts", "peer_ids", "profile_dir", "ip_address"] {
+            assert!(!encoded.contains(forbidden), "unexpected diagnostic field: {forbidden}");
+        }
+        assert_eq!(value.as_object().unwrap().len(), 6);
+    }
 }

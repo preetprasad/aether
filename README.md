@@ -1,3 +1,46 @@
+# Aether MVP 2.2 — Local Diagnostics & Release Gate
+
+This is a **source milestone, not a verified binary release**. The cryptographic
+and network stack from MVP 2.1 is retained. This version introduces stable,
+machine-readable local health reports to support a future desktop UI without
+introducing any central telemetry or storage.
+
+**There are no hosted accounts, relays, databases, message queues or diagnostic
+upload endpoints.** All profiles, traffic state and report values remain on
+participating devices.
+
+## New commands
+
+```bash
+cargo run -p aether-cli -- doctor --dir ./alice --json
+cargo run -p aether-cli -- status-ratchet --dir ./alice --json
+bash examples/mvp-2.2-diagnostics-smoke.sh
+```
+
+`doctor --json` outputs one JSON object containing SQLCipher health and a small
+number of aggregate ratchet record counts. Its schema is
+`aether.local-diagnostics.v1`. `status-ratchet --json` exposes queued, delivered
+and received counts through `aether.local-ratchet-status.v1`. Neither command
+contacts the network or outputs contacts, routing addresses, keys, ciphertext or
+message plaintext. Unlocking a profile still requires its device passphrase.
+
+For the release checks and build prerequisites, read
+[`docs/MVP_2_2_RELEASE_GATE.md`](docs/MVP_2_2_RELEASE_GATE.md).
+
+## Verification transparency
+
+- Confirmed in this environment: source audit, shell syntax, manifest/YAML
+  parsing, diagnostic source-shape checks and archive integrity.
+- **Not confirmed:** any Rust compilation, linking, integration test, actual
+  SQLCipher or `vodozemac` runtime call, or UI interaction. Cargo and rustc
+  are missing and the Rust download host is not reachable here.
+- Run `bash scripts/verify.sh --full` **on a machine with Rust installed** and
+  save its output before treating this as a working release.
+
+The older README is preserved below for background and commands.
+
+---
+
 # Aether MVP 2.1 — Explicit identity fingerprint verification (source release)
 
 **Security-critical change:** `aether-cli add-contact` now **requires** `--expect-fingerprint` and will not pin an unfamiliar contact until the supplied, independently confirmed fingerprint matches the card's verified Ed25519 identity. It also refuses self-import and malformed fingerprints. **Do not copy the expected value from the same untrusted card**: verify via an independent trusted channel, such as face-to-face QR comparison or a previously authenticated conversation. The demo scripts read local fixture cards because they generate and control both identities; that is **not a safe production enrollment process**.

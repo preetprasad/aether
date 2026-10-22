@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MVP 2.1 reproducible real Rust gate (macOS/Linux/Windows Bash).
+# MVP 2.2 reproducible real Rust gate (macOS/Linux/Windows Bash).
 # Unlike scripts/audit_source.py, this requires Cargo and actually executes tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,6 +17,7 @@ cargo check --workspace --all-targets
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets
 if [[ "${1:-}" == '--full' ]]; then
+  bash examples/mvp-2.2-diagnostics-smoke.sh
   bash examples/mvp-2.1-contact-verification-smoke.sh
   bash examples/mvp-2.0-desktop-gate.sh
   bash examples/mvp-1.9-auto-prekey-demo.sh

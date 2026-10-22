@@ -69,6 +69,8 @@ enum Command {
         #[arg(long)] dir: PathBuf,
         #[arg(long)] to: String,
         #[arg(long)] peer: Option<String>,
+        /// Require already-cached prekeys; never try a direct prekey refresh.
+        #[arg(long)] no_auto_prekey: bool,
     },
     /// Manually retry previously encrypted v2 packets over pinned TCP routes.
     /// Never downgrades to v1 or switches to experimental UDP.
@@ -319,7 +321,7 @@ async fn main() -> Result<()> {
             println!("Directly refreshed authenticated prekey for pinned peer {}", pinned.id);
             println!("Signed prekey expires at {} Unix ms; persisted on this device only", bundle.expires_at_ms);
         }
-        Command::SendRatchet { dir, to, peer } => {
+        Command::SendRatchet { dir, to, peer, no_auto_prekey } => {
             let mut plaintext = String::new();
             std::io::stdin().take(2049).read_to_string(&mut plaintext)?;
             let plaintext = Zeroizing::new(plaintext);
@@ -328,6 +330,12 @@ async fn main() -> Result<()> {
             }
             let profile = load_profile(&dir, password_file)?;
             let pinned = profile.contact(&to)?;
+            if !no_auto_prekey {
+                let outcome = aether_peer::prepare_ratchet_prekeys(
+                    &profile, &pinned, peer.as_deref(),
+                ).await?;
+                eprintln!("Aether v2 prekey bootstrap: {outcome:?}");
+            }
             let packet = RatchetStore::open(&dir, profile.identity())?
                 .queue_with_cached_prekey(profile.identity(), &pinned, &plaintext,
                     aether_peer::unix_time_ms()?)?;

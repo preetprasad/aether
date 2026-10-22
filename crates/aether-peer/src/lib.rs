@@ -11,7 +11,7 @@ use aether_storage::PeerRoute;
 use aether_discovery::{decode_private_beacon, is_local_source, LanSocket, MAX_BEACON_BYTES};
 use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
 use aether_session::EncryptedSession;
-use aether_ratchet::{RatchetPacket, RatchetStore, SignedPrekeyBundle, MAX_RATCHET_PACKET_JSON};
+use aether_ratchet::{RatchetPacket, RatchetStore, SignedPrekeyBundle, RemotePrekeyFreshness, MAX_RATCHET_PACKET_JSON};
 use uuid::Uuid;
 use aether_core::{sign_ratchet_receipt, RatchetReceipt};
 use aether_core::protocol::codec;
@@ -348,6 +348,79 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
         accepted += 1;
     }
     Ok(())
+}
+
+/// A direct-key bootstrap is never a trust-on-first-use operation: both
+/// devices must already have independently verified and pinned contact cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrekeyBootstrap {
+    Cached,
+    RefreshedDirect,
+    KeptValidCachedOffline,
+    KeptExistingSessionOffline,
+}
+
+/// Prepare signed Olm public prekeys before queuing a v2 message.
+/// - Automatically creates or reuses this device's bounded, signed prekey.
+/// - Uses the pinned contact's existing valid bundle when possible (offline).
+/// - If missing/expired, fetches directly through a pinned Noise TCP route.
+/// - Near expiry, opportunistically refreshes, but never prevents offline
+///   encryption using a still-valid cached bundle.
+/// - No hosted directory, central mailbox, plaintext buffering on servers,
+///   or downgrade to legacy wire v1.
+///
+/// It does NOT enqueue user plaintext: the caller must queue only after
+/// successful bootstrap, committing ciphertext and Olm state atomically.
+pub async fn prepare_ratchet_prekeys(
+    profile: &Profile, pinned: &ContactCard, override_tcp: Option<&str>,
+) -> Result<PrekeyBootstrap> {
+    let verified = profile.contact(&pinned.id)?;
+    if verified != *pinned { bail!("ratchet prekey bootstrap requires an unchanged pinned contact"); }
+    let now = unix_time_ms()?;
+    {
+        let mut store = RatchetStore::open(profile.dir(), profile.identity())?;
+        store.init_account(profile.identity())?;
+        // Reuse the current public one-time key; generation is capacity-guarded
+        // and only happens if local lifecycle policy demands it.
+        store.export_prekey_bundle(profile.identity(), now, false)?;
+    }
+    let freshness = RatchetStore::open(profile.dir(), profile.identity())?
+        .remote_prekey_freshness(pinned, now)?;
+    if freshness == RemotePrekeyFreshness::Fresh { return Ok(PrekeyBootstrap::Cached); }
+    let addresses: Vec<String> = match override_tcp {
+        Some(address) => vec![address.to_owned()],
+        None => profile.store()?.routes_for(&pinned.id)?.into_iter()
+            .filter(|route| route.scheme == "tcp")
+            .take(MAX_RATCHET_ROUTES_PER_ATTEMPT)
+            .map(|route| route.address).collect(),
+    };
+    let mut errors = Vec::new();
+    for address in addresses.into_iter().take(MAX_RATCHET_ROUTES_PER_ATTEMPT) {
+        // A malicious or unreachable peer must not block a CLI indefinitely.
+        match timeout(Duration::from_secs(8), fetch_prekey_direct(profile, pinned, &address)).await {
+            Ok(Ok(_)) => return Ok(PrekeyBootstrap::RefreshedDirect),
+            Ok(Err(error)) => errors.push(format!("{address}: {error:#}")),
+            Err(_) => errors.push(format!("{address}: direct prekey request timed out")),
+        }
+    }
+    // A near-expiry cached bundle remains cryptographically valid NOW.
+    // Keep offline sending available; never downgrade or fake a new bundle.
+    if freshness == RemotePrekeyFreshness::ExpiringSoon {
+        return Ok(PrekeyBootstrap::KeptValidCachedOffline);
+    }
+    if freshness == RemotePrekeyFreshness::Expired &&
+        RatchetStore::open(profile.dir(), profile.identity())?
+            .has_primary_session(profile.identity(), pinned)? {
+        // Reusing an established Olm session is safe from prekey expiry: the
+        // cached signed bundle authenticates the old pinned identity while
+        // the persisted session encrypts the message, without new 3DH.
+        return Ok(PrekeyBootstrap::KeptExistingSessionOffline);
+    }
+    bail!(
+        "no valid cached peer prekey and no authenticated direct refresh succeeded; \
+         connect to a pinned peer or use prekey-import ({}); no message was queued",
+        errors.join("; ")
+    )
 }
 
 /// Refresh a pinned contact's signed public Olm prekey directly over a Noise
@@ -1031,6 +1104,127 @@ mod tests {
     use aether_core::{encrypt_message, sign_receipt, verify_receipt};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
+
+    /// First-contact message: no manual prekey-export/import/fetch commands.
+    /// The trusted peer's direct Noise session supplies the signed bundle.
+    #[tokio::test]
+    async fn automatic_first_contact_prekey_bootstrap_and_delivery() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "demo-alice-passphrase")?;
+        let bob = Profile::init(bob_dir.path(), "demo-bob-passphrase")?;
+        let alice_card = alice.card()?;
+        let bob_card = bob.card()?;
+        alice.add_contact(&bob_card)?;
+        bob.add_contact(&alice_card)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        let bob_worker = bob.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await?;
+                receive_connection(tcp, &bob_worker).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        assert_eq!(prepare_ratchet_prekeys(&alice, &bob_card, Some(&addr)).await?,
+            PrekeyBootstrap::RefreshedDirect);
+        let now = unix_time_ms()?;
+        let packet = RatchetStore::open(alice.dir(), alice.identity())?
+            .queue_with_cached_prekey(alice.identity(), &bob_card,
+                "direct auto-prekey v2", now)?;
+        let own_bundle = RatchetStore::open(alice.dir(), alice.identity())?
+            .cached_signed_prekey(&alice_card)?;
+        let receipt = send_ratchet_direct(
+            &addr, alice.identity(), &packet, &own_bundle, &bob_card,
+        ).await?;
+        RatchetStore::open(alice.dir(), alice.identity())?
+            .accept_delivery_receipt(&packet.message_id, &bob_card, &receipt)?;
+        server.await??;
+        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?, (0, 1, 0));
+        assert_eq!(RatchetStore::open(bob.dir(), bob.identity())?.inbox_count()?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_prekey_keeps_offline_v2_queue_usable() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "example-password")?;
+        let bob = Identity::generate();
+        let bob_card = bob.contact_card()?;
+        alice.add_contact(&bob_card)?;
+        let now = unix_time_ms()?;
+        let bundle = {
+            let mut store = RatchetStore::open(bob_dir.path(), &bob)?;
+            store.init_account(&bob)?;
+            store.create_prekey_bundle(&bob, now)?
+        };
+        RatchetStore::open(alice.dir(), alice.identity())?
+            .import_prekey(&bob_card, &bundle, now)?;
+        // Even an unreachable address must not be contacted for a fresh key.
+        assert_eq!(prepare_ratchet_prekeys(
+            &alice, &bob_card, Some("127.0.0.1:1"),
+        ).await?, PrekeyBootstrap::Cached);
+        RatchetStore::open(alice.dir(), alice.identity())?
+            .queue_with_cached_prekey(alice.identity(), &bob_card,
+                "offline encrypted envelope", unix_time_ms()?)?;
+        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?, (1, 0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_advertisement_does_not_break_established_offline_ratchet() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "example-password")?;
+        let bob = Identity::generate();
+        let bob_card = bob.contact_card()?;
+        alice.add_contact(&bob_card)?;
+        let now = unix_time_ms()?;
+        let old = now - aether_ratchet::BUNDLE_LIFETIME_MS - 60_000;
+        let bundle = {
+            let mut store = RatchetStore::open(bob_dir.path(), &bob)?;
+            store.init_account(&bob)?;
+            store.create_prekey_bundle(&bob, old)?
+        };
+        {
+            let mut store = RatchetStore::open(alice.dir(), alice.identity())?;
+            store.init_account(alice.identity())?;
+            store.create_prekey_bundle(alice.identity(), old)?;
+            store.import_prekey(&bob_card, &bundle, old)?;
+            // Establish an outbound Olm ratchet before the advertisement expires.
+            store.queue_with_cached_prekey(alice.identity(), &bob_card,
+                "early ciphertext", old + 1)?;
+        }
+        assert_eq!(prepare_ratchet_prekeys(&alice, &bob_card, None).await?,
+            PrekeyBootstrap::KeptExistingSessionOffline);
+        RatchetStore::open(alice.dir(), alice.identity())?
+            .queue_with_cached_prekey(alice.identity(), &bob_card,
+                "continuing established ratchet", unix_time_ms()?)?;
+        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?, (2, 0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_prekey_offline_fails_without_queuing_plaintext() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "example-password")?;
+        let bob_card = Identity::generate().contact_card()?;
+        alice.add_contact(&bob_card)?;
+        assert!(prepare_ratchet_prekeys(&alice, &bob_card, None).await.is_err());
+        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?, (0, 0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unpinned_peer_cannot_trigger_automatic_prekey_discovery() -> Result<()> {
+        let dir = tempdir()?;
+        let alice = Profile::init(dir.path(), "example-password")?;
+        let unknown = Identity::generate().contact_card()?;
+        assert!(prepare_ratchet_prekeys(&alice, &unknown, Some("127.0.0.1:1")).await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn authenticated_direct_prekey_fetch_reuses_then_rotates_and_imports() -> Result<()> {

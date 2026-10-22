@@ -1,3 +1,20 @@
+# Aether MVP 1.9 — automatic authenticated prekeys on first send
+
+> **Experimental source milestone; not Cargo-build verified or security audited.** No central server or message/key storage. Messages, ratchets, private keys and delivery state remain device-local. Only signed *public* prekeys are fetched, directly from an authenticated pinned peer.
+
+MVP 1.9 extends the v1.8 Noise TCP signed-prekey fetching into the default **`send-ratchet`** workflow. Users who have already pinned each other's contact cards can send their first v2 message without manually running `prekey-export` or `prekey-fetch`: Aether reuses cached keys or attempts a bounded authenticated direct prekey fetch over `--peer` or locally configured TCP routes. The new `--no-auto-prekey` flag opts out. After first contact, cached keys support fully offline ratcheted queueing. No fallback to legacy v1 encryption is permitted.
+
+```bash
+cargo fmt --all --check
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+bash examples/mvp-1.9-auto-prekey-demo.sh
+```
+
+See [`docs/MVP_1_9_AUTO_PREKEY.md`](docs/MVP_1_9_AUTO_PREKEY.md) for failure behaviour, security boundaries, upgrade notes, and tests. Build verification status is recorded in `docs/VERIFICATION_1_9.md`. Previous milestone documentation follows.
+
+---
+
 # Aether MVP 1.8 — Authenticated direct prekey refresh and parallel Olm sessions
 
 > **Source-only release; Rust build and runtime integration not certified.** Aether does not host a key server, mailbox, relay, central account system, or central message storage. All message envelopes, contact state, ratchets, keys and retry schedules remain on participating devices.

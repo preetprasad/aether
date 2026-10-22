@@ -91,6 +91,17 @@ pub struct LocalPrekeyStatus {
     pub key_capacity: usize,
 }
 
+/// Freshness of a verified, device-local public prekey for a pinned peer.
+/// Stale bundles can remain necessary for existing Olm sessions, so this
+/// assessment never deletes or overwrites them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemotePrekeyFreshness {
+    Missing,
+    Expired,
+    ExpiringSoon,
+    Fresh,
+}
+
 /// A new wire version: do not reinterpret legacy X25519 envelopes as ratchets.
 /// The routing fields are also authenticated *inside* the Olm ciphertext.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,6 +452,55 @@ impl RatchetStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Determine if direct peer-to-peer prekey synchronization is needed.
+    /// Rejects corrupt or substituted cached bundles rather than treating them
+    /// as a cache miss and silently replacing trusted state. Only a previously
+    /// pinned contact can be checked by the caller.
+    pub fn remote_prekey_freshness(
+        &self, pinned: &ContactCard, now_ms: u64,
+    ) -> Result<RemotePrekeyFreshness> {
+        let encoded: Option<String> = self.db.query_row(
+            "SELECT bundle_json FROM ratchet_prekeys WHERE peer_id=?1",
+            params![pinned.id], |r| r.get(0),
+        ).optional()?;
+        let Some(encoded) = encoded else { return Ok(RemotePrekeyFreshness::Missing); };
+        let bundle: SignedPrekeyBundle = serde_json::from_str(&encoded)
+            .context("malformed cached signed prekey: refuse automatic replacement")?;
+        if bundle.issued_at_ms > now_ms.saturating_add(120_000) {
+            bail!("cached prekey is issued in the future; check local time");
+        }
+        // Verify its signature, identity, version and lifetime at issuance.
+        // This distinguishes genuine expiry from a tampered cache entry.
+        bundle.verify(pinned, bundle.issued_at_ms)
+            .context("invalid cached signed prekey: refuse automatic replacement")?;
+        Ok(if bundle.expires_at_ms <= now_ms {
+            RemotePrekeyFreshness::Expired
+        } else if bundle.expires_at_ms <= now_ms.saturating_add(PREKEY_REFRESH_WINDOW_MS) {
+            RemotePrekeyFreshness::ExpiringSoon
+        } else {
+            RemotePrekeyFreshness::Fresh
+        })
+    }
+
+    /// A primary outbound session permits ongoing offline encryption even if
+    /// the old public prekey advertisement has since expired. This never
+    /// permits creating a NEW session from an expired prekey.
+    pub fn has_primary_session(
+        &self, owner: &Identity, pinned: &ContactCard,
+    ) -> Result<bool> {
+        let owner_id = owner.contact_card()?.id;
+        let text: Option<String> = self.db.query_row(
+            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+            params![owner_id, pinned.id], |r| r.get(0),
+        ).optional()?;
+        if let Some(text) = text {
+            session_from_json(&text).context("corrupt local outbound Olm session")?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn cached_prekey(&self, pinned: &ContactCard, now_ms: u64) -> Result<SignedPrekeyBundle> {
@@ -936,6 +996,40 @@ fn save_session(tx: &Transaction<'_>, owner: &str, peer: &str, session: &Session
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn signed_remote_prekey_freshness_preserves_expired_but_authenticated_state() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let bob_dir = tempdir()?;
+        let alice_dir = tempdir()?;
+        let bob_card = bob.contact_card()?;
+        let now = 1_800_000_000_000_u64;
+        let old = now - BUNDLE_LIFETIME_MS + 30 * 60 * 1000;
+        let mut alice_store = RatchetStore::open(alice_dir.path(), &alice)?;
+        assert_eq!(alice_store.remote_prekey_freshness(&bob_card, now)?,
+            RemotePrekeyFreshness::Missing);
+        let bundle = {
+            let mut remote = RatchetStore::open(bob_dir.path(), &bob)?;
+            remote.init_account(&bob)?;
+            remote.create_prekey_bundle(&bob, old)?
+        };
+        alice_store.import_prekey(&bob_card, &bundle, old)?;
+        assert_eq!(alice_store.remote_prekey_freshness(&bob_card, now)?,
+            RemotePrekeyFreshness::ExpiringSoon);
+        assert_eq!(alice_store.remote_prekey_freshness(&bob_card,
+            bundle.expires_at_ms + 1)?, RemotePrekeyFreshness::Expired);
+        // Changing a signed field inside local SQLCipher is not a cache miss.
+        // The tampered key must not be silently trusted or replaced.
+        let mut modified = bundle;
+        modified.one_time_public = "00".repeat(32);
+        alice_store.db.execute(
+            "UPDATE ratchet_prekeys SET bundle_json=?1 WHERE peer_id=?2",
+            params![serde_json::to_string(&modified)?, bob_card.id],
+        )?;
+        assert!(alice_store.remote_prekey_freshness(&bob_card, now).is_err());
+        Ok(())
+    }
 
     #[test]
     fn opening_legacy_v13_database_adds_retry_fields_without_losing_ciphertext() -> Result<()> {

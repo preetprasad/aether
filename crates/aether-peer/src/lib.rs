@@ -10,6 +10,7 @@ use aether_core::{
 use aether_storage::PeerRoute;
 use aether_discovery::{decode_private_beacon, is_local_source, LanSocket, MAX_BEACON_BYTES};
 use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
+use aether_session::EncryptedSession;
 use aether_core::protocol::codec;
 use aether_storage::LocalStore;
 use aether_vault::{open_identity, seal_identity, LEGACY_IDENTITY_FILENAME, MAX_VAULT_BYTES, VAULT_FILENAME};
@@ -197,15 +198,15 @@ async fn receive_frame(stream: &mut FramedTcp) -> Result<PeerFrame> {
 }
 
 /// Legacy TCP-only API used by MVP 0.3 callers.
-pub async fn send_direct(address: &str, envelope: &Envelope, recipient: &ContactCard) -> Result<()> {
-    send_tcp(address, envelope, recipient).await
+pub async fn send_direct(address: &str, sender: &Identity, envelope: &Envelope, recipient: &ContactCard) -> Result<()> {
+    send_tcp(address, sender, envelope, recipient).await
 }
 
 /// Try configured routes in priority order. Every adapter sends the EXACT SAME
 /// envelope and must verify Bob's signed receipt before returning success.
 /// Errors never modify the message, the recipient's pinned key, or SQLite.
 pub async fn send_over_routes(
-    envelope: &Envelope,
+    sender: &Identity, envelope: &Envelope,
     recipient: &ContactCard,
     routes: &[PeerRoute],
     registry: &TransportRegistry,
@@ -215,7 +216,7 @@ pub async fn send_over_routes(
     let mut errors = Vec::new();
     for route in routes {
         let result = match registry.get(&route.scheme) {
-            Some(adapter) => adapter.send(&route.address, envelope, recipient).await,
+            Some(adapter) => adapter.send(&route.address, sender, envelope, recipient).await,
             None => Err(anyhow::anyhow!("no registered {} transport", route.scheme)),
         };
         match result {
@@ -236,27 +237,46 @@ fn accept_envelope(profile: &Profile, envelope: &Envelope) -> Result<DeliveryRec
     sign_receipt(profile.identity(), envelope)
 }
 
-/// A recipient can only acknowledge an envelope AFTER local SQLite commit.
+/// Accept only authenticated, Noise-encrypted TCP envelopes. A short-lived,
+/// signed *discovery challenge* is still supported in plaintext on the same
+/// listener; legacy plaintext Envelope frames are explicitly forbidden.
+/// Noise IK proves the initiator owns its pinned X25519 static key before
+/// any message processing and the sender ID must match that key's contact.
 pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()> {
     let mut stream = Framed::new(tcp, codec());
-    let envelope = match receive_frame(&mut stream).await? {
-        PeerFrame::Envelope { envelope } => envelope,
-        PeerFrame::DiscoveryChallenge { challenge } => {
-            // Only an already pinned peer can obtain a live proof. No stable
-            // identity is sent over the LAN by this discovery exchange.
-            let now_ms = unix_time_ms()?;
-            for contact in profile.pinned_contacts()? {
-                if verify_discovery_challenge(&challenge, profile.identity(), &contact, now_ms).is_ok() {
-                    let proof = sign_discovery_proof(profile.identity(), &contact, &challenge, now_ms)?;
-                    return send_frame(&mut stream, &PeerFrame::DiscoveryProof { proof }).await;
+    let first = timeout(IO_TIMEOUT, stream.next()).await
+        .context("first TCP frame timed out")?
+        .context("peer closed before sending a frame")??;
+    if let Ok(frame) = serde_json::from_slice::<PeerFrame>(&first) {
+        match frame {
+            PeerFrame::DiscoveryChallenge { challenge } => {
+                let now_ms = unix_time_ms()?;
+                for contact in profile.pinned_contacts()? {
+                    if verify_discovery_challenge(&challenge, profile.identity(), &contact, now_ms).is_ok() {
+                        let proof = sign_discovery_proof(profile.identity(), &contact, &challenge, now_ms)?;
+                        return send_frame(&mut stream, &PeerFrame::DiscoveryProof { proof }).await;
+                    }
                 }
+                bail!("discovery challenger is not a pinned authenticated contact");
             }
-            bail!("discovery challenger is not a pinned, authenticated contact");
+            _ => bail!("unencrypted application frames rejected: Noise IK is required"),
         }
-        _ => bail!("unexpected TCP frame"),
-    };
-    let receipt = accept_envelope(profile, &envelope)?;
-    send_frame(&mut stream, &PeerFrame::Receipt { receipt }).await?;
+    }
+    let pinned = profile.pinned_contacts()?;
+    let (mut session, authenticated) = EncryptedSession::respond_to_first(
+        stream, &first, profile.identity(), &pinned,
+    ).await?;
+    while let Some(frame) = session.recv().await? {
+        let envelope = match frame {
+            PeerFrame::Envelope { envelope } => envelope,
+            _ => bail!("unexpected control frame inside Noise session"),
+        };
+        if envelope.from != authenticated.id {
+            bail!("Noise peer identity does not match signed envelope sender");
+        }
+        let receipt = accept_envelope(profile, &envelope)?;
+        session.send(&PeerFrame::Receipt { receipt }).await?;
+    }
     Ok(())
 }
 
@@ -338,7 +358,7 @@ pub async fn deliver_due_once(profile: &Profile, now_ms: u64) -> Result<Delivery
     for item in pending {
         report.attempted += 1;
         let result = match profile.contact(&item.envelope.to) {
-            Ok(contact) => send_over_routes(&item.envelope, &contact, &item.routes, &transports).await,
+            Ok(contact) => send_over_routes(profile.identity(), &item.envelope, &contact, &item.routes, &transports).await,
             Err(error) => Err(error),
         };
         match result {
@@ -600,6 +620,89 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn noise_session_carries_two_envelopes_with_signed_receipts() {
+        let alice_dir = tempdir().unwrap();
+        let bob_dir = tempdir().unwrap();
+        let alice = Profile::init(alice_dir.path(), "alice strong test passphrase").unwrap();
+        let bob = Profile::init(bob_dir.path(), "bob strong test passphrase").unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let first = encrypt_message(alice.identity(), &bob.card().unwrap(), "one").unwrap();
+        let second = encrypt_message(alice.identity(), &bob.card().unwrap(), "two").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bob_server = bob.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            receive_connection(tcp, &bob_server).await.unwrap();
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut session = EncryptedSession::initiate(tcp, alice.identity(), &bob.card().unwrap()).await.unwrap();
+        for envelope in [&first, &second, &first] {
+            session.send(&PeerFrame::Envelope { envelope: (*envelope).clone() }).await.unwrap();
+            let receipt = match session.recv().await.unwrap().unwrap() {
+                PeerFrame::Receipt { receipt } => receipt,
+                _ => panic!("expected signed ACK inside Noise"),
+            };
+            verify_receipt(&receipt, envelope, &bob.card().unwrap()).unwrap();
+        }
+        drop(session);
+        server.await.unwrap();
+        let inbox = bob.store().unwrap().inbox().unwrap();
+        assert_eq!(inbox.len(), 2);
+        assert!(inbox.contains(&first));
+        assert!(inbox.contains(&second));
+    }
+
+    #[tokio::test]
+    async fn plaintext_tcp_envelope_is_rejected_without_persistence() {
+        let alice_dir = tempdir().unwrap();
+        let bob_dir = tempdir().unwrap();
+        let alice = Profile::init(alice_dir.path(), "alice strong test passphrase").unwrap();
+        let bob = Profile::init(bob_dir.path(), "bob strong test passphrase").unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "unsafe transport").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_profile = bob.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            assert!(receive_connection(tcp, &server_profile).await.is_err());
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut frames = Framed::new(tcp, codec());
+        send_frame(&mut frames, &PeerFrame::Envelope { envelope }).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(bob.store().unwrap().counts().unwrap().received, 0);
+    }
+
+    #[tokio::test]
+    async fn noise_sender_must_match_envelope_sender() {
+        let alice_dir = tempdir().unwrap();
+        let bob_dir = tempdir().unwrap();
+        let alice = Profile::init(alice_dir.path(), "alice strong test passphrase").unwrap();
+        let bob = Profile::init(bob_dir.path(), "bob strong test passphrase").unwrap();
+        let mallory = Identity::generate();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let forged = encrypt_message(&mallory, &bob.card().unwrap(), "not from alice").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_profile = bob.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            assert!(receive_connection(tcp, &server_profile).await.is_err());
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut session = EncryptedSession::initiate(tcp, alice.identity(), &bob.card().unwrap()).await.unwrap();
+        session.send(&PeerFrame::Envelope { envelope: forged }).await.unwrap();
+        assert!(session.recv().await.unwrap().is_none());
+        server.await.unwrap();
+        assert_eq!(bob.store().unwrap().counts().unwrap().received, 0);
+    }
+
+    #[tokio::test]
     async fn private_discovery_probes_live_key_holder_before_persisting_route() {
         let alice_dir = tempdir().unwrap();
         let bob_dir = tempdir().unwrap();
@@ -726,9 +829,9 @@ mod tests {
             }
         });
 
-        send_direct(&address, &envelope, &alice.contact(&envelope.to).unwrap()).await.unwrap();
+        send_direct(&address, alice.identity(), &envelope, &alice.contact(&envelope.to).unwrap()).await.unwrap();
         // If acknowledgement were lost, the same envelope can be replayed safely.
-        send_direct(&address, &envelope, &alice.contact(&envelope.to).unwrap()).await.unwrap();
+        send_direct(&address, alice.identity(), &envelope, &alice.contact(&envelope.to).unwrap()).await.unwrap();
         alice.store().unwrap().mark_delivered(&envelope).unwrap();
         bob_task.await.unwrap();
         assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
@@ -803,18 +906,22 @@ mod tests {
         let bob_tcp = bob.clone();
         let dropped_ack = tokio::spawn(async move {
             let (socket, _) = tcp.accept().await.unwrap();
-            let mut frames = Framed::new(socket, codec());
-            let frame = receive_frame(&mut frames).await.unwrap();
-            if let PeerFrame::Envelope { envelope } = frame {
-                // Simulate transport failure after durable acceptance but
-                // before acknowledgement reaches the sender.
+            let mut framed = Framed::new(socket, codec());
+            let first = timeout(IO_TIMEOUT, framed.next()).await.unwrap().unwrap().unwrap();
+            let pinned = bob_tcp.pinned_contacts().unwrap();
+            let (mut session, authenticated) = EncryptedSession::respond_to_first(
+                framed, &first, bob_tcp.identity(), &pinned,
+            ).await.unwrap();
+            if let Some(PeerFrame::Envelope { envelope }) = session.recv().await.unwrap() {
+                assert_eq!(envelope.from, authenticated.id);
+                // Commit to local SQLite but intentionally drop Noise session
+                // before sending the signed acknowledgement.
                 let _receipt = accept_envelope(&bob_tcp, &envelope).unwrap();
-            } else { panic!("expected an envelope"); }
-            // Drop TCP socket WITHOUT sending the signed ACK.
+            } else { panic!("expected an encrypted envelope"); }
         });
         let bob_udp = tokio::spawn(serve_udp(bob.clone(), udp));
         let routes = alice.store().unwrap().routes_for(&envelope.to).unwrap();
-        let chosen = send_over_routes(&envelope, &alice.contact(&envelope.to).unwrap(),
+        let chosen = send_over_routes(alice.identity(), &envelope, &alice.contact(&envelope.to).unwrap(),
             &routes, &TransportRegistry::defaults()).await.unwrap();
         assert_eq!(chosen, "udp:backup");
         alice.store().unwrap().mark_delivered(&envelope).unwrap();
@@ -823,7 +930,7 @@ mod tests {
         assert_eq!(bob.store().unwrap().inbox().unwrap(), vec![envelope.clone()]);
 
         // Retransmitting the same ciphertext is harmless, even via UDP.
-        let chosen_again = send_over_routes(&envelope, &alice.contact(&envelope.to).unwrap(),
+        let chosen_again = send_over_routes(alice.identity(), &envelope, &alice.contact(&envelope.to).unwrap(),
             &routes[1..], &TransportRegistry::defaults()).await.unwrap();
         assert_eq!(chosen_again, "udp:backup");
         assert_eq!(bob.store().unwrap().inbox().unwrap(), vec![envelope]);

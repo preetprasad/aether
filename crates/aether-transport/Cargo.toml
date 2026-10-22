@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aether-session = { path = "../aether-session" }
 aether-core = { path = "../aether-core" }
 anyhow.workspace = true
 futures-util.workspace = true

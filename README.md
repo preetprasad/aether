@@ -1,141 +1,106 @@
-# Aether — Rust MVP 0.8
+# Aether — Rust MVP 0.9
 
-**Private LAN discovery · live peer authentication · direct P2P encrypted messaging · no central server**
+**Authenticated encrypted TCP sessions (Noise IK) · Local-first storage · Direct P2P · No central server**
 
-Aether is an experimental, desktop-first Rust messaging engine. Each participating
-device owns its encrypted identity vault and SQLCipher local database. No service
-stores or forwards Aether messages, contacts, private keys, or delivery queues.
-Without a direct route between participants, an encrypted message remains in the
-sender's local outbox until a direct path becomes available.
+Aether is a desktop-first Rust messaging prototype. Each participating device
+retains its own passphrase-encrypted identity vault and encrypted SQLCipher
+message database. Aether does **not** operate an internet relay, central
+account directory, shared mailbox, or central message database. Peers must have
+a direct reachable IP address or a permitted local communications path; when
+unreachable, the sender's own device retains the queued ciphertext.
 
-## What's new in 0.8?
+## New in 0.9
 
-- **Pairwise discovery tokens:** a signed LAN beacon is broadcast separately for
-  each already-pinned contact; its 128-bit pseudonym changes every 30 seconds.
-  The wire beacon carries no permanent identity fingerprint, contact card, or
-  public signing key. Observers can still see IP addresses and traffic patterns.
-- **Mutually authenticated discovery probe:** before a discovered route is saved,
-  Alice sends a fresh, signed TCP challenge to the claimed recipient. Only a
-  device recognizing Alice's pinned contact key may respond; Alice verifies
-  Bob's Ed25519 signature over the exact challenge. Both directions use their
-  existing pinned keys rather than a server-issued certificate.
-- **Bounded replay defense:** the receiver keeps a 4,096-entry in-memory cache
-  of recently accepted beacons, and checks signed timestamps. After restart,
-  replays still require passing the live identity proof.
-- **Route management:** successful discovery saves short-lived TCP and optional
-  UDP endpoints locally, waking pending outbox retries without changing their
-  ciphertext or cryptographic message identifiers.
-- **Compatibility:** message envelopes and existing SQLCipher databases remain
-  compatible with MVP 0.7. LAN discovery control packets use a new v2 schema:
-  old v0.7 public-fingerprint beacons are not accepted by the new daemon.
+- New `aether-session` Rust crate provides **Noise IK** over direct TCP using
+  `snow` and `Noise_IK_25519_ChaChaPoly_BLAKE2s`.
+- **Mutual pinned-key authentication**: Alice configures Bob's verified public
+  X25519 key, while Bob checks Alice's static key against his locally pinned
+  contacts **before processing any application message**.
+- **Encrypted TCP application frames**: existing envelopes and signed receipts
+  travel inside the Noise channel; plaintext TCP envelopes are rejected.
+- **Session reuse**: the API and receiving listener can carry multiple messages
+  and receipts in one session. **The background sender currently connects per
+  message**, so pooling/batching is not yet built.
+- **Failover retained**: a missed or invalid TCP receipt leads to a retry of the
+  exact same ciphertext over the next configured direct route, including UDP;
+  duplicate envelopes still store once.
+- **Discovery retained**: pairwise rotating LAN beacons and signed discovery
+  challenges; neither needs a central server.
 
-Previous features remain: Ed25519 contact cards and delivery receipts, locally
-queued encrypted envelopes, TCP/UDP direct adapters with failover, identity
-vault encryption, automatic retry, duplicate suppression and SQLCipher data at
-rest. There is **no relay, account service, server-side mailbox or cloud sync**.
-
-## Project structure
+### Repository
 
 ```text
-aether-mvp-0.8/
-├── Cargo.toml                    # Workspace; protocol and discovery versioned independently
+aether-mvp-0.9/
+├── Cargo.toml
 ├── crates/
-│   ├── aether-core/             # Identities, envelopes, signed discovery v2, proof signatures
-│   ├── aether-vault/            # Passphrase-sealed device identity
-│   ├── aether-storage/          # SQLCipher local inbox/outbox, expiring routes
-│   ├── aether-transport/        # Transport trait + direct TCP and UDP
-│   ├── aether-discovery/        # Private UDP multicast / local test channel
-│   ├── aether-peer/             # Peer listeners, delivery worker, live challenge and routing
-│   └── aether-cli/              # CLI commands
+│   ├── aether-core/          # Identities, signed cards, application E2EE envelopes
+│   ├── aether-vault/         # Passphrase-encrypted local identity vault
+│   ├── aether-storage/       # SQLCipher local inbox/outbox and route state
+│   ├── aether-session/       # NEW: authenticated Noise IK TCP session
+│   ├── aether-transport/     # TCP Noise transport and experimental UDP adapter
+│   ├── aether-discovery/     # Opt-in contact-specific LAN discovery
+│   ├── aether-peer/          # TCP/UDP listeners, auth and retry worker
+│   └── aether-cli/           # CLI entry point
 ├── examples/
-│   ├── lan-discovery-demo.sh    # Offline outbox -> automatic private discovery -> delivery
+│   ├── noise-session-smoke.sh # NEW: authentication and downgrade checks
 │   ├── two-peer-demo.sh
 │   ├── transport-failover-demo.sh
-│   ├── storage-encryption-smoke.sh
-│   └── vault-security-smoke.sh
+│   └── lan-discovery-demo.sh
 ├── docs/
-│   ├── PRIVATE_DISCOVERY_0_8.md # Protocol, threat model, limitations
-│   ├── ZERO_CENTRAL_STORAGE.md
-│   └── SECURITY.md
+│   ├── NOISE_SESSIONS_0_9.md  # NEW: threat model and wire compatibility
+│   └── ZERO_CENTRAL_STORAGE.md
 └── .github/workflows/ci.yml
 ```
 
-## Setup and test
+## Build and try it
 
-Install [Rust](https://rustup.rs) and a local C toolchain capable of building
-bundled SQLCipher and vendored OpenSSL (on macOS, Xcode Command Line Tools are
-recommended). Cargo dependencies must be downloaded once, but the app itself
-sends no messages or contact data to the internet during LAN delivery.
+Install a current stable Rust/Cargo toolchain using https://rustup.rs and a C
+compiler (SQLCipher bundles native dependencies; on macOS, install the Xcode
+Command Line Tools). Extract the archive, then:
 
 ```bash
-cd aether-mvp-0.8
+cd aether-mvp-0.9
 cargo fmt --all
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
-
-# Two distinct local profiles, unicast discovery for a one-PC demonstration.
+bash examples/noise-session-smoke.sh
 bash examples/lan-discovery-demo.sh
-
-# Regression demos from earlier milestones:
-bash examples/two-peer-demo.sh
 bash examples/transport-failover-demo.sh
-bash examples/vault-security-smoke.sh
-bash examples/storage-encryption-smoke.sh
 ```
 
-**Run on separate PCs connected to the same LAN:** exchange and independently
-verify public contact cards, import each other's cards using `add-contact`, and
-start the daemon on each machine:
+A one-machine demo creates local profiles Alice and Bob, exchanges their
+**public** contact cards, sends a message while Bob is offline, then delivers
+it directly after Bob starts listening:
 
 ```bash
-cargo run -p aether-cli -- init --dir ./alice
-cargo run -p aether-cli -- card --dir ./alice --output ./alice-public.json
-cargo run -p aether-cli -- add-contact --dir ./alice --file ./bob-public.json
-cargo run -p aether-cli -- run --dir ./alice \
-  --bind 0.0.0.0:7878 --udp-bind 0.0.0.0:7879 --lan-discovery
+bash examples/two-peer-demo.sh
 ```
 
-Then, in another terminal on Alice's machine, queue a message addressed to the
-`id` in Bob's public contact card:
-
-```bash
-printf 'Hello from Aether' | cargo run -p aether-cli -- \
-  send --dir ./alice --to <BOB_ID> --stdin
-cargo run -p aether-cli -- status --dir ./alice
-```
-
-Bob uses the equivalent commands with his own profile path and Alice's contact
-card; use different local ports when running multiple instances on one computer.
-The `--lan-discovery` option uses IPv4 multicast `239.255.77.77:49577` by default.
-Your firewall/router must permit direct TCP and multicast UDP; some campus,
-hotel and guest networks block peer-to-peer traffic. Discovery is opt-in and
-has no central fallback. The CLI normally prompts for the local vault passphrase
-rather than putting it on the command line.
-
-Existing v0.7 vaults and databases do **not** require a schema migration for
-this version. Back up local profiles before upgrading, and stop older daemons;
-older v0.7 discovery beacons are incompatible with the new private discovery.
+On different LAN-connected PCs, each peer must exchange and independently
+verify its counterpart's contact card before importing it. Start the CLI
+listener with `run --dir ./alice --bind 0.0.0.0:7878 --lan-discovery` and send
+with `send --stdin`; see `examples/lan-discovery-demo.sh` for a scripted demo.
+Firewall and router rules must permit direct TCP; some networks isolate peers.
 
 ## Security boundaries
 
-This is **unaudited experimental code**, not a production-secure messenger.
-The message cryptography is a custom prototype based on established primitives,
-**not** a Signal Double Ratchet or a formally reviewed E2EE protocol. There is
-no ratchet-based forward secrecy or post-compromise recovery. Device-local
-contact cards are currently plaintext JSON files; IP/port metadata and packet
-timing remain observable to network participants. Private discovery relies on
-long-lived static X25519 keys and is not retroactively unlinkable after key
-compromise. A live proxy could forward the discovery challenge to the real peer.
-The handshake **does not create an authenticated encrypted transport channel**.
+Noise IK strengthens **transport session** authentication and confidentiality.
+It does **not** upgrade the persistent Aether encrypted message envelopes to a
+ratcheting E2EE scheme. Thus **archived messages do not have Signal-style
+forward secrecy or post-compromise recovery**. UDP retains the older signed,
+application-encrypted envelope/receipt transport without Noise. Identity keys
+are reused across the transport and envelope cryptosystems in this
+compatibility milestone. Metadata, network activity and contact files also
+have residual exposure. Do not use this unaudited prototype for sensitive data.
 
-**Do not use Aether MVP 0.8 for sensitive personal conversations.** Review
-`docs/PRIVATE_DISCOVERY_0_8.md` and `docs/SECURITY.md` for details.
+Read `docs/NOISE_SESSIONS_0_9.md` and `docs/SECURITY.md` before extending the
+protocol. Both peers must use 0.9 for TCP: **the TCP wire format intentionally
+breaks backward compatibility with the plaintext v0.8 transport**. Existing
+local databases, vaults, and contact cards need no schema conversion.
 
 ## Verification status
 
-This project contains Rust tests for pairwise tag rotation, signature tampering,
-challenge binding, endpoint spoofing, replay, and end-to-end delivery after
-private discovery, in addition to older storage and transport tests. If the
-package was generated in an environment without Cargo, those tests are supplied
-but **have not been compiled or executed**; run the commands above locally or in
-CI and resolve any compiler/runtime errors before relying on the build.
+The workspace includes Rust unit and integration tests, but successful
+compilation/runtime verification must be confirmed on a machine with Cargo
+and its dependencies. If the archive was produced in a container without
+Rust tooling or registry access, tests are *supplied*, not verified.

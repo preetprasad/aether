@@ -1,0 +1,18 @@
+[package]
+name = "aether-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aether-core = { path = "../aether-core" }
+anyhow.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+snow.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

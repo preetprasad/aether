@@ -9,6 +9,7 @@ aether-core = { path = "../aether-core" }
 aether-discovery = { path = "../aether-discovery" }
 aether-vault = { path = "../aether-vault" }
 aether-storage = { path = "../aether-storage" }
+aether-session = { path = "../aether-session" }
 aether-transport = { path = "../aether-transport" }
 anyhow.workspace = true
 futures-util.workspace = true

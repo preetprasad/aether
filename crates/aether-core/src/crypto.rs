@@ -41,6 +41,13 @@ impl Identity {
         Ok(SigningKey::from_bytes(&secret))
     }
 
+    /// Reuse the signed contact-card X25519 key in Noise IK until Aether can
+    /// migrate to separately signed transport keys. Kept only in process memory.
+    pub fn noise_static_secret(&self) -> Result<Zeroizing<[u8; 32]>> {
+        if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
+        Ok(Zeroizing::new(decode_array::<32>(&self.encryption_secret)?))
+    }
+
     fn encryption_key(&self) -> Result<StaticSecret> {
         if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
         let secret = Zeroizing::new(decode_array::<32>(&self.encryption_secret)?);

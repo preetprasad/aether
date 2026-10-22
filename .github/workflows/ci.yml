@@ -27,6 +27,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Apply rustfmt
         run: cargo fmt --all
+      - name: Authenticated Noise IK session smoke
+        run: timeout 100s bash examples/noise-session-smoke.sh
       - name: Offline to online (TCP)
         run: timeout 65s bash examples/two-peer-demo.sh
       - name: Direct TCP to UDP failover

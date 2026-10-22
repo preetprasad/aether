@@ -200,7 +200,7 @@ async fn main() -> Result<()> {
             profile.store()?.queue_outgoing(&encrypted)?;
             println!("Queued locally (encrypted): {}", encrypted.message_id);
             if let Some(address) = peer {
-                match send_direct(&address, &encrypted, &card).await {
+                match send_direct(&address, profile.identity(), &encrypted, &card).await {
                     Ok(()) => {
                         profile.store()?.mark_delivered(&encrypted)?;
                         println!("Delivered to recipient device (signed ACK verified).");
@@ -283,7 +283,7 @@ async fn main() -> Result<()> {
             let transports = TransportRegistry::defaults();
             let mut delivered = 0;
             for envelope in &pending {
-                match send_over_routes(envelope, &recipient, &routes, &transports).await {
+                match send_over_routes(profile.identity(), envelope, &recipient, &routes, &transports).await {
                     Ok(route) => {
                         profile.store()?.mark_delivered(envelope)?;
                         delivered += 1;

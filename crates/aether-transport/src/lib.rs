@@ -4,13 +4,11 @@
 //! decrypt it, advance key material or decide whether a message was delivered:
 //! success means only that a recipient-signed acknowledgement was verified.
 //! TCP and UDP are examples, not a claim of internet-wide connectivity.
-use aether_core::{verify_receipt, ContactCard, Envelope, PeerFrame};
-use aether_core::protocol::codec;
+use aether_core::{verify_receipt, ContactCard, Envelope, Identity, PeerFrame};
+use aether_session::EncryptedSession;
 use anyhow::{bail, Context, Result};
-use futures_util::{SinkExt, StreamExt};
 use std::{collections::BTreeMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use tokio::{net::{TcpStream, UdpSocket}, time::timeout};
-use tokio_util::codec::Framed;
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(4);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -27,6 +25,7 @@ pub trait Transport: Send + Sync {
     fn send<'a>(
         &'a self,
         address: &'a str,
+        sender: &'a Identity,
         envelope: &'a Envelope,
         recipient: &'a ContactCard,
     ) -> TransportFuture<'a>;
@@ -57,8 +56,8 @@ pub struct TcpTransport;
 
 impl Transport for TcpTransport {
     fn scheme(&self) -> &'static str { "tcp" }
-    fn send<'a>(&'a self, address: &'a str, envelope: &'a Envelope, recipient: &'a ContactCard) -> TransportFuture<'a> {
-        Box::pin(async move { send_tcp(address, envelope, recipient).await })
+    fn send<'a>(&'a self, address: &'a str, sender: &'a Identity, envelope: &'a Envelope, recipient: &'a ContactCard) -> TransportFuture<'a> {
+        Box::pin(async move { send_tcp(address, sender, envelope, recipient).await })
     }
 }
 
@@ -66,25 +65,26 @@ pub struct UdpTransport;
 
 impl Transport for UdpTransport {
     fn scheme(&self) -> &'static str { "udp" }
-    fn send<'a>(&'a self, address: &'a str, envelope: &'a Envelope, recipient: &'a ContactCard) -> TransportFuture<'a> {
+    fn send<'a>(&'a self, address: &'a str, sender: &'a Identity, envelope: &'a Envelope, recipient: &'a ContactCard) -> TransportFuture<'a> {
         Box::pin(async move { send_udp(address, envelope, recipient).await })
     }
 }
 
-pub async fn send_tcp(address: &str, envelope: &Envelope, recipient: &ContactCard) -> Result<()> {
+/// Direct TCP uses Noise IK, not plaintext frame delivery. Pinned X25519 keys
+/// are verified by the handshake BEFORE any envelope is transmitted.
+pub async fn send_tcp(
+    address: &str, sender: &Identity, envelope: &Envelope, recipient: &ContactCard,
+) -> Result<()> {
     if envelope.to != recipient.id { bail!("TCP: recipient fingerprint mismatch"); }
+    if envelope.from != sender.contact_card()?.id { bail!("TCP: sender identity mismatch"); }
     let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
         .context("TCP dial timed out")?
         .with_context(|| format!("TCP dial failed: {address}"))?;
-    let mut frames = Framed::new(tcp, codec());
-    let packet = serde_json::to_vec(&PeerFrame::Envelope { envelope: envelope.clone() })?;
-    timeout(IO_TIMEOUT, frames.send(packet.into())).await.context("TCP send timeout")??;
-    let bytes = timeout(IO_TIMEOUT, frames.next()).await
-        .context("TCP receipt timeout")?
-        .context("TCP peer closed without signed receipt")??;
-    match serde_json::from_slice::<PeerFrame>(&bytes)? {
-        PeerFrame::Receipt { receipt } => verify_receipt(&receipt, envelope, recipient),
-        _ => bail!("TCP: expected a signed recipient receipt"),
+    let mut session = EncryptedSession::initiate(tcp, sender, recipient).await?;
+    session.send(&PeerFrame::Envelope { envelope: envelope.clone() }).await?;
+    match session.recv().await? {
+        Some(PeerFrame::Receipt { receipt }) => verify_receipt(&receipt, envelope, recipient),
+        _ => bail!("TCP: no authenticated signed recipient receipt"),
     }
 }
 

@@ -1,3 +1,32 @@
+# Aether MVP 1.7 — Serverless prekey lifecycle
+
+> **Source milestone / unverified Rust build.** This is not a certified or production-secure messenger. **No central message storage, relay, mailbox or key server.** Stop older client processes and back up each device-local encrypted profile before upgrading.
+
+MVP 1.7 makes prekey export **idempotent by default**, issues a fresh signed bundle when a local key is near expiry or likely consumed, protects unconsumed one-time private keys from account capacity eviction, and detects independent simultaneous initial Olm sessions without overwriting saved ratchets. Public prekeys remain manually exchanged with verified contacts; all durable state stays in device-local SQLCipher. There is no database-file migration command: the new encrypted lifecycle metadata table is created on open.
+
+### Run locally
+
+```bash
+cargo fmt --all
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+bash examples/mvp-1.7-prekey-lifecycle-smoke.sh
+```
+
+### New and updated CLI
+
+```bash
+aether-cli prekey-status --dir ./alice
+aether-cli prekey-export --dir ./alice --output alice-prekey.json
+aether-cli prekey-export --dir ./alice --output alice-rotated.json --rotate
+```
+
+Each export file must be a new path; prekey files are public, but only independently verified pinned contacts should be trusted. Rotation **does not revoke** old bundles. Previously published private keys are retained for delayed offline messages until they are consumed; if key capacity is exhausted, exports fail safely. **Simultaneous first-session collision recovery remains manual and unsupported**; the new error path does not make that case interoperable.
+
+See [prekey design and limitations](docs/MVP_1_7_PREKEY_LIFECYCLE.md) and [verification](docs/VERIFICATION_1_7.md). Prior milestone documentation follows.
+
+---
+
 # Aether MVP 1.6 — Local integrity and atomic prekey import
 
 > **Source-only milestone:** The Rust workspace has **not** been compiled or run here. This is not a security-certified messenger. No central server stores messages, metadata, or keys.

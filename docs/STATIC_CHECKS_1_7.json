@@ -1,0 +1,14 @@
+{
+  "phase": "mvp_1.7_static_only",
+  "build_verified": false,
+  "cargo_present": false,
+  "rustc_present": false,
+  "parsed_cargo_manifests": 10,
+  "workspace_version": "1.7.0",
+  "ci_parsed": true,
+  "bash_scripts_syntax_passed": 14,
+  "isolated_sqlite_lifecycle_smoke": true,
+  "no_central_relay_component": true,
+  "new_rust_tests_authored": 4,
+  "zip_files": 63
+}

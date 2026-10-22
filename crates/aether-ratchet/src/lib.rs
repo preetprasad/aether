@@ -21,6 +21,10 @@ pub const RATCHET_VERSION: u8 = 2;
 pub const MAX_RATCHET_PLAINTEXT: usize = 2_048;
 pub const MAX_RATCHET_PACKET_JSON: usize = 16_384;
 pub const BUNDLE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
+/// A current bundle is reused until its last hour, unless it has likely been consumed.
+/// Avoid generating a new key for every file export; old keys may still be used
+/// by messages already queued on other devices.
+pub const PREKEY_REFRESH_WINDOW_MS: u64 = 60 * 60 * 1000;
 /// Maximum outbound attempt is 60 seconds; expired leases recover after a crash.
 /// This bounds ordinary simultaneous sends but does not fence a process paused
 /// by the OS beyond the lease duration (receiver remains idempotent).
@@ -67,6 +71,20 @@ impl SignedPrekeyBundle {
         Ok(Curve25519PublicKey::from_bytes(hex::decode(&self.one_time_public)?
             .try_into().map_err(|_| anyhow::anyhow!("bad one-time key"))?))
     }
+}
+
+/// Local-only key lifecycle metadata. No identities or private key material
+/// are uploaded to any key server. `likely_consumed` is intentionally
+/// conservative: any successful fresh Olm inbound session invalidates the
+/// current advertisement, even if it consumed an older published key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPrekeyStatus {
+    pub issued_at_ms: Option<u64>,
+    pub expires_at_ms: Option<u64>,
+    pub likely_consumed: bool,
+    pub suitable_for_export: bool,
+    pub stored_one_time_keys: usize,
+    pub key_capacity: usize,
 }
 
 /// A new wire version: do not reinterpret legacy X25519 envelopes as ratchets.
@@ -158,7 +176,13 @@ impl RatchetStore {
              CREATE TABLE IF NOT EXISTS ratchet_peer_leases (
                 peer_id TEXT PRIMARY KEY,
                 lease_token TEXT NOT NULL,
-                expires_at_ms INTEGER NOT NULL);"
+                expires_at_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS ratchet_local_prekey_state (
+                owner_id TEXT PRIMARY KEY,
+                one_time_public TEXT NOT NULL,
+                issued_at_ms INTEGER NOT NULL,
+                likely_consumed INTEGER NOT NULL DEFAULT 0
+                CHECK(likely_consumed IN (0,1)));"
         )?;
         // In-place migration of existing device-local v1.3 SQLCipher databases.
         // ALTER TABLE adds metadata only; it never changes stored packets or
@@ -270,40 +294,84 @@ impl RatchetStore {
         Ok(())
     }
 
-    /// Publish a fresh one-time prekey signed by the existing pinned identity.
-    /// Updating the account and issuing the bundle are one transaction.
+    /// Issue a NEW public bundle, retaining the older published private key
+    /// inside the Olm account so offline initial messages can still arrive.
+    /// Refuses key generation if it would evict any retained one-time key.
+    /// Normal CLI exports should use `export_prekey_bundle` instead.
     pub fn create_prekey_bundle(&mut self, owner: &Identity, now_ms: u64) -> Result<SignedPrekeyBundle> {
-        let id = owner.contact_card()?.id;
-        let expires_at_ms = now_ms.checked_add(BUNDLE_LIFETIME_MS).context("timestamp overflow")?;
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut account = load_account(&tx, &id)?;
-        let previously_published: std::collections::HashSet<_> =
-            account.one_time_keys().values().copied().collect();
-        account.generate_one_time_keys(1);
-        let one_time = account.one_time_keys().values().copied()
-            .find(|key| !previously_published.contains(key))
-            .context("Olm failed to generate a fresh one-time key")?;
-        let identity_public = account.curve25519_key();
-        let bundle = SignedPrekeyBundle {
-            version: RATCHET_VERSION,
-            peer_id: id.clone(),
-            olm_identity_public: hex::encode(identity_public.to_bytes()),
-            one_time_public: hex::encode(one_time.to_bytes()),
-            issued_at_ms: now_ms,
-            expires_at_ms,
-            pinned_identity_signature: owner.sign_olm_prekey(
-                &identity_public.to_bytes(), &one_time.to_bytes(), now_ms, expires_at_ms)?,
-        };
-        account.mark_keys_as_published();
-        save_account(&tx, &id, &account)?;
-        tx.execute(
-            "INSERT INTO ratchet_prekeys(peer_id,bundle_json,issued_at_ms) VALUES (?1,?2,?3)
-             ON CONFLICT(peer_id) DO UPDATE SET bundle_json=excluded.bundle_json,
-             issued_at_ms=excluded.issued_at_ms",
-            params![id, serde_json::to_string(&bundle)?, now_ms],
-        )?;
+        let bundle = issue_prekey_in_tx(&tx, owner, now_ms)?;
         tx.commit()?;
         Ok(bundle)
+    }
+
+    /// Atomically return the current signed bundle when it is still usable,
+    /// or replenish with a new one when consumed / near expiry. Multiple CLI
+    /// processes cannot race to create extra one-time keys.
+    /// `force_rotate` is an explicit override for a lost/compromised public
+    /// advertisement, NOT a revocation of a previously delivered key.
+    pub fn export_prekey_bundle(
+        &mut self, owner: &Identity, now_ms: u64, force_rotate: bool,
+    ) -> Result<(SignedPrekeyBundle, bool)> {
+        let id = owner.contact_card()?.id;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !force_rotate {
+            let current: Option<(String, String, i64, i64)> = tx.query_row(
+                "SELECT p.bundle_json, s.one_time_public, s.issued_at_ms, s.likely_consumed
+                 FROM ratchet_prekeys p JOIN ratchet_local_prekey_state s
+                 ON p.peer_id=s.owner_id WHERE p.peer_id=?1",
+                params![id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+            ).optional()?;
+            if let Some((json, public, issued, consumed)) = current {
+                let bundle: SignedPrekeyBundle = serde_json::from_str(&json)?;
+                let reusable = consumed == 0 && issued >= 0
+                    && bundle.issued_at_ms == issued as u64
+                    && bundle.one_time_public == public
+                    && bundle.expires_at_ms > now_ms.saturating_add(PREKEY_REFRESH_WINDOW_MS)
+                    && bundle.issued_at_ms <= now_ms.saturating_add(120_000);
+                if reusable {
+                    bundle.verify(&owner.contact_card()?, now_ms)?;
+                    tx.commit()?;
+                    return Ok((bundle, false));
+                }
+            }
+        }
+        let bundle = issue_prekey_in_tx(&tx, owner, now_ms)?;
+        tx.commit()?;
+        Ok((bundle, true))
+    }
+
+    /// Offline, local diagnostic. This is not a remote prekey-availability
+    /// oracle and it cannot revoke previously shared public bundles.
+    pub fn local_prekey_status(&self, owner: &Identity, now_ms: u64) -> Result<LocalPrekeyStatus> {
+        let id = owner.contact_card()?.id;
+        let account_json: String = self.db.query_row(
+            "SELECT pickle_json FROM ratchet_accounts WHERE owner_id=?1",
+            params![id], |r| r.get(0),
+        ).context("ratchet account not initialized; export a prekey first")?;
+        let account = Account::from_pickle(serde_json::from_str::<AccountPickle>(&account_json)?);
+        let current: Option<(String, i64)> = self.db.query_row(
+            "SELECT p.bundle_json,s.likely_consumed FROM ratchet_prekeys p
+             JOIN ratchet_local_prekey_state s ON p.peer_id=s.owner_id
+             WHERE p.peer_id=?1 AND p.bundle_json IS NOT NULL",
+            params![id], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?;
+        let (issued_at_ms,expires_at_ms,likely_consumed,suitable_for_export) = match current {
+            Some((json, consumed)) => {
+                let bundle: SignedPrekeyBundle = serde_json::from_str(&json)?;
+                let ready = consumed == 0
+                    && bundle.expires_at_ms > now_ms.saturating_add(PREKEY_REFRESH_WINDOW_MS)
+                    && bundle.issued_at_ms <= now_ms.saturating_add(120_000)
+                    && bundle.verify(&owner.contact_card()?, now_ms).is_ok();
+                (Some(bundle.issued_at_ms),Some(bundle.expires_at_ms),consumed != 0,ready)
+            }
+            None => (None,None,true,false),
+        };
+        Ok(LocalPrekeyStatus {
+            issued_at_ms, expires_at_ms, likely_consumed, suitable_for_export,
+            stored_one_time_keys: account.stored_one_time_key_count(),
+            key_capacity: account.max_number_of_one_time_keys(),
+        })
     }
 
     /// Import only a signed bundle from a previously pinned contact.
@@ -464,7 +532,16 @@ impl RatchetStore {
         let (session, bytes) = if let Some(json) = existing {
             sender_bundle.verify(pinned_sender, sender_bundle.issued_at_ms)?;
             let mut session = session_from_json(&json)?;
-            let plaintext = session.decrypt(&packet.olm_message)?;
+            let plaintext = match session.decrypt(&packet.olm_message) {
+                Ok(bytes) => bytes,
+                Err(error) if matches!(&packet.olm_message, OlmMessage::PreKey(_)) => {
+                    // A different fresh session with the same contact may have
+                    // been initialized simultaneously. Do NOT replace the
+                    // saved session: that would strand queued ciphertext.
+                    bail!("independent initial Olm session conflicts with existing peer session; manual recovery required: {error}")
+                }
+                Err(error) => return Err(error.into()),
+            };
             (session, plaintext)
         } else {
             sender_bundle.verify(pinned_sender, now_ms)?;
@@ -472,8 +549,17 @@ impl RatchetStore {
             let OlmMessage::PreKey(prekey) = &packet.olm_message else {
                 bail!("first packet must be an Olm pre-key message");
             };
+            let key_count_before = account.stored_one_time_key_count();
             let result = account.create_inbound_session(
                 SessionConfig::version_1(), sender_bundle.identity_key()?, prekey)?;
+            // vodozemac consumes the matching local one-time private key.
+            // Conservatively retire the current advertisement when any one-time
+            // key is consumed. We cannot know whether it was an older bundle.
+            // Retain remaining published private keys for delayed messages.
+            if account.stored_one_time_key_count() < key_count_before {
+                tx.execute("UPDATE ratchet_local_prekey_state SET likely_consumed=1
+                            WHERE owner_id=?1", params![recipient_id])?;
+            }
             save_account(&tx, &recipient_id, &account)?;
             (result.session, result.plaintext)
         };
@@ -692,6 +778,56 @@ impl RatchetStore {
     pub fn inbox_count(&self) -> Result<i64> {
         Ok(self.db.query_row("SELECT COUNT(*) FROM ratchet_inbox", [], |r| r.get(0))?)
     }
+}
+
+/// One-time-key issuance and its public bundle commit must be atomic.
+/// The account can evict *oldest* keys when it is full; refusing new keys is
+/// necessary for in-flight offline pre-key messages to remain decryptable.
+fn issue_prekey_in_tx(
+    tx: &Transaction<'_>, owner: &Identity, now_ms: u64,
+) -> Result<SignedPrekeyBundle> {
+    let id = owner.contact_card()?.id;
+    let expires_at_ms = now_ms.checked_add(BUNDLE_LIFETIME_MS)
+        .context("timestamp overflow")?;
+    let mut account = load_account(tx, &id)?;
+    if account.stored_one_time_key_count() >= account.max_number_of_one_time_keys() {
+        bail!("Olm one-time-key store is full; refusing to evict keys that may be in flight");
+    }
+    let before: std::collections::HashSet<_> =
+        account.one_time_keys().values().copied().collect();
+    account.generate_one_time_keys(1);
+    let one_time = account.one_time_keys().values().copied()
+        .find(|key| !before.contains(key))
+        .context("Olm failed to generate a fresh one-time key")?;
+    let identity_public = account.curve25519_key();
+    let bundle = SignedPrekeyBundle {
+        version: RATCHET_VERSION,
+        peer_id: id.clone(),
+        olm_identity_public: hex::encode(identity_public.to_bytes()),
+        one_time_public: hex::encode(one_time.to_bytes()),
+        issued_at_ms: now_ms,
+        expires_at_ms,
+        pinned_identity_signature: owner.sign_olm_prekey(
+            &identity_public.to_bytes(), &one_time.to_bytes(), now_ms, expires_at_ms)?,
+    };
+    account.mark_keys_as_published();
+    save_account(tx, &id, &account)?;
+    tx.execute(
+        "INSERT INTO ratchet_prekeys(peer_id,bundle_json,issued_at_ms) VALUES (?1,?2,?3)
+         ON CONFLICT(peer_id) DO UPDATE SET bundle_json=excluded.bundle_json,
+         issued_at_ms=excluded.issued_at_ms",
+        params![id, serde_json::to_string(&bundle)?, now_ms],
+    )?;
+    tx.execute(
+        "INSERT INTO ratchet_local_prekey_state
+             (owner_id,one_time_public,issued_at_ms,likely_consumed)
+         VALUES (?1,?2,?3,0)
+         ON CONFLICT(owner_id) DO UPDATE SET
+           one_time_public=excluded.one_time_public,
+           issued_at_ms=excluded.issued_at_ms, likely_consumed=0",
+        params![id, bundle.one_time_public, now_ms],
+    )?;
+    Ok(bundle)
 }
 
 fn load_account(tx: &Transaction<'_>, id: &str) -> Result<Account> {
@@ -1010,6 +1146,135 @@ mod tests {
         assert!(store.import_prekey(&card, &older, 2_003).is_err());
         // Re-import of the exact same signed packet is safe and idempotent.
         store.import_prekey(&card, &newer, 2_003)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prekey_export_is_idempotent_until_refresh_and_preserves_older_key() -> Result<()> {
+        let alice = Identity::generate();
+        let dir = tempdir()?;
+        let mut store = RatchetStore::open(dir.path(), &alice)?;
+        store.init_account(&alice)?;
+        let (one, generated) = store.export_prekey_bundle(&alice, 10_000, false)?;
+        assert!(generated);
+        assert_eq!(store.local_prekey_status(&alice, 10_000)?.stored_one_time_keys, 1);
+        let (same, generated) = store.export_prekey_bundle(&alice, 20_000, false)?;
+        assert!(!generated);
+        assert_eq!(serde_json::to_string(&one)?, serde_json::to_string(&same)?);
+        assert_eq!(store.local_prekey_status(&alice, 20_000)?.stored_one_time_keys, 1);
+        // At the refresh boundary a different signed key is advertised, but
+        // the former private key is retained for already queued messages.
+        let near_expiry = one.expires_at_ms - PREKEY_REFRESH_WINDOW_MS;
+        let (two, generated) = store.export_prekey_bundle(&alice, near_expiry, false)?;
+        assert!(generated);
+        assert_ne!(two.one_time_public, one.one_time_public);
+        assert_eq!(store.local_prekey_status(&alice, near_expiry)?.stored_one_time_keys, 2);
+        one.verify(&alice.contact_card()?, near_expiry)?;
+        two.verify(&alice.contact_card()?, near_expiry)?;
+        let (forced, generated) = store.export_prekey_bundle(&alice, near_expiry + 1, true)?;
+        assert!(generated);
+        assert_ne!(forced.one_time_public, two.one_time_public);
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_inbound_retires_advertisement_but_preserves_identity() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let mut a = RatchetStore::open(alice_dir.path(), &alice)?;
+        let mut b = RatchetStore::open(bob_dir.path(), &bob)?;
+        a.init_account(&alice)?;
+        b.init_account(&bob)?;
+        let (alice_bundle, _) = a.export_prekey_bundle(&alice, 10_000, false)?;
+        let (bob_bundle, _) = b.export_prekey_bundle(&bob, 10_000, false)?;
+        let alice_id = alice.contact_card()?.id;
+        let bob_id = bob.contact_card()?.id;
+        assert!(!b.local_prekey_status(&bob, 11_000)?.likely_consumed);
+        let packet = a.queue_outgoing(&alice, &bob.contact_card()?, &bob_bundle, "first", 11_000)?;
+        let (text, fresh) = b.accept_incoming(
+            &bob, &alice.contact_card()?, &alice_bundle, &packet, 11_100)?;
+        assert_eq!(text, "first");
+        assert!(fresh);
+        let status = b.local_prekey_status(&bob, 11_100)?;
+        assert!(status.likely_consumed);
+        assert!(!status.suitable_for_export);
+        let (new_bundle, generated) = b.export_prekey_bundle(&bob, 11_200, false)?;
+        assert!(generated);
+        assert_ne!(new_bundle.one_time_public, bob_bundle.one_time_public);
+        assert_eq!(bob.contact_card()?.id, bob_id);
+        assert_eq!(alice.contact_card()?.id, alice_id);
+        // Lost ACK: duplicate ciphertext returns original plaintext and MUST
+        // NOT re-retire the newly replenished bundle.
+        let (again, fresh) = b.accept_incoming(
+            &bob, &alice.contact_card()?, &alice_bundle, &packet, 11_300)?;
+        assert_eq!(again, "first");
+        assert!(!fresh);
+        assert!(!b.local_prekey_status(&bob, 11_300)?.likely_consumed);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_public_key_exports_reuse_one_local_key() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        let identity = Arc::new(Identity::generate());
+        let dir = tempdir()?;
+        RatchetStore::open(dir.path(), identity.as_ref())?.init_account(identity.as_ref())?;
+        let barrier = Arc::new(Barrier::new(3));
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let who = Arc::clone(&identity);
+            let gate = Arc::clone(&barrier);
+            let path = dir.path().to_path_buf();
+            tasks.push(std::thread::spawn(move || -> Result<String> {
+                let mut store = RatchetStore::open(&path, who.as_ref())?;
+                gate.wait();
+                let (bundle, _) = store.export_prekey_bundle(who.as_ref(), 10_000, false)?;
+                Ok(bundle.one_time_public)
+            }));
+        }
+        barrier.wait();
+        let one = tasks.remove(0).join().expect("worker panicked")?;
+        let two = tasks.remove(0).join().expect("worker panicked")?;
+        assert_eq!(one, two);
+        let store = RatchetStore::open(dir.path(), identity.as_ref())?;
+        assert_eq!(store.local_prekey_status(identity.as_ref(), 10_001)?.stored_one_time_keys, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_initial_sessions_fail_without_overwriting_saved_ratchets() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let da = tempdir()?;
+        let db = tempdir()?;
+        let mut a = RatchetStore::open(da.path(), &alice)?;
+        let mut b = RatchetStore::open(db.path(), &bob)?;
+        a.init_account(&alice)?;
+        b.init_account(&bob)?;
+        let alice_bundle = a.create_prekey_bundle(&alice, 1_000)?;
+        let bob_bundle = b.create_prekey_bundle(&bob, 1_000)?;
+        let from_a = a.queue_outgoing(&alice, &bob.contact_card()?, &bob_bundle, "one", 1_100)?;
+        let from_b = b.queue_outgoing(&bob, &alice.contact_card()?, &alice_bundle, "two", 1_100)?;
+        let saved_a: String = a.db.query_row(
+            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+            params![alice.contact_card()?.id,bob.contact_card()?.id], |r| r.get(0))?;
+        let saved_b: String = b.db.query_row(
+            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+            params![bob.contact_card()?.id,alice.contact_card()?.id], |r| r.get(0))?;
+        assert!(a.accept_incoming(&alice, &bob.contact_card()?, &bob_bundle, &from_b, 1_200).is_err());
+        assert!(b.accept_incoming(&bob, &alice.contact_card()?, &alice_bundle, &from_a, 1_200).is_err());
+        assert_eq!(a.inbox_count()?, 0);
+        assert_eq!(b.inbox_count()?, 0);
+        let after_a: String = a.db.query_row(
+            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+            params![alice.contact_card()?.id,bob.contact_card()?.id], |r| r.get(0))?;
+        let after_b: String = b.db.query_row(
+            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+            params![bob.contact_card()?.id,alice.contact_card()?.id], |r| r.get(0))?;
+        assert_eq!(saved_a, after_a);
+        assert_eq!(saved_b, after_b);
         Ok(())
     }
 

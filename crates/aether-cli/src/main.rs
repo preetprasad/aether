@@ -44,7 +44,15 @@ enum Command {
     },
     /// Generate and export a signed, expiring Olm prekey (PUBLIC). Share only
     /// with already pinned peers using a direct or trusted out-of-band channel.
-    PrekeyExport { #[arg(long)] dir: PathBuf, #[arg(long)] output: PathBuf },
+    PrekeyExport {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] output: PathBuf,
+        /// Force a new signed one-time key even when a valid key exists.
+        /// Does not revoke any already-shared bundle.
+        #[arg(long)] rotate: bool,
+    },
+    /// Inspect only this device's Olm one-time-key status and capacity.
+    PrekeyStatus { #[arg(long)] dir: PathBuf },
     /// Import a peer's signed prekey; its contact card must already be pinned.
     PrekeyImport { #[arg(long)] dir: PathBuf, #[arg(long)] file: PathBuf },
     /// Explicit v2-only message. Read plaintext from stdin, queue ciphertext
@@ -238,18 +246,33 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Command::PrekeyExport { dir, output } => {
+        Command::PrekeyExport { dir, output, rotate } => {
+            // Open output first: a mistaken existing pathname must not rotate
+            // the cryptographic account before failing with AlreadyExists.
+            use std::{fs::OpenOptions, io::Write};
             let profile = load_profile(&dir, password_file)?;
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&output)?;
             let mut ratchet = RatchetStore::open(&dir, profile.identity())?;
             ratchet.init_account(profile.identity())?;
-            let bundle = ratchet.create_prekey_bundle(profile.identity(), aether_peer::unix_time_ms()?)?;
-            let data = serde_json::to_vec_pretty(&bundle)?;
-            // Public file, create_new prevents silently overwriting an older
-            // unexpired key bundle peers may still be using.
-            use std::{fs::OpenOptions, io::Write};
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&output)?;
-            file.write_all(&data)?;
-            println!("Exported signed v2 prekey to {} (public, expires in 24h)", output.display());
+            let (bundle, generated) = ratchet.export_prekey_bundle(
+                profile.identity(), aether_peer::unix_time_ms()?, rotate)?;
+            file.write_all(&serde_json::to_vec_pretty(&bundle)?)?;
+            println!("Exported public v2 signed prekey to {} ({}; expires at {} ms UTC)",
+                output.display(), if generated { "new key" } else { "reused key" }, bundle.expires_at_ms);
+            println!("Directly share with a pinned contact; previous published keys are not revoked.");
+        }
+        Command::PrekeyStatus { dir } => {
+            let profile = load_profile(&dir, password_file)?;
+            let mut store = RatchetStore::open(&dir, profile.identity())?;
+            store.init_account(profile.identity())?;
+            let state = store.local_prekey_status(
+                profile.identity(), aether_peer::unix_time_ms()?)?;
+            println!("Local Olm prekey ready for re-export: {}", state.suitable_for_export);
+            println!("Current bundle issued: {:?}; expires: {:?} (Unix ms)",
+                state.issued_at_ms, state.expires_at_ms);
+            println!("Current bundle possibly consumed: {}", state.likely_consumed);
+            println!("Retained one-time keys: {} / {}", state.stored_one_time_keys, state.key_capacity);
+            println!("Device-local diagnostics only; no remote key service queried.");
         }
         Command::PrekeyImport { dir, file } => {
             let metadata = fs::metadata(&file)?;
@@ -300,7 +323,7 @@ async fn main() -> Result<()> {
             // access only device-local SQLCipher files. Do not print secrets.
             profile.store()?;
             let report = RatchetStore::open(&dir, profile.identity())?.audit()?;
-            println!("Aether 1.6 local diagnostics: PASS");
+            println!("Aether 1.7 local diagnostics: PASS");
             println!("SQLCipher: unlocked; SQLite quick_check: ok");
             println!("v2 outbox: {}, inbox: {}, accounts: {}, sessions: {}, cached prekeys: {}",
                 report.outbox_packets, report.inbox_packets, report.accounts,

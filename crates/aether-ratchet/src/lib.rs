@@ -1,0 +1,413 @@
+//! MVP 1.2 ratcheting-E2EE integration laboratory.
+//!
+//! Uses vodozemac's Olm (asynchronous 3DH + Double Ratchet); does not invent
+//! crypto. Separate packet format from legacy Envelope v1 intentionally.
+//! Every account/session mutation and its outgoing/received packet is committed
+//! atomically to the *device-local SQLCipher* database. No server or mailbox.
+//!
+//! This component is NOT activated by `aether-cli send` yet. A verified wire
+//! version transition, concurrency model, and security review are prerequisites.
+use aether_core::{verify_olm_prekey, ContactCard, Identity};
+use aether_storage::open_ratchet_connection;
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use uuid::Uuid;
+use vodozemac::{Curve25519PublicKey, olm::{Account, AccountPickle, OlmMessage, Session, SessionConfig, SessionPickle}};
+
+pub const RATCHET_VERSION: u8 = 2;
+pub const MAX_RATCHET_PLAINTEXT: usize = 2_048;
+pub const MAX_RATCHET_PACKET_JSON: usize = 16_384;
+pub const BUNDLE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Published directly between trusted contacts, never uploaded to a service.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedPrekeyBundle {
+    pub version: u8,
+    pub peer_id: String,
+    pub olm_identity_public: String,
+    pub one_time_public: String,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub pinned_identity_signature: String,
+}
+
+impl SignedPrekeyBundle {
+    /// Integrity is not contact authentication: `pinned` must already have been
+    /// independently verified by the user, never inferred from the bundle.
+    pub fn verify(&self, pinned: &ContactCard, now_ms: u64) -> Result<()> {
+        if self.version != RATCHET_VERSION || self.peer_id != pinned.id {
+            bail!("prekey bundle is not for the pinned identity/version");
+        }
+        if self.issued_at_ms > now_ms.saturating_add(120_000)
+            || self.expires_at_ms < now_ms
+            || self.expires_at_ms <= self.issued_at_ms
+            || self.expires_at_ms - self.issued_at_ms > BUNDLE_LIFETIME_MS
+        { bail!("prekey bundle expired, premature or unreasonably long-lived"); }
+        let identity_key: [u8; 32] = hex::decode(&self.olm_identity_public)?
+            .try_into().map_err(|_| anyhow::anyhow!("invalid Olm identity public key size"))?;
+        let one_time_key: [u8; 32] = hex::decode(&self.one_time_public)?
+            .try_into().map_err(|_| anyhow::anyhow!("invalid Olm one-time public key size"))?;
+        verify_olm_prekey(pinned, &identity_key, &one_time_key,
+            self.issued_at_ms, self.expires_at_ms, &self.pinned_identity_signature)
+    }
+
+    fn identity_key(&self) -> Result<Curve25519PublicKey> {
+        Ok(Curve25519PublicKey::from_bytes(hex::decode(&self.olm_identity_public)?
+            .try_into().map_err(|_| anyhow::anyhow!("bad identity key"))?))
+    }
+    fn one_time_key(&self) -> Result<Curve25519PublicKey> {
+        Ok(Curve25519PublicKey::from_bytes(hex::decode(&self.one_time_public)?
+            .try_into().map_err(|_| anyhow::anyhow!("bad one-time key"))?))
+    }
+}
+
+/// A new wire version: do not reinterpret legacy X25519 envelopes as ratchets.
+/// The routing fields are also authenticated *inside* the Olm ciphertext.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RatchetPacket {
+    pub version: u8,
+    pub message_id: String,
+    pub from: String,
+    pub to: String,
+    pub sent_at_ms: u64,
+    pub olm_message: OlmMessage,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InnerMessage {
+    domain: String,
+    message_id: String,
+    from: String,
+    to: String,
+    sent_at_ms: u64,
+    text: String,
+}
+
+impl RatchetPacket {
+    fn check(&self) -> Result<()> {
+        if self.version != RATCHET_VERSION { bail!("invalid ratchet wire version"); }
+        Uuid::parse_str(&self.message_id)?;
+        let encoded = serde_json::to_vec(self)?;
+        if encoded.len() > MAX_RATCHET_PACKET_JSON { bail!("ratchet packet too large"); }
+        Ok(())
+    }
+    fn authenticate_inner(&self, bytes: &[u8]) -> Result<String> {
+        let body: InnerMessage = serde_json::from_slice(bytes).context("bad ratchet inner message")?;
+        if body.domain != "AETHER_RATCHET_MESSAGE_V2" || body.message_id != self.message_id
+            || body.from != self.from || body.to != self.to
+            || body.sent_at_ms != self.sent_at_ms {
+            bail!("ratchet ciphertext and routing fields disagree");
+        }
+        if body.text.is_empty() || body.text.len() > MAX_RATCHET_PLAINTEXT { bail!("invalid plaintext length"); }
+        Ok(body.text)
+    }
+}
+
+/// All tables live in `messages.sqlite3` protected by the local identity key.
+/// The outbox stores EXACT serialized ciphertext to reuse after a lost ACK;
+/// retries MUST NOT call Olm::encrypt again.
+pub struct RatchetStore { db: Connection }
+
+impl RatchetStore {
+    pub fn open(dir: &Path, identity: &Identity) -> Result<Self> {
+        let db = open_ratchet_connection(dir, identity)?;
+        db.execute_batch(
+            "PRAGMA synchronous=FULL;
+             CREATE TABLE IF NOT EXISTS ratchet_accounts (
+                owner_id TEXT PRIMARY KEY, pickle_json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS ratchet_sessions (
+                owner_id TEXT NOT NULL, peer_id TEXT NOT NULL,
+                pickle_json TEXT NOT NULL, PRIMARY KEY(owner_id,peer_id));
+             CREATE TABLE IF NOT EXISTS ratchet_outbox (
+                message_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL,
+                packet_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
+                CHECK(status IN ('queued','delivered')));
+             CREATE TABLE IF NOT EXISTS ratchet_inbox (
+                message_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL,
+                packet_json TEXT NOT NULL, plaintext TEXT NOT NULL);"
+        )?;
+        Ok(Self { db })
+    }
+
+    pub fn init_account(&mut self, identity: &Identity) -> Result<()> {
+        let owner = identity.contact_card()?.id;
+        self.db.execute(
+            "INSERT OR IGNORE INTO ratchet_accounts(owner_id,pickle_json) VALUES (?1,?2)",
+            params![owner, serde_json::to_string(&Account::new().pickle())?]
+        )?;
+        Ok(())
+    }
+
+    /// Publish a fresh one-time prekey signed by the existing pinned identity.
+    /// Updating the account and issuing the bundle are one transaction.
+    pub fn create_prekey_bundle(&mut self, owner: &Identity, now_ms: u64) -> Result<SignedPrekeyBundle> {
+        let id = owner.contact_card()?.id;
+        let expires_at_ms = now_ms.checked_add(BUNDLE_LIFETIME_MS).context("timestamp overflow")?;
+        let tx = self.db.transaction()?;
+        let mut account = load_account(&tx, &id)?;
+        let previously_published: std::collections::HashSet<_> =
+            account.one_time_keys().values().copied().collect();
+        account.generate_one_time_keys(1);
+        let one_time = account.one_time_keys().values().copied()
+            .find(|key| !previously_published.contains(key))
+            .context("Olm failed to generate a fresh one-time key")?;
+        let identity_public = account.curve25519_key();
+        let bundle = SignedPrekeyBundle {
+            version: RATCHET_VERSION,
+            peer_id: id.clone(),
+            olm_identity_public: hex::encode(identity_public.to_bytes()),
+            one_time_public: hex::encode(one_time.to_bytes()),
+            issued_at_ms: now_ms,
+            expires_at_ms,
+            pinned_identity_signature: owner.sign_olm_prekey(
+                &identity_public.to_bytes(), &one_time.to_bytes(), now_ms, expires_at_ms)?,
+        };
+        account.mark_keys_as_published();
+        save_account(&tx, &id, &account)?;
+        tx.commit()?;
+        Ok(bundle)
+    }
+
+    /// Encrypt ONCE and persist both advanced ratchet state and ciphertext in
+    /// the same transaction. If the process crashes before commit, neither is
+    /// visible. Never re-encrypt a queued packet during retransmission.
+    pub fn queue_outgoing(
+        &mut self, sender: &Identity, pinned_recipient: &ContactCard,
+        recipient_bundle: &SignedPrekeyBundle, plaintext: &str, now_ms: u64,
+    ) -> Result<RatchetPacket> {
+        if plaintext.is_empty() || plaintext.len() > MAX_RATCHET_PLAINTEXT {
+            bail!("message must be 1..=2048 UTF-8 bytes");
+        }
+        recipient_bundle.verify(pinned_recipient, now_ms)?;
+        let from = sender.contact_card()?.id;
+        let to = pinned_recipient.id.clone();
+        if from == to { bail!("self-message not supported in lab"); }
+        let tx = self.db.transaction()?;
+        let existing: Option<String> = tx.query_row(
+            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+            params![from, to], |r| r.get(0),
+        ).optional()?;
+        let mut session = match existing {
+            Some(text) => session_from_json(&text)?,
+            None => load_account(&tx, &from)?.create_outbound_session(
+                SessionConfig::version_1(), recipient_bundle.identity_key()?,
+                recipient_bundle.one_time_key()?)?,
+        };
+        let inner = InnerMessage {
+            domain: "AETHER_RATCHET_MESSAGE_V2".to_owned(),
+            message_id: Uuid::new_v4().to_string(), from: from.clone(), to: to.clone(),
+            sent_at_ms: now_ms, text: plaintext.into(),
+        };
+        let olm_message = session.encrypt(serde_json::to_vec(&inner)?)?;
+        let packet = RatchetPacket {
+            version: RATCHET_VERSION, message_id: inner.message_id,
+            from: from.clone(), to: to.clone(), sent_at_ms: now_ms, olm_message,
+        };
+        packet.check()?;
+        save_session(&tx, &from, &to, &session)?;
+        tx.execute(
+            "INSERT INTO ratchet_outbox(message_id,peer_id,packet_json) VALUES (?1,?2,?3)",
+            params![packet.message_id, to, serde_json::to_string(&packet)?],
+        )?;
+        tx.commit()?;
+        Ok(packet)
+    }
+
+    /// Repeated receipt/lost-ACK deliveries are idempotent and do not advance
+    /// the ratchet. The *pinned* sender bundle is verified, never TOFU.
+    pub fn accept_incoming(
+        &mut self, recipient: &Identity, pinned_sender: &ContactCard,
+        sender_bundle: &SignedPrekeyBundle, packet: &RatchetPacket,
+        now_ms: u64,
+    ) -> Result<(String, bool)> {
+        packet.check()?;
+        let recipient_id = recipient.contact_card()?.id;
+        if packet.from != pinned_sender.id || packet.to != recipient_id {
+            bail!("unexpected ratchet sender or recipient");
+        }
+        sender_bundle.verify(pinned_sender, now_ms)?;
+        let serialized = serde_json::to_string(packet)?;
+        let tx = self.db.transaction()?;
+        let previous: Option<(String, String)> = tx.query_row(
+            "SELECT packet_json,plaintext FROM ratchet_inbox WHERE message_id=?1",
+            params![packet.message_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        if let Some((old_packet, old_plaintext)) = previous {
+            if old_packet != serialized { bail!("altered duplicate ratchet packet"); }
+            return Ok((old_plaintext, false));
+        }
+        let existing: Option<String> = tx.query_row(
+            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+            params![recipient_id, packet.from], |r| r.get(0),
+        ).optional()?;
+        let (session, bytes) = if let Some(json) = existing {
+            let mut session = session_from_json(&json)?;
+            let plaintext = session.decrypt(&packet.olm_message)?;
+            (session, plaintext)
+        } else {
+            let mut account = load_account(&tx, &recipient_id)?;
+            let OlmMessage::PreKey(prekey) = &packet.olm_message else {
+                bail!("first packet must be an Olm pre-key message");
+            };
+            let result = account.create_inbound_session(
+                SessionConfig::version_1(), sender_bundle.identity_key()?, prekey)?;
+            save_account(&tx, &recipient_id, &account)?;
+            (result.session, result.plaintext)
+        };
+        let text = packet.authenticate_inner(&bytes)?;
+        save_session(&tx, &recipient_id, &packet.from, &session)?;
+        tx.execute(
+            "INSERT INTO ratchet_inbox(message_id,peer_id,packet_json,plaintext) VALUES (?1,?2,?3,?4)",
+            params![packet.message_id, packet.from, serialized, text],
+        )?;
+        tx.commit()?;
+        Ok((text, true))
+    }
+
+    pub fn queued_packet(&self, message_id: &str) -> Result<RatchetPacket> {
+        let encoded: String = self.db.query_row(
+            "SELECT packet_json FROM ratchet_outbox WHERE message_id=?1 AND status='queued'",
+            params![message_id], |r| r.get(0),
+        )?;
+        let packet: RatchetPacket = serde_json::from_str(&encoded)?;
+        packet.check()?;
+        Ok(packet)
+    }
+
+    /// A higher layer MUST verify a signed recipient receipt before calling.
+    /// This lab API deliberately has no unauthenticated mark-delivered method.
+    pub fn inbox_count(&self) -> Result<i64> {
+        Ok(self.db.query_row("SELECT COUNT(*) FROM ratchet_inbox", [], |r| r.get(0))?)
+    }
+}
+
+fn load_account(tx: &Transaction<'_>, id: &str) -> Result<Account> {
+    let text: String = tx.query_row(
+        "SELECT pickle_json FROM ratchet_accounts WHERE owner_id=?1",
+        params![id], |r| r.get(0),
+    ).context("ratchet account not initialized")?;
+    Ok(Account::from_pickle(serde_json::from_str::<AccountPickle>(&text)?))
+}
+fn save_account(tx: &Transaction<'_>, id: &str, account: &Account) -> Result<()> {
+    tx.execute(
+        "INSERT INTO ratchet_accounts(owner_id,pickle_json) VALUES (?1,?2)
+         ON CONFLICT(owner_id) DO UPDATE SET pickle_json=excluded.pickle_json",
+        params![id, serde_json::to_string(&account.pickle())?],
+    )?;
+    Ok(())
+}
+fn session_from_json(text: &str) -> Result<Session> {
+    Ok(Session::from_pickle(serde_json::from_str::<SessionPickle>(text)?))
+}
+fn save_session(tx: &Transaction<'_>, owner: &str, peer: &str, session: &Session) -> Result<()> {
+    tx.execute(
+        "INSERT INTO ratchet_sessions(owner_id,peer_id,pickle_json) VALUES (?1,?2,?3)
+         ON CONFLICT(owner_id,peer_id) DO UPDATE SET pickle_json=excluded.pickle_json",
+        params![owner, peer, serde_json::to_string(&session.pickle())?],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn pinning_rejects_tampered_and_substituted_prekeys() -> Result<()> {
+        let identity = Identity::generate();
+        let other = Identity::generate();
+        let dir = tempdir()?;
+        let mut store = RatchetStore::open(dir.path(), &identity)?;
+        store.init_account(&identity)?;
+        let bundle = store.create_prekey_bundle(&identity, 1000)?;
+        bundle.verify(&identity.contact_card()?, 1000)?;
+        assert!(bundle.verify(&other.contact_card()?, 1000).is_err());
+        assert!(bundle.verify(&identity.contact_card()?, 1000 + BUNDLE_LIFETIME_MS + 1).is_err());
+        let mut mutated = bundle.clone();
+        mutated.one_time_public = "00".repeat(32);
+        assert!(mutated.verify(&identity.contact_card()?, 1000).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ratchet_persists_and_retries_identical_ciphertext() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let da = tempdir()?;
+        let db = tempdir()?;
+        let mut a = RatchetStore::open(da.path(), &alice)?;
+        let mut b = RatchetStore::open(db.path(), &bob)?;
+        a.init_account(&alice)?;
+        b.init_account(&bob)?;
+        let alice_bundle = a.create_prekey_bundle(&alice, 100)?;
+        let bob_bundle = b.create_prekey_bundle(&bob, 100)?;
+        let alice_card = alice.contact_card()?;
+        let bob_card = bob.contact_card()?;
+        let msg = a.queue_outgoing(&alice, &bob_card, &bob_bundle, "one", 200)?;
+        let saved = a.queued_packet(&msg.message_id)?;
+        assert_eq!(serde_json::to_string(&saved)?, serde_json::to_string(&msg)?);
+        let (plain, inserted) = b.accept_incoming(&bob, &alice_card, &alice_bundle, &msg, 200)?;
+        assert_eq!(plain, "one");
+        assert!(inserted);
+        drop(a);
+        drop(b);
+        let mut a = RatchetStore::open(da.path(), &alice)?;
+        let mut b = RatchetStore::open(db.path(), &bob)?;
+        let (again, inserted) = b.accept_incoming(&bob, &alice_card, &alice_bundle, &saved, 201)?;
+        assert_eq!(again, "one");
+        assert!(!inserted);
+        assert_eq!(b.inbox_count()?, 1);
+        let reply = b.queue_outgoing(&bob, &alice_card, &alice_bundle, "reply", 300)?;
+        let (plain, inserted) = a.accept_incoming(&alice, &bob_card, &bob_bundle, &reply, 300)?;
+        assert_eq!(plain, "reply");
+        assert!(inserted);
+        let next = a.queue_outgoing(&alice, &bob_card, &bob_bundle, "two", 400)?;
+        let (plain, inserted) = b.accept_incoming(&bob, &alice_card, &alice_bundle, &next, 400)?;
+        assert_eq!(plain, "two");
+        assert!(inserted);
+        assert_eq!(b.inbox_count()?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn ciphertext_metadata_substitution_fails() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let da = tempdir()?;
+        let db = tempdir()?;
+        let mut a = RatchetStore::open(da.path(), &alice)?;
+        let mut b = RatchetStore::open(db.path(), &bob)?;
+        a.init_account(&alice)?;
+        b.init_account(&bob)?;
+        let alice_bundle = a.create_prekey_bundle(&alice, 100)?;
+        let bob_bundle = b.create_prekey_bundle(&bob, 100)?;
+        let mut packet = a.queue_outgoing(&alice, &bob.contact_card()?, &bob_bundle, "secret", 200)?;
+        packet.message_id = Uuid::new_v4().to_string();
+        assert!(b.accept_incoming(&bob, &alice.contact_card()?, &alice_bundle, &packet, 200).is_err());
+        assert_eq!(b.inbox_count()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_device_key_cannot_open_local_ratchet_database() -> Result<()> {
+        let identity = Identity::generate();
+        let wrong = Identity::generate();
+        let dir = tempdir()?;
+        let mut store = RatchetStore::open(dir.path(), &identity)?;
+        store.init_account(&identity)?;
+        store.create_prekey_bundle(&identity, 100)?;
+        drop(store);
+        let ciphertext_file = std::fs::read(dir.path().join("messages.sqlite3"))?;
+        assert!(!ciphertext_file.starts_with(b"SQLite format 3\0"));
+        assert!(RatchetStore::open(dir.path(), &wrong).is_err());
+        assert!(RatchetStore::open(dir.path(), &identity).is_ok());
+        Ok(())
+    }
+
+}

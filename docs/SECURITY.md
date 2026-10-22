@@ -1,3 +1,11 @@
+## MVP 1.2 ratchet experiment boundary
+
+The new `aether-ratchet` crate wraps `vodozemac` Olm with signed prekey bindings and transactional SQLCipher state. It is a **separate, unverified integration laboratory**. It does **not** transparently upgrade `aether-cli send`, the old v1 message envelope, or UDP. Forward-secret messaging is not yet available in the standard Aether CLI. Mixing ratchet v2 payloads into legacy v1 envelope fields is explicitly prohibited.
+
+Olm is not post-quantum. Attacker control of both local storage and the passphrase/long-term keys may expose stored plaintext or session snapshots. Device clock skew, replayed unexpired prekey bundles, session rollback via old backups, concurrency and simultaneous session initiations must be addressed before release. Persisting ratchet state alongside a queued ciphertext atomically reduces, but does not eliminate, crash/state rollback hazards.
+
+---
+
 # Aether MVP 0.6 — security status
 
 **Experimental software. Not audited. Do not use for sensitive/high-risk communication.**

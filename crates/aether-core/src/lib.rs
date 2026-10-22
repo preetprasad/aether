@@ -12,3 +12,5 @@ pub use crypto::{sign_private_lan_beacon, verify_private_lan_beacon, discovery_t
     sign_discovery_challenge, verify_discovery_challenge,
     sign_discovery_proof, verify_discovery_proof};
 pub use protocol::{PrivateLanBeacon, DiscoveryChallenge, DiscoveryProof};
+
+pub use crypto::verify_olm_prekey;

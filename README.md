@@ -1,3 +1,43 @@
+# Aether MVP 1.2 — Experimental ratcheting E2EE integration
+
+> **Source implementation; build not verified in this environment.** Aether remains a non-production, unaudited prototype. **No central server, no hosted mailbox, no centrally stored data.**
+>
+> **Critical:** The existing `aether-cli send` / `run` commands still use the **legacy, non-ratcheting message envelope**. Do not treat them as forward-secret. MVP 1.2 introduces an *isolated* ratcheting engine for verification, not a silent in-place protocol migration.
+
+## New in 1.2
+
+- `crates/aether-ratchet`: experimental integration of **Matrix Olm Double Ratchet**, implemented by the externally maintained, Apache-2.0 licensed [`vodozemac` Rust crate](https://docs.rs/vodozemac/0.10.0/vodozemac/olm/index.html). Aether does not implement its own ratchet algorithm.
+- **Signed prekey bundles**: an Olm identity key and fresh one-time key are signed by the existing pinned Aether Ed25519 contact key; importing a bundle requires the previously verified `ContactCard`.
+- **Separate wire version (v2)**: authenticated routing metadata (`from`, `to`, message UUID, timestamp) is included inside the ratchet ciphertext and checked after decrypting. No dangerous re-interpretation of legacy v1 fields.
+- **SQLCipher-only state**: device-local account pickles, session pickles, ratchet outbox and inbox reside in the same locally encrypted `messages.sqlite3` database. No new centralized data storage.
+- **Crash consistency**: session advancement and the immutable outgoing packet commit atomically in a SQLite transaction. Retransmission re-reads stored ciphertext; duplicate receives do not advance the receiver ratchet.
+- **Tests and demo**: key substitution and expiration refusal, first-message handshakes, response ratcheting, restart recovery, tampered metadata rollback, duplicate retry.
+
+### Try the isolated ratchet laboratory
+
+```bash
+cd aether-mvp-1.2
+cargo fmt --all --check
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+cargo run -p aether-ratchet --example two-device-olm
+```
+
+The example uses two temporary device profiles and SQLCipher databases. It does not communicate over TCP yet. Existing `aether-cli` direct-P2P behavior is otherwise unchanged. For the older demo: `bash examples/two-peer-demo.sh`.
+
+### What remains before enabling Olm as the default messaging format
+
+1. **Wire integration and migration:** negotiate the v2 packet with supported peers, preserve existing v1 outbox packets, reject downgrade attempts, and implement explicit user-acknowledged migration; never silently change the format.
+2. **Contact/key lifecycle:** prekey inventory tracking and replenishment, account/device replacement policy, expiry/replay protection, and a robust single-session-per-pair or multi-session policy for simultaneous initiations.
+3. **Delivery semantics:** signed recipient receipts over ratchet packets, interoperable persistent packet retries, out-of-order handling, portable backups, recovery when state is lost or database restore rolls back a ratchet, concurrency locks and transactional inbox presentation.
+4. **Security verification:** full Cargo CI, cross-device integration, fuzzing, independent review and privacy/metadata tests.
+
+Important cryptographic qualifiers: Olm Double Ratchet is **not** Signal PQXDH and is **not post-quantum**. Protocol forward secrecy does not imply previously decrypted plaintext or local DB backups are protected after device/OS compromise. Bundle exchange still requires an out-of-band trusted contact fingerprint. See [`docs/MVP_1_2_RATCHET.md`](docs/MVP_1_2_RATCHET.md).
+
+---
+
+## Previous MVP 1.1 features (retained)
+
 # Aether — Rust MVP 1.1 (peer-session hardening)
 
 **Direct peer-to-peer encrypted messaging, device-local durable queues, reusable authenticated TCP sessions, concurrent delivery, private LAN discovery. Zero central server.**
@@ -64,7 +104,7 @@ aether-mvp-1.1/
 Install a current stable Rust toolchain via <https://rustup.rs>. The SQLCipher feature bundles its native build, requiring a C compiler and OpenSSL build dependencies; on macOS install Xcode Command Line Tools (`xcode-select --install`). Then:
 
 ```bash
-cd aether-mvp-1.0
+cd aether-mvp-1.2
 cargo fmt --all
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
@@ -91,7 +131,7 @@ Both peers must pin each other's public contact card for Noise IK authentication
 
 ## Compatibility and security boundary
 
-MVP 1.0 does **not** add a Double Ratchet, PQXDH, MLS or post-compromise recovery. The application-level message envelopes still use the **experimental non-ratcheting scheme** from earlier milestones, even though TCP *transport sessions* use Noise. UDP remains an unaudited datagram adapter carrying encrypted application envelopes without a Noise session. An attacker who compromises long-term device keys may be able to decrypt previously recorded envelopes. Do **not** use this prototype for sensitive communications.
+Legacy messaging still does **not** add a Double Ratchet, PQXDH, MLS or post-compromise recovery. The application-level message envelopes still use the **experimental non-ratcheting scheme** from earlier milestones, even though TCP *transport sessions* use Noise. UDP remains an unaudited datagram adapter carrying encrypted application envelopes without a Noise session. An attacker who compromises long-term device keys may be able to decrypt previously recorded envelopes. Do **not** use this prototype for sensitive communications.
 
 The next cryptography milestone requires adopting a reviewed ratcheting E2EE protocol, per-device session state, protected prekey exchange, replay windows, multi-device handling and migration tests. It should **not** be approximated with an improvised ratchet just to call this “v1.0.” See `docs/MVP_1_0_ENGINEERING.md` and `docs/SECURITY.md`.
 

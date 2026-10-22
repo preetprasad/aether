@@ -1,11 +1,11 @@
 [workspace]
-members = ["crates/aether-core", "crates/aether-storage", "crates/aether-peer", "crates/aether-cli", "crates/aether-transport", "crates/aether-vault", "crates/aether-discovery", "crates/aether-session"]
+members = ["crates/aether-core", "crates/aether-storage", "crates/aether-peer", "crates/aether-cli", "crates/aether-transport", "crates/aether-vault", "crates/aether-discovery", "crates/aether-session", "crates/aether-ratchet"]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "1.1.0"
+version = "1.2.0"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -31,3 +31,6 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 socket2 = "0.5"
 
 snow = "0.10"
+
+# Matrix Olm implementation: reviewed, maintained external cryptographic protocol.
+vodozemac = "=0.10.0"

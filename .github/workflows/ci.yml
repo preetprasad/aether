@@ -29,6 +29,8 @@ jobs:
         run: cargo fmt --all
       - name: Build workspace and tests once for smoke runs
         run: cargo build --workspace --all-targets
+      - name: MVP 1.2 ratchet laboratory and SQLCipher recovery
+        run: timeout 180s bash examples/mvp-1.2-smoke.sh
       - name: MVP 1.1 bounded session and admission tests
         run: timeout 170s bash examples/mvp-1.1-smoke.sh
       - name: MVP 1.0 pooled Noise + reconnect smoke

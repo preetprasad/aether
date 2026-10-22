@@ -609,3 +609,10 @@ mod tests {
         assert_eq!(store.due_outgoing(u64::MAX / 4, 3).unwrap().len(), 1);
     }
 }
+
+/// Open the SAME device-local SQLCipher database for the separately versioned
+/// ratchet experiment. This intentionally does not allow an unencrypted fallback.
+/// The caller must implement crash-safe transactions for ratchet state changes.
+pub fn open_ratchet_connection(profile_dir: &Path, identity: &Identity) -> Result<Connection> {
+    cipher::open_encrypted(profile_dir, identity)
+}

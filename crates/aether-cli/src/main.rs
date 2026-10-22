@@ -65,6 +65,8 @@ enum Command {
     InboxRatchet { #[arg(long)] dir: PathBuf },
     /// Show ratchet v2 queued/delivered/received counts on this device.
     StatusRatchet { #[arg(long)] dir: PathBuf },
+    /// Offline integrity diagnostics: local encrypted DB and ratchet records.
+    Doctor { #[arg(long)] dir: PathBuf },
     /// Pin an explicit direct IP:port route on THIS device (no directory server).
     SetPeer {
         #[arg(long)] dir: PathBuf,
@@ -291,6 +293,19 @@ async fn main() -> Result<()> {
             for (id, from, text) in messages {
                 println!("v2 FROM {from} [{id}]\n{text}\n");
             }
+        }
+        Command::Doctor { dir } => {
+            let profile = load_profile(&dir, password_file)?;
+            // Profile unlock authenticates the device vault; these checks then
+            // access only device-local SQLCipher files. Do not print secrets.
+            profile.store()?;
+            let report = RatchetStore::open(&dir, profile.identity())?.audit()?;
+            println!("Aether 1.6 local diagnostics: PASS");
+            println!("SQLCipher: unlocked; SQLite quick_check: ok");
+            println!("v2 outbox: {}, inbox: {}, accounts: {}, sessions: {}, cached prekeys: {}",
+                report.outbox_packets, report.inbox_packets, report.accounts,
+                report.sessions, report.cached_prekeys);
+            println!("This does not detect restored database snapshots or certify E2EE security.");
         }
         Command::StatusRatchet { dir } => {
             let profile = load_profile(&dir, password_file)?;

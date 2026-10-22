@@ -118,6 +118,18 @@ impl RatchetPacket {
     }
 }
 
+/// Offline, local-only diagnostic counts. No plaintext or cryptographic key
+/// material is included in this report. This is an integrity/readability check,
+/// NOT a security audit or protection against a restored database snapshot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RatchetAudit {
+    pub outbox_packets: u64,
+    pub inbox_packets: u64,
+    pub accounts: u64,
+    pub sessions: u64,
+    pub cached_prekeys: u64,
+}
+
 /// All tables live in `messages.sqlite3` protected by the local identity key.
 /// The outbox stores EXACT serialized ciphertext to reuse after a lost ACK;
 /// retries MUST NOT call Olm::encrypt again.
@@ -175,6 +187,80 @@ impl RatchetStore {
         Ok(Self { db })
     }
 
+    /// Check local SQLCipher consistency and parse every stored ratchet row.
+    /// Does not send network traffic, access a server or expose message text.
+    /// It detects malformed rows but cannot prove historical state freshness,
+    /// detect a consistent database rollback, or replace cryptographic review.
+    pub fn audit(&self) -> Result<RatchetAudit> {
+        let check: String = self.db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if check != "ok" { bail!("local encrypted database failed SQLite quick_check"); }
+        let mut result = RatchetAudit::default();
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT message_id,peer_id,packet_json FROM ratchet_outbox"
+            )?;
+            let rows = stmt.query_map([], |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?
+            )))?;
+            for row in rows {
+                let (id, peer, json) = row?;
+                let packet: RatchetPacket = serde_json::from_str(&json)
+                    .context("cannot deserialize queued v2 message")?;
+                packet.check()?;
+                if packet.message_id != id || packet.to != peer {
+                    bail!("outbox row identity disagrees with stored ciphertext metadata");
+                }
+                result.outbox_packets += 1;
+            }
+        }
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT message_id,peer_id,packet_json FROM ratchet_inbox"
+            )?;
+            let rows = stmt.query_map([], |row| Ok((
+                row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?
+            )))?;
+            for row in rows {
+                let (id, peer, json) = row?;
+                let packet: RatchetPacket = serde_json::from_str(&json)
+                    .context("cannot deserialize received v2 message")?;
+                packet.check()?;
+                if packet.message_id != id || packet.from != peer {
+                    bail!("inbox row identity disagrees with stored ciphertext metadata");
+                }
+                result.inbox_packets += 1;
+            }
+        }
+        {
+            let mut stmt = self.db.prepare("SELECT pickle_json FROM ratchet_accounts")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let _: AccountPickle = serde_json::from_str(&row?)
+                    .context("unreadable local Olm account pickle")?;
+                result.accounts += 1;
+            }
+        }
+        {
+            let mut stmt = self.db.prepare("SELECT pickle_json FROM ratchet_sessions")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let _ = session_from_json(&row?)
+                    .context("unreadable local Olm session pickle")?;
+                result.sessions += 1;
+            }
+        }
+        {
+            let mut stmt = self.db.prepare("SELECT bundle_json FROM ratchet_prekeys")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let _: SignedPrekeyBundle = serde_json::from_str(&row?)
+                    .context("unreadable cached public prekey bundle")?;
+                result.cached_prekeys += 1;
+            }
+        }
+        Ok(result)
+    }
+
     pub fn init_account(&mut self, identity: &Identity) -> Result<()> {
         let owner = identity.contact_card()?.id;
         self.db.execute(
@@ -226,29 +312,41 @@ impl RatchetStore {
         &mut self, pinned: &ContactCard, bundle: &SignedPrekeyBundle, now_ms: u64,
     ) -> Result<()> {
         bundle.verify(pinned, now_ms)?;
-        let old: Option<u64> = self.db.query_row(
-            "SELECT issued_at_ms FROM ratchet_prekeys WHERE peer_id=?1",
+        // MVP 1.6: reserve the SQLCipher writer BEFORE comparing the current
+        // signed prekey and replacing it. A read-then-write across separate
+        // transactions allowed two local import processes to race, causing a
+        // rollback to an older (but otherwise valid) peer prekey.
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prior: Option<String> = tx.query_row(
+            "SELECT bundle_json FROM ratchet_prekeys WHERE peer_id=?1",
             params![pinned.id], |r| r.get(0),
         ).optional()?;
-        if old.is_some_and(|issued| issued > bundle.issued_at_ms) {
-            bail!("refusing an older signed prekey bundle");
-        }
-        if old == Some(bundle.issued_at_ms) {
-            let prior: String = self.db.query_row(
-                "SELECT bundle_json FROM ratchet_prekeys WHERE peer_id=?1",
-                params![pinned.id], |r| r.get(0),
-            )?;
-            let previous: SignedPrekeyBundle = serde_json::from_str(&prior)?;
-            if previous.pinned_identity_signature != bundle.pinned_identity_signature {
-                bail!("different signed prekey advertised at same timestamp");
+        if let Some(json) = prior {
+            let previous: SignedPrekeyBundle = serde_json::from_str(&json)?;
+            if previous.issued_at_ms > bundle.issued_at_ms {
+                bail!("refusing an older signed prekey bundle");
+            }
+            if previous.issued_at_ms == bundle.issued_at_ms {
+                // Equal timestamp is idempotent ONLY for the very same signed
+                // bundle; even a signed replacement needs a newer issued_at_ms.
+                if previous.pinned_identity_signature != bundle.pinned_identity_signature
+                    || previous.olm_identity_public != bundle.olm_identity_public
+                    || previous.one_time_public != bundle.one_time_public
+                    || previous.expires_at_ms != bundle.expires_at_ms
+                {
+                    bail!("different signed prekey advertised at same timestamp");
+                }
+                tx.commit()?;
+                return Ok(());
             }
         }
-        self.db.execute(
+        tx.execute(
             "INSERT INTO ratchet_prekeys(peer_id,bundle_json,issued_at_ms) VALUES (?1,?2,?3)
              ON CONFLICT(peer_id) DO UPDATE SET bundle_json=excluded.bundle_json,
              issued_at_ms=excluded.issued_at_ms",
             params![pinned.id, serde_json::to_string(bundle)?, bundle.issued_at_ms],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -861,6 +959,85 @@ mod tests {
         assert!(!ciphertext_file.starts_with(b"SQLite format 3\0"));
         assert!(RatchetStore::open(dir.path(), &wrong).is_err());
         assert!(RatchetStore::open(dir.path(), &identity).is_ok());
+        Ok(())
+    }
+
+
+    #[test]
+    fn concurrent_import_never_rolls_back_a_newer_signed_prekey() -> Result<()> {
+        use std::sync::{Arc, Barrier};
+        let alice = Arc::new(Identity::generate());
+        let bob = Identity::generate();
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let (older, newer) = {
+            let mut sender = RatchetStore::open(bob_dir.path(), &bob)?;
+            sender.init_account(&bob)?;
+            (sender.create_prekey_bundle(&bob, 1_000)?,
+             sender.create_prekey_bundle(&bob, 2_000)?)
+        };
+        let card = bob.contact_card()?;
+        let start = Arc::new(Barrier::new(3));
+        let path_a = alice_dir.path().to_path_buf();
+        let path_b = path_a.clone();
+        let a1 = Arc::clone(&alice);
+        let a2 = Arc::clone(&alice);
+        let c1 = card.clone();
+        let c2 = card.clone();
+        let barrier1 = Arc::clone(&start);
+        let barrier2 = Arc::clone(&start);
+        let older_copy = older.clone();
+        let newer_copy = newer.clone();
+        let t1 = std::thread::spawn(move || -> Result<()> {
+            barrier1.wait();
+            let mut store = RatchetStore::open(&path_a, a1.as_ref())?;
+            // An older import may lose to a newer one and legitimately fail.
+            let _ = store.import_prekey(&c1, &older_copy, 2_001);
+            Ok(())
+        });
+        let t2 = std::thread::spawn(move || -> Result<()> {
+            barrier2.wait();
+            let mut store = RatchetStore::open(&path_b, a2.as_ref())?;
+            store.import_prekey(&c2, &newer_copy, 2_001)
+        });
+        start.wait();
+        t1.join().expect("older import thread panicked")?;
+        t2.join().expect("newer import thread panicked")?;
+        let mut store = RatchetStore::open(alice_dir.path(), alice.as_ref())?;
+        let latest = store.cached_prekey(&card, 2_002)?;
+        assert_eq!(latest.one_time_public, newer.one_time_public);
+        assert_eq!(latest.issued_at_ms, newer.issued_at_ms);
+        assert!(store.import_prekey(&card, &older, 2_003).is_err());
+        // Re-import of the exact same signed packet is safe and idempotent.
+        store.import_prekey(&card, &newer, 2_003)?;
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_detects_mismatched_outbox_metadata_without_leaking_plaintext() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let dir = tempdir()?;
+        let remote_dir = tempdir()?;
+        let mut store = RatchetStore::open(dir.path(), &alice)?;
+        store.init_account(&alice)?;
+        let bundle = {
+            let mut remote = RatchetStore::open(remote_dir.path(), &bob)?;
+            remote.init_account(&bob)?;
+            remote.create_prekey_bundle(&bob, 1_000)?
+        };
+        let packet = store.queue_outgoing(&alice, &bob.contact_card()?,
+            &bundle, "offline secret", 1_050)?;
+        let report = store.audit()?;
+        assert_eq!(report.outbox_packets, 1);
+        assert_eq!(report.accounts, 1);
+        assert_eq!(report.inbox_packets, 0);
+        // Local corruption: a mismatched row ID must never appear healthy.
+        store.db.execute(
+            "UPDATE ratchet_outbox SET peer_id='not-bob' WHERE message_id=?1",
+            params![packet.message_id],
+        )?;
+        assert!(store.audit().is_err());
         Ok(())
     }
 

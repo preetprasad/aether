@@ -1,3 +1,20 @@
+# Aether MVP 1.6 — Local integrity and atomic prekey import
+
+> **Source-only milestone:** The Rust workspace has **not** been compiled or run here. This is not a security-certified messenger. No central server stores messages, metadata, or keys.
+
+MVP 1.6 makes signed prekey imports atomic across competing local processes and adds a **fully offline** `aether-cli doctor --dir ./alice` command for checking the local SQLCipher database, ratchet outbox/inbox metadata, and session/account record readability. The CLI prints counts only and never message text or private keys. It cannot detect a consistent restored database snapshot. All existing 1.5 features are retained, with **no database migration required**.
+
+```bash
+cargo fmt --all --check
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+bash examples/mvp-1.6-doctor-smoke.sh
+```
+
+See [MVP 1.6 integrity design](docs/MVP_1_6_INTEGRITY.md) and [verification limitations](docs/VERIFICATION_1_6.md). Previous milestone history follows.
+
+---
+
 # Aether MVP 1.5 — Atomic direct-peer delivery coordination
 
 > **Experimental source milestone; Rust build remains UNVERIFIED here.** No central server, relay mailbox, hosted lock service, or central message storage. Do not use for sensitive communications.

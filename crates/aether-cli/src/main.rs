@@ -1,5 +1,5 @@
 use aether_core::{decrypt_message, encrypt_message};
-use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, flush_ratchet_for, LanConfig, Profile};
+use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, flush_ratchet_for, fetch_prekey_direct, LanConfig, Profile};
 use aether_discovery::{DEFAULT_DISCOVERY_PORT, GROUP};
 use aether_storage::PeerRoute;
 use aether_ratchet::{RatchetStore, SignedPrekeyBundle};
@@ -55,6 +55,14 @@ enum Command {
     PrekeyStatus { #[arg(long)] dir: PathBuf },
     /// Import a peer's signed prekey; its contact card must already be pinned.
     PrekeyImport { #[arg(long)] dir: PathBuf, #[arg(long)] file: PathBuf },
+    /// Fetch and validate a pinned peer's public prekey over authenticated
+    /// direct Noise TCP. Never contacts a hosted directory or key service.
+    PrekeyFetch {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] to: String,
+        /// Optional numeric direct TCP address; otherwise use local TCP routes.
+        #[arg(long)] peer: Option<String>,
+    },
     /// Explicit v2-only message. Read plaintext from stdin, queue ciphertext
     /// in local SQLCipher, optionally attempt immediate direct Noise TCP.
     SendRatchet {
@@ -285,6 +293,32 @@ async fn main() -> Result<()> {
             )?;
             println!("Imported signed prekey for previously pinned contact {}", pinned.id);
         }
+        Command::PrekeyFetch { dir, to, peer } => {
+            let profile = load_profile(&dir, password_file)?;
+            let pinned = profile.contact(&to)?;
+            let addresses: Vec<String> = match peer {
+                Some(address) => vec![address],
+                None => profile.store()?.routes_for(&to)?.into_iter()
+                    .filter(|r| r.scheme == "tcp").take(4)
+                    .map(|r| r.address).collect(),
+            };
+            if addresses.is_empty() {
+                bail!("no direct TCP route for pinned peer; add-route or supply --peer");
+            }
+            let mut failures = Vec::new();
+            let mut refreshed = None;
+            for address in addresses {
+                match fetch_prekey_direct(&profile, &pinned, &address).await {
+                    Ok(bundle) => { refreshed = Some(bundle); break; }
+                    Err(error) => failures.push(format!("{address}: {error:#}")),
+                }
+            }
+            let bundle = refreshed.ok_or_else(|| anyhow::anyhow!(
+                "all authenticated direct prekey fetches failed: {}", failures.join("; ")
+            ))?;
+            println!("Directly refreshed authenticated prekey for pinned peer {}", pinned.id);
+            println!("Signed prekey expires at {} Unix ms; persisted on this device only", bundle.expires_at_ms);
+        }
         Command::SendRatchet { dir, to, peer } => {
             let mut plaintext = String::new();
             std::io::stdin().take(2049).read_to_string(&mut plaintext)?;
@@ -323,7 +357,7 @@ async fn main() -> Result<()> {
             // access only device-local SQLCipher files. Do not print secrets.
             profile.store()?;
             let report = RatchetStore::open(&dir, profile.identity())?.audit()?;
-            println!("Aether 1.7 local diagnostics: PASS");
+            println!("Aether 1.8 local diagnostics: PASS");
             println!("SQLCipher: unlocked; SQLite quick_check: ok");
             println!("v2 outbox: {}, inbox: {}, accounts: {}, sessions: {}, cached prekeys: {}",
                 report.outbox_packets, report.inbox_packets, report.accounts,

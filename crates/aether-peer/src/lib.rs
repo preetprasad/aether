@@ -303,6 +303,23 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
                 let receipt = accept_envelope(profile, &envelope)?;
                 session.send(&PeerFrame::Receipt { receipt }).await?;
             }
+            PeerFrame::PrekeyRequest { version } => {
+                if version != aether_ratchet::RATCHET_VERSION {
+                    bail!("unsupported authenticated prekey request version");
+                }
+                // Only an already-pinned, Noise-authenticated peer can ask for
+                // our signed public bundle. This is NOT a public key server.
+                // The SQLCipher transaction completes before network I/O.
+                let bundle = {
+                    let mut store = RatchetStore::open(profile.dir(), profile.identity())?;
+                    store.init_account(profile.identity())?;
+                    store.export_prekey_bundle(profile.identity(), unix_time_ms()?, false)?.0
+                };
+                session.send(&PeerFrame::PrekeyResponse {
+                    version: aether_ratchet::RATCHET_VERSION,
+                    bundle_json: serde_json::to_string(&bundle)?,
+                }).await?;
+            }
             PeerFrame::RatchetMessage { packet_json, sender_bundle_json } => {
                 if packet_json.len() > MAX_RATCHET_PACKET_JSON || sender_bundle_json.len() > 4096 {
                     bail!("ratchet frame exceeded its length limit");
@@ -331,6 +348,40 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
         accepted += 1;
     }
     Ok(())
+}
+
+/// Refresh a pinned contact's signed public Olm prekey directly over a Noise
+/// authenticated TCP session. The endpoint must already be reachable via a
+/// manual, device-local or verified-discovery route. No hosted directory.
+/// Fail-closed on a wrong identity, unsupported protocol or malformed bundle.
+pub async fn fetch_prekey_direct(
+    profile: &Profile, pinned: &ContactCard, address: &str,
+) -> Result<SignedPrekeyBundle> {
+    // Require an explicitly pinned identity before doing any network I/O.
+    let expected = profile.contact(&pinned.id)?;
+    if expected != *pinned { bail!("prekey refresh contact not pinned on this device"); }
+    let address: SocketAddr = address.parse().context("prekey fetch requires a numeric direct TCP address")?;
+    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address)).await
+        .context("direct peer prekey TCP connection timed out")??;
+    let mut session = EncryptedSession::initiate(tcp, profile.identity(), pinned).await?;
+    session.send(&PeerFrame::PrekeyRequest {
+        version: aether_ratchet::RATCHET_VERSION,
+    }).await?;
+    let frame = session.recv().await?.context("peer closed before authenticated prekey response")?;
+    let bundle_json = match frame {
+        PeerFrame::PrekeyResponse { version, bundle_json }
+            if version == aether_ratchet::RATCHET_VERSION => bundle_json,
+        _ => bail!("peer did not return a matching authenticated prekey response"),
+    };
+    if bundle_json.len() > 4096 { bail!("peer prekey response too large"); }
+    let bundle: SignedPrekeyBundle = serde_json::from_str(&bundle_json)?;
+    let now = unix_time_ms()?;
+    bundle.verify(pinned, now)?;
+    // A newer legitimate prekey cannot be overwritten by a delayed response.
+    // Import itself uses one atomic device-local SQLCipher transaction.
+    RatchetStore::open(profile.dir(), profile.identity())?
+        .import_prekey(pinned, &bundle, now)?;
+    Ok(bundle)
 }
 
 /// Transmit exactly one stored Olm packet through authenticated direct TCP.
@@ -980,6 +1031,69 @@ mod tests {
     use aether_core::{encrypt_message, sign_receipt, verify_receipt};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn authenticated_direct_prekey_fetch_reuses_then_rotates_and_imports() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "example-test-passphrase")?;
+        let bob = Profile::init(bob_dir.path(), "example-test-passphrase")?;
+        let alice_card = alice.card()?;
+        let bob_card = bob.card()?;
+        alice.add_contact(&bob_card)?;
+        bob.add_contact(&alice_card)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = listener.local_addr()?.to_string();
+        let bob_listening = bob.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (tcp, _) = listener.accept().await?;
+                receive_connection(tcp, &bob_listening).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        let first = fetch_prekey_direct(&alice, &bob_card, &endpoint).await?;
+        let second = fetch_prekey_direct(&alice, &bob_card, &endpoint).await?;
+        assert_eq!(first.one_time_public, second.one_time_public);
+        let third = {
+            let mut store = RatchetStore::open(bob.dir(), bob.identity())?;
+            store.export_prekey_bundle(bob.identity(), unix_time_ms()?.saturating_add(1), true)?.0
+        };
+        assert_ne!(first.one_time_public, third.one_time_public);
+        let refreshed = fetch_prekey_direct(&alice, &bob_card, &endpoint).await?;
+        assert_eq!(third.one_time_public, refreshed.one_time_public);
+        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?
+            .cached_prekey(&bob_card, unix_time_ms()?)?.one_time_public,
+            refreshed.one_time_public);
+        assert!(RatchetStore::open(alice.dir(), alice.identity())?
+            .import_prekey(&bob_card, &first, unix_time_ms()?).is_err());
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn untrusted_direct_prekey_endpoint_cannot_supply_a_pinned_peers_key() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let adversary_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "example-test-passphrase")?;
+        let bob = Profile::init(bob_dir.path(), "example-test-passphrase")?;
+        let adversary = Profile::init(adversary_dir.path(), "example-test-passphrase")?;
+        let bob_card = bob.card()?;
+        alice.add_contact(&bob_card)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = listener.local_addr()?.to_string();
+        let actor = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await?;
+            let _ = receive_connection(tcp, &adversary).await;
+            Ok::<(), anyhow::Error>(())
+        });
+        assert!(fetch_prekey_direct(&alice, &bob_card, &endpoint).await.is_err());
+        assert!(RatchetStore::open(alice.dir(), alice.identity())?
+            .cached_prekey(&bob_card, unix_time_ms()?).is_err());
+        actor.await??;
+        Ok(())
+    }
 
     /// A user manually triggering `flush-ratchet` must not compete with the
     /// daemon for the same recipient. This is deterministic even without a

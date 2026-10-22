@@ -1,3 +1,22 @@
+# Aether MVP 1.8 — Authenticated direct prekey refresh and parallel Olm sessions
+
+> **Source-only release; Rust build and runtime integration not certified.** Aether does not host a key server, mailbox, relay, central account system, or central message storage. All message envelopes, contact state, ratchets, keys and retry schedules remain on participating devices.
+
+MVP 1.8 adds `prekey-fetch`: retrieve and verify a pinned contact's fresh public Olm prekey directly inside an authenticated Noise TCP session, with no manual JSON file transfer and no central key directory. It also preserves bounded parallel Olm sessions when both peers independently initiate ratchets at the same time, rather than overwriting active sender state.
+
+```bash
+cargo fmt --all
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+bash examples/mvp-1.8-direct-prekey-demo.sh
+```
+
+New CLI: `aether-cli prekey-fetch --dir ./alice --to <PINNED_PEER_ID> [--peer 192.168.1.40:7878]`. Both devices must already have exchanged and independently verified public contact cards. The recipient must be listening on a directly reachable address. The newer key is verified and saved only in the sender's local SQLCipher database. Do not use this prototype for sensitive information.
+
+Read [`docs/MVP_1_8_P2P_PREKEY_AND_SESSIONS.md`](docs/MVP_1_8_P2P_PREKEY_AND_SESSIONS.md) for the wire protocol, session limits, security caveats, upgrade steps and tests.
+
+---
+
 # Aether MVP 1.7 — Serverless prekey lifecycle
 
 > **Source milestone / unverified Rust build.** This is not a certified or production-secure messenger. **No central message storage, relay, mailbox or key server.** Stop older client processes and back up each device-local encrypted profile before upgrading.

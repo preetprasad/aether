@@ -30,5 +30,5 @@ cli prekey-status --dir "$ROOT/alice" | grep -q 'Retained one-time keys: 2 /'
 cargo test -p aether-ratchet prekey_export_is_idempotent_until_refresh_and_preserves_older_key
 cargo test -p aether-ratchet accepted_inbound_retires_advertisement_but_preserves_identity
 cargo test -p aether-ratchet concurrent_public_key_exports_reuse_one_local_key
-cargo test -p aether-ratchet simultaneous_initial_sessions_fail_without_overwriting_saved_ratchets
+cargo test -p aether-ratchet simultaneous_initial_sessions_preserve_both_outbound_chains
 printf 'Aether 1.7 device-local prekey lifecycle smoke completed.\n'

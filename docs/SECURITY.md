@@ -1,3 +1,9 @@
+## MVP 1.8 security boundary
+
+- Prekey refresh operates only inside pinned-identity Noise TCP connections. It never invokes a public/central key server.
+- Concurrent independent Olm sessions are retained in device-local SQLCipher with a maximum of eight sessions per peer, preventing overwrite of in-flight ratchet state. This is still an unaudited experimental design.
+- Full Rust build, runtime tests, adversarial fuzzing and external security review remain outstanding. Do not use for sensitive communications.
+
 ## MVP 1.2 ratchet experiment boundary
 
 The new `aether-ratchet` crate wraps `vodozemac` Olm with signed prekey bindings and transactional SQLCipher state. It is a **separate, unverified integration laboratory**. It does **not** transparently upgrade `aether-cli send`, the old v1 message envelope, or UDP. Forward-secret messaging is not yet available in the standard Aether CLI. Mixing ratchet v2 payloads into legacy v1 envelope fields is explicitly prohibited.

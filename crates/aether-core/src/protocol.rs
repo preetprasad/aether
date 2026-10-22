@@ -184,6 +184,10 @@ pub enum PeerFrame {
     /// Experimental v2 packet: only valid INSIDE a pinned-key Noise TCP session.
     RatchetMessage { packet_json: String, sender_bundle_json: String },
     RatchetReceipt { receipt: RatchetReceipt },
+    /// Contact-pinned public prekey refresh, ONLY inside a mutually authenticated
+    /// Noise IK session. Unauthenticated plaintext use is rejected by the listener.
+    PrekeyRequest { version: u8 },
+    PrekeyResponse { version: u8, bundle_json: String },
     DiscoveryChallenge { challenge: DiscoveryChallenge },
     DiscoveryProof { proof: DiscoveryProof },
 }

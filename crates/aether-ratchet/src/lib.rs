@@ -29,6 +29,10 @@ pub const PREKEY_REFRESH_WINDOW_MS: u64 = 60 * 60 * 1000;
 /// This bounds ordinary simultaneous sends but does not fence a process paused
 /// by the OS beyond the lease duration (receiver remains idempotent).
 pub const PEER_DELIVERY_LEASE_MS: u64 = 120_000;
+/// A bounded number of concurrent Olm sessions per contact prevents a malicious
+/// pinned peer exhausting device storage with new pre-key sessions. No sessions
+/// are pruned automatically: doing so could strand offline ciphertext.
+pub const MAX_SESSIONS_PER_PEER: usize = 8;
 
 /// Published directly between trusted contacts, never uploaded to a service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +167,10 @@ impl RatchetStore {
              CREATE TABLE IF NOT EXISTS ratchet_sessions (
                 owner_id TEXT NOT NULL, peer_id TEXT NOT NULL,
                 pickle_json TEXT NOT NULL, PRIMARY KEY(owner_id,peer_id));
+             CREATE TABLE IF NOT EXISTS ratchet_session_alternates (
+                owner_id TEXT NOT NULL, peer_id TEXT NOT NULL,
+                session_id TEXT NOT NULL, pickle_json TEXT NOT NULL,
+                PRIMARY KEY(owner_id,peer_id,session_id));
              CREATE TABLE IF NOT EXISTS ratchet_outbox (
                 message_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL,
                 packet_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
@@ -270,6 +278,23 @@ impl RatchetStore {
             for row in rows {
                 let _ = session_from_json(&row?)
                     .context("unreadable local Olm session pickle")?;
+                result.sessions += 1;
+            }
+        }
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT session_id,pickle_json FROM ratchet_session_alternates"
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (expected_id, pickle) = row?;
+                let session = session_from_json(&pickle)
+                    .context("unreadable alternate Olm session pickle")?;
+                if session.session_id() != expected_id {
+                    bail!("alternate Olm session id disagrees with persisted pickle");
+                }
                 result.sessions += 1;
             }
         }
@@ -529,42 +554,92 @@ impl RatchetStore {
             "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
             params![recipient_id, packet.from], |r| r.get(0),
         ).optional()?;
-        let (session, bytes) = if let Some(json) = existing {
+        // A peer can independently initiate another Olm session while this
+        // device has a locally queued outbound session. Never overwrite that
+        // session: its in-flight ciphertext must remain decryptable. Instead,
+        // try the primary and each bounded alternate; commit only the successful
+        // session advance. New, authenticated PreKey messages establish an
+        // additional session if all saved sessions fail to decrypt them.
+        let mut matched_primary = false;
+        let mut matched_alternate: Option<String> = None;
+        let mut decrypted: Option<(Session, Vec<u8>)> = None;
+        if let Some(ref json) = existing {
             sender_bundle.verify(pinned_sender, sender_bundle.issued_at_ms)?;
-            let mut session = session_from_json(&json)?;
-            let plaintext = match session.decrypt(&packet.olm_message) {
-                Ok(bytes) => bytes,
-                Err(error) if matches!(&packet.olm_message, OlmMessage::PreKey(_)) => {
-                    // A different fresh session with the same contact may have
-                    // been initialized simultaneously. Do NOT replace the
-                    // saved session: that would strand queued ciphertext.
-                    bail!("independent initial Olm session conflicts with existing peer session; manual recovery required: {error}")
+            let mut candidate = session_from_json(json)?;
+            if let Ok(bytes) = candidate.decrypt(&packet.olm_message) {
+                matched_primary = true;
+                decrypted = Some((candidate, bytes));
+            }
+        }
+        if decrypted.is_none() {
+            let mut stmt = tx.prepare(
+                "SELECT session_id,pickle_json FROM ratchet_session_alternates
+                 WHERE owner_id=?1 AND peer_id=?2 ORDER BY session_id LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![recipient_id, packet.from, MAX_SESSIONS_PER_PEER as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            for row in rows {
+                let (sid, json) = row?;
+                let mut candidate = session_from_json(&json)?;
+                if let Ok(bytes) = candidate.decrypt(&packet.olm_message) {
+                    matched_alternate = Some(sid);
+                    decrypted = Some((candidate, bytes));
+                    break;
                 }
-                Err(error) => return Err(error.into()),
-            };
-            (session, plaintext)
+            }
+        }
+        let (session, bytes) = if let Some(matched) = decrypted {
+            matched
         } else {
+            // No existing session could decrypt the packet. Only a signed
+            // pinned prekey, an unexpired advertisement, and a true pre-key
+            // message may create an independent inbound session.
             sender_bundle.verify(pinned_sender, now_ms)?;
-            let mut account = load_account(&tx, &recipient_id)?;
             let OlmMessage::PreKey(prekey) = &packet.olm_message else {
-                bail!("first packet must be an Olm pre-key message");
+                bail!("ratchet ciphertext did not match any existing session");
             };
+            let alternates: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM ratchet_session_alternates
+                 WHERE owner_id=?1 AND peer_id=?2",
+                params![recipient_id, packet.from], |r| r.get(0),
+            )?;
+            if alternates as usize + usize::from(existing.is_some()) >= MAX_SESSIONS_PER_PEER {
+                bail!("per-contact Olm session capacity exhausted; no state discarded");
+            }
+            let mut account = load_account(&tx, &recipient_id)?;
             let key_count_before = account.stored_one_time_key_count();
             let result = account.create_inbound_session(
                 SessionConfig::version_1(), sender_bundle.identity_key()?, prekey)?;
-            // vodozemac consumes the matching local one-time private key.
-            // Conservatively retire the current advertisement when any one-time
-            // key is consumed. We cannot know whether it was an older bundle.
-            // Retain remaining published private keys for delayed messages.
             if account.stored_one_time_key_count() < key_count_before {
-                tx.execute("UPDATE ratchet_local_prekey_state SET likely_consumed=1
-                            WHERE owner_id=?1", params![recipient_id])?;
+                tx.execute(
+                    "UPDATE ratchet_local_prekey_state SET likely_consumed=1 WHERE owner_id=?1",
+                    params![recipient_id],
+                )?;
             }
             save_account(&tx, &recipient_id, &account)?;
+            if existing.is_some() {
+                matched_alternate = Some(result.session.session_id());
+            } else {
+                matched_primary = true;
+            }
             (result.session, result.plaintext)
         };
         let text = packet.authenticate_inner(&bytes)?;
-        save_session(&tx, &recipient_id, &packet.from, &session)?;
+        if matched_primary {
+            save_session(&tx, &recipient_id, &packet.from, &session)?;
+        } else if let Some(sid) = matched_alternate {
+            tx.execute(
+                "INSERT INTO ratchet_session_alternates(owner_id,peer_id,session_id,pickle_json)
+                 VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(owner_id,peer_id,session_id) DO UPDATE SET
+                    pickle_json=excluded.pickle_json",
+                params![recipient_id, packet.from, sid, serde_json::to_string(&session.pickle())?],
+            )?;
+        } else {
+            bail!("internal error: decrypted message without recorded Olm session");
+        }
         tx.execute(
             "INSERT INTO ratchet_inbox(message_id,peer_id,packet_json,plaintext) VALUES (?1,?2,?3,?4)",
             params![packet.message_id, packet.from, serialized, text],
@@ -1244,7 +1319,43 @@ mod tests {
     }
 
     #[test]
-    fn simultaneous_initial_sessions_fail_without_overwriting_saved_ratchets() -> Result<()> {
+    fn v18_upgrade_keeps_existing_outbox_bytes_and_primary_session() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let da = tempdir()?;
+        let db = tempdir()?;
+        let recipient_bundle = {
+            let mut remote = RatchetStore::open(db.path(), &bob)?;
+            remote.init_account(&bob)?;
+            remote.create_prekey_bundle(&bob, 1_000)?
+        };
+        let first = {
+            let mut old = RatchetStore::open(da.path(), &alice)?;
+            old.init_account(&alice)?;
+            old.queue_outgoing(&alice, &bob.contact_card()?, &recipient_bundle,
+                "offline ciphertext must not be re-encrypted", 1_100)?
+        };
+        let packet_json = serde_json::to_string(&first)?;
+        let stored_session: String = RatchetStore::open(da.path(), &alice)?.db.query_row(
+            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+            params![alice.contact_card()?.id, bob.contact_card()?.id], |r| r.get(0),
+        )?;
+        let reopened = RatchetStore::open(da.path(), &alice)?;
+        assert_eq!(serde_json::to_string(&reopened.queued_packet(&first.message_id)?)?, packet_json);
+        let retained: String = reopened.db.query_row(
+            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+            params![alice.contact_card()?.id, bob.contact_card()?.id], |r| r.get(0),
+        )?;
+        assert_eq!(stored_session, retained);
+        let count: i64 = reopened.db.query_row(
+            "SELECT COUNT(*) FROM ratchet_session_alternates", [], |r| r.get(0),
+        )?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_initial_sessions_preserve_both_outbound_chains() -> Result<()> {
         let alice = Identity::generate();
         let bob = Identity::generate();
         let da = tempdir()?;
@@ -1255,26 +1366,42 @@ mod tests {
         b.init_account(&bob)?;
         let alice_bundle = a.create_prekey_bundle(&alice, 1_000)?;
         let bob_bundle = b.create_prekey_bundle(&bob, 1_000)?;
-        let from_a = a.queue_outgoing(&alice, &bob.contact_card()?, &bob_bundle, "one", 1_100)?;
-        let from_b = b.queue_outgoing(&bob, &alice.contact_card()?, &alice_bundle, "two", 1_100)?;
+        let first_a = a.queue_outgoing(&alice, &bob.contact_card()?, &bob_bundle, "one", 1_100)?;
+        let first_b = b.queue_outgoing(&bob, &alice.contact_card()?, &alice_bundle, "two", 1_100)?;
         let saved_a: String = a.db.query_row(
             "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
             params![alice.contact_card()?.id,bob.contact_card()?.id], |r| r.get(0))?;
         let saved_b: String = b.db.query_row(
             "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
             params![bob.contact_card()?.id,alice.contact_card()?.id], |r| r.get(0))?;
-        assert!(a.accept_incoming(&alice, &bob.contact_card()?, &bob_bundle, &from_b, 1_200).is_err());
-        assert!(b.accept_incoming(&bob, &alice.contact_card()?, &alice_bundle, &from_a, 1_200).is_err());
-        assert_eq!(a.inbox_count()?, 0);
-        assert_eq!(b.inbox_count()?, 0);
-        let after_a: String = a.db.query_row(
-            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
-            params![alice.contact_card()?.id,bob.contact_card()?.id], |r| r.get(0))?;
-        let after_b: String = b.db.query_row(
-            "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
-            params![bob.contact_card()?.id,alice.contact_card()?.id], |r| r.get(0))?;
-        assert_eq!(saved_a, after_a);
-        assert_eq!(saved_b, after_b);
+        // Each device receives an independent PreKey session while keeping its
+        // own already-used outbound chain intact.
+        assert_eq!(a.accept_incoming(&alice, &bob.contact_card()?, &bob_bundle, &first_b, 1_200)?.0, "two");
+        assert_eq!(b.accept_incoming(&bob, &alice.contact_card()?, &alice_bundle, &first_a, 1_200)?.0, "one");
+        assert_eq!(a.inbox_count()?, 1);
+        assert_eq!(b.inbox_count()?, 1);
+        for (owner, peer, store, before) in [
+            (&alice, &bob, &a, &saved_a), (&bob, &alice, &b, &saved_b)
+        ] {
+            let retained: String = store.db.query_row(
+                "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
+                params![owner.contact_card()?.id,peer.contact_card()?.id], |r| r.get(0))?;
+            assert_eq!(&retained, before);
+            let n: i64 = store.db.query_row(
+                "SELECT COUNT(*) FROM ratchet_session_alternates WHERE owner_id=?1 AND peer_id=?2",
+                params![owner.contact_card()?.id,peer.contact_card()?.id], |r| r.get(0))?;
+            assert_eq!(n, 1);
+        }
+        // Ratchet advances on each original outbound chain are still usable.
+        let second_a = a.queue_outgoing(&alice, &bob.contact_card()?, &bob_bundle, "three", 1_300)?;
+        let second_b = b.queue_outgoing(&bob, &alice.contact_card()?, &alice_bundle, "four", 1_300)?;
+        assert_eq!(b.accept_incoming(&bob, &alice.contact_card()?, &alice_bundle, &second_a, 1_400)?.0, "three");
+        assert_eq!(a.accept_incoming(&alice, &bob.contact_card()?, &bob_bundle, &second_b, 1_400)?.0, "four");
+        assert_eq!(a.inbox_count()?, 2);
+        assert_eq!(b.inbox_count()?, 2);
+        // Deduplication must not re-run a session decrypt.
+        assert!(!a.accept_incoming(&alice, &bob.contact_card()?, &bob_bundle, &first_b, 1_500)?.1);
+        assert_eq!(a.inbox_count()?, 2);
         Ok(())
     }
 

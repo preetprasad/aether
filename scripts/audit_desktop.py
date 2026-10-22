@@ -32,9 +32,14 @@ assert 'connections.abort_all()' in peer
 assert 'watch::Receiver<bool>' in peer
 assert '127.0.0.1:7878' in (root/'apps/desktop/web/index.html').read_text()
 ratchet=(root/'crates/aether-ratchet/src/lib.rs').read_text()
-assert 'recent_inbox_messages(50)' in bridge
-assert 'recent_outbox_status(50)' in bridge
-assert 'ORDER BY rowid DESC LIMIT ?1' in ratchet
+assert 'recent_inbox_timeline(50)' in bridge
+assert 'recent_outbox_timeline(50)' in bridge
+assert 'get_peer_route_status' in bridge
+assert 'reachability: "not_checked"' in bridge
+assert 'packetTime' in js and 'loadPeerRoute' in js
+assert 'routeSequence' in js and 'sort(' in js
+assert 'ORDER BY rowid DESC LIMIT ?1' in ratchet and 'recent_inbox_timeline' in ratchet
+assert 'packet.message_id != message_id' in ratchet and 'packet.from != peer_id' in ratchet
 # Test bounded query against vanilla SQLite for SQL semantics only.
 with tempfile.TemporaryDirectory() as d:
     db=sqlite3.connect(str(Path(d)/'fixture.db'))
@@ -46,4 +51,4 @@ with tempfile.TemporaryDirectory() as d:
     out=db.execute('SELECT message_id,peer_id,status FROM ratchet_outbox ORDER BY rowid DESC LIMIT ?1',(50,)).fetchall()
     inc=db.execute('SELECT message_id,peer_id,plaintext FROM ratchet_inbox ORDER BY rowid DESC LIMIT ?1',(50,)).fetchall()
     assert len(out)==len(inc)==50 and out[0][0]=='119' and inc[-1][0]=='70'
-print('PASS: Aether 2.5 static Tauri bridge/privacy checks and SQLite query semantics (not a native build)')
+print('PASS: Aether 2.6 static Tauri bridge/privacy checks and SQLite query semantics (not a native build)')

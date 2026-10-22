@@ -931,6 +931,60 @@ impl RatchetStore {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
+    /// MVP 2.6: bounded, authenticated packet timestamps for a single desktop
+    /// conversation timeline. The time belongs to the SENDER, not a trusted
+    /// receipt or server clock. No new plaintext or timestamps are persisted.
+    pub fn recent_inbox_timeline(&self, requested_limit: u32) -> Result<Vec<(String, String, String, u64)>> {
+        let bounded = requested_limit.clamp(1, 100);
+        let mut stmt = self.db.prepare(
+            "SELECT message_id,peer_id,plaintext,packet_json FROM ratchet_inbox \
+             ORDER BY rowid DESC LIMIT ?1"
+        )?;
+        let rows = stmt.query_map(params![bounded], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        })?;
+        let mut timeline = Vec::new();
+        for row in rows {
+            let (message_id, peer_id, plaintext, json) = row?;
+            if json.len() > MAX_RATCHET_PACKET_JSON { bail!("oversized stored packet"); }
+            let packet: RatchetPacket = serde_json::from_str(&json)?;
+            packet.check()?;
+            if packet.message_id != message_id || packet.from != peer_id {
+                bail!("stored inbox packet metadata disagrees with row");
+            }
+            timeline.push((message_id, peer_id, plaintext, packet.sent_at_ms));
+        }
+        Ok(timeline)
+    }
+
+    /// Outgoing previews never decrypt the sent text. The stored ciphertext
+    /// header contains the original send timestamp; retry does not change it.
+    pub fn recent_outbox_timeline(&self, requested_limit: u32) -> Result<Vec<(String, String, String, u64)>> {
+        let bounded = requested_limit.clamp(1, 100);
+        let mut stmt = self.db.prepare(
+            "SELECT message_id,peer_id,status,packet_json FROM ratchet_outbox \
+             ORDER BY rowid DESC LIMIT ?1"
+        )?;
+        let rows = stmt.query_map(params![bounded], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        })?;
+        let mut timeline = Vec::new();
+        for row in rows {
+            let (message_id, peer_id, status, json) = row?;
+            if json.len() > MAX_RATCHET_PACKET_JSON { bail!("oversized stored packet"); }
+            let packet: RatchetPacket = serde_json::from_str(&json)?;
+            packet.check()?;
+            if packet.message_id != message_id || packet.to != peer_id {
+                bail!("stored outbox packet metadata disagrees with row");
+            }
+            if status != "queued" && status != "delivered" { bail!("invalid stored delivery status"); }
+            timeline.push((message_id, peer_id, status, packet.sent_at_ms));
+        }
+        Ok(timeline)
+    }
+
     pub fn counts(&self) -> Result<(i64, i64, i64)> {
         let queued = self.db.query_row(
             "SELECT COUNT(*) FROM ratchet_outbox WHERE status='queued'", [], |r| r.get(0))?;
@@ -1576,6 +1630,38 @@ mod tests {
             params![packet.message_id],
         )?;
         assert!(store.audit().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_timeline_exposes_packet_time_but_not_outgoing_plaintext() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let da = tempdir()?;
+        let db = tempdir()?;
+        let mut sender = RatchetStore::open(da.path(), &alice)?;
+        let mut receiver = RatchetStore::open(db.path(), &bob)?;
+        sender.init_account(&alice)?;
+        receiver.init_account(&bob)?;
+        let bundle = receiver.create_prekey_bundle(&bob, 1_000)?;
+        let packet = sender.queue_outgoing(&alice, &bob.contact_card()?, &bundle,
+            "secret body", 1_234)?;
+        let outgoing = sender.recent_outbox_timeline(50)?;
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].0, packet.message_id);
+        assert_eq!(outgoing[0].1, bob.contact_card()?.id);
+        assert_eq!(outgoing[0].2, "queued");
+        assert_eq!(outgoing[0].3, 1_234);
+        receiver.accept_incoming(&bob, &alice.contact_card()?, &bundle, &packet, 1_300)?;
+        let incoming = receiver.recent_inbox_timeline(50)?;
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].1, alice.contact_card()?.id);
+        assert_eq!(incoming[0].2, "secret body");
+        assert_eq!(incoming[0].3, 1_234);
+        // Corrupted row metadata must fail closed rather than mix conversations.
+        receiver.db.execute("UPDATE ratchet_inbox SET peer_id='incorrect' WHERE message_id=?1",
+            params![packet.message_id])?;
+        assert!(receiver.recent_inbox_timeline(50).is_err());
         Ok(())
     }
 

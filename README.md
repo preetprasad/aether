@@ -1,3 +1,44 @@
+# Aether MVP 2.6 — Local Conversation Timeline and Peer Route Clarity
+
+**Release classification: source milestone, not a verified native binary.** This version builds on the complete MVP 2.5 Rust/Tauri repository. The architecture continues to require **zero centralized message or key storage**. Messages, queues, contacts, and cryptographic state reside exclusively on participating devices. The configured network routes are direct TCP connections, not hosted relay mailboxes.
+
+## What's new in 2.6
+
+- **One chronological desktop conversation view.** Rust reads the bounded, already-encrypted device-local ratchet inbox/outbox and exposes original `sent_at_ms` for the most recent 50 entries **per direction**. The GUI merges incoming and outgoing records and displays them in message-time order, with a stable ID tie-breaker. The timestamp is supplied by the sender; it is **not** proof of receipt time or a trusted clock.
+- **Trusted contacts sorted by recent local activity.** The UI shows how many of the *recently returned* outgoing messages are still queued, without trying to estimate network delivery progress or claiming complete historical counts per peer.
+- **Honest peer status.** A new Rust `get_peer_route_status` command reads only device-local TCP route configuration for an independently pinned contact. The desktop distinguishes a configured address from an actually reachable or authenticated peer. The background P2P listener's running state is also explicitly only a local status.
+- **Delivery clarity.** Outgoing records show `queued · on this device` or `delivered · signed receipt`; the UI deliberately does not decrypt historical outgoing ciphertext as a preview.
+- **Lock-time privacy tests.** Late inbox reads and late peer-route checks cannot re-populate the UI after locking. Incoming plaintext is always rendered via `textContent` rather than HTML.
+
+**Not included:** no central server, relay, analytics, key directory, messaging daemon outside the participating devices, new cryptography, network probe, NAT traversal, or schema migration. The 2.5 CLI and direct Noise TCP engine remain in the workspace unchanged except for the version bump and new bounded read helpers.
+
+## Check the source and desktop interface
+
+```bash
+cd aether-mvp-2.6
+python3 scripts/audit_source.py
+python3 scripts/audit_desktop.py
+node --check apps/desktop/web/app.js
+node scripts/test_desktop_ui.cjs
+node --test apps/desktop-preview/tests/*.test.mjs
+```
+
+## Native build / two-device validation (requires a working Rust toolchain)
+
+```bash
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+cd apps/desktop
+cargo tauri dev
+```
+
+Create device-local profiles and exchange signed public contact cards with independently verified fingerprints, as described in the earlier 2.5 steps below. Select a trusted contact in the desktop app to see its recent conversation and locally saved TCP endpoint. Running a local listener is **not** proof that the other device is online. Native Tauri and crypto integration **have not run here**: `cargo`/`rustc` are absent from this environment. Do not use Aether for sensitive communication without independently validating the build and security design.
+
+For the exact test record, see [MVP 2.6 verification](docs/VERIFICATION_2_6.md) and [timeline architecture](docs/MVP_2_6_CONVERSATION.md).
+
+---
+
 # Aether MVP 2.5 — Embedded Desktop P2P Engine (source milestone)
 
 **Architecture remains:** direct device-to-device Noise IK TCP, pinned contacts, Olm ratcheted envelopes, device-local SQLCipher/vault and **zero central servers or central message storage**. The desktop now controls incoming peer connections and v2 outgoing retries, so users do **not** need a separate CLI `listen` or `run` process.

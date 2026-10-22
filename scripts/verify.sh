@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MVP 2.5 reproducible real Rust gate (macOS/Linux/Windows Bash).
+# MVP 2.6 reproducible real Rust gate (macOS/Linux/Windows Bash).
 # Unlike scripts/audit_source.py, this requires Cargo and actually executes tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."

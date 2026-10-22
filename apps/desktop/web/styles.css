@@ -79,3 +79,9 @@ textarea { margin:8px 0; }
 @media (max-width:620px) { main {padding:20px 12px;} .stats {grid-template-columns:1fr;} .window {grid-template-columns:1fr;} .sidebar {display:none;} }
 
 .engine-state { padding: 10px 12px; background: rgba(76, 175, 141, .09); border: 1px solid rgba(76, 175, 141, .2); border-radius: 8px; font-size: .87rem; overflow-wrap: anywhere; }
+
+/* MVP 2.6: keep route and queued-state information readable without implying
+   that a configured address is a verified live connection. */
+#peer-route-state { color: #c4d5e3; overflow-wrap: anywhere; }
+.message.outgoing .message-author { color: #b4cbdb; }
+.message small { overflow-wrap: anywhere; display: block; line-height: 1.5; }

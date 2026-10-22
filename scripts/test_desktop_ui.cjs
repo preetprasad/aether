@@ -19,22 +19,31 @@ class Element {
   const ids=new Map();
   const get=id=>{ if(!ids.has(id)) ids.set(id,new Element(id)); return ids.get(id); };
   const document={getElementById:get, createElement:tag=>new Element(tag)};
-  const peer='b'.repeat(64), calls=[];
-  let imported=false, queued=false, delivered=false, running=false;
+  const peer='b'.repeat(64), other='c'.repeat(64), calls=[];
+  const savedRoutes=new Map();
+  let imported=false, queued=false, delivered=false, running=false, extraIncoming=false;
   let pollCallback;
   let delayedInbox;
   let resolveDelayedInbox;
+  let delayedRoute;
+  let resolveDelayedRoute;
   const overview=()=>({schema:'aether.desktop.overview.v1',identity_fingerprint:'a'.repeat(64),queued:queued&&!delivered?1:0,delivered:delivered?1:0,received:1,sqlcipher_checked:true});
   const invoke=async (command, args) => {
     calls.push([command,args]);
     switch(command) {
       case 'unlock_profile': return overview();
       case 'get_overview': return overview();
-      case 'get_contacts': return imported?[{fingerprint:peer}]:[{fingerprint:peer}];
-      case 'get_recent_inbox': return delayedInbox || [{sender_id:peer,message_id:'m1',plaintext:'<img src=x onerror=alert(1)>'}];
-      case 'get_recent_outbox': return queued?[{recipient_id:peer,message_id:'m2',status:delivered?'delivered':'queued'}]:[];
+      case 'get_contacts': return [{fingerprint:peer},{fingerprint:other}];
+      case 'get_recent_inbox': return delayedInbox || [
+        ...(extraIncoming ? [{sender_id:peer,message_id:'m3',plaintext:'Arrived later',sent_at_ms:4000}]:[]),
+        {sender_id:peer,message_id:'m1',plaintext:'<img src=x onerror=alert(1)>',sent_at_ms:1000},
+        {sender_id:other,message_id:'m-other',plaintext:'Other device',sent_at_ms:2000}];
+      case 'get_recent_outbox': return queued?[{recipient_id:peer,message_id:'m2',status:delivered?'delivered':'queued',sent_at_ms:3000}]:[];
       case 'import_contact': imported=true; return null;
-      case 'set_direct_route': return null;
+      case 'set_direct_route': savedRoutes.set(args.recipientId,args.address); return null;
+      case 'get_peer_route_status': return delayedRoute || {schema:'aether.desktop.peer-route.v1',
+        configured:savedRoutes.has(args.recipientId),address:savedRoutes.get(args.recipientId)||null,
+        reachability:'not_checked'};
       case 'queue_ratchet_message': queued=true; return {message_id:'m2',status:'queued'};
       case 'deliver_ratchet_now': delivered=true; return {delivered:1,remaining_total:0};
       case 'lock_profile': running=false; return null;
@@ -52,6 +61,7 @@ class Element {
   assert.equal(get('secret').value,'','passphrase input should clear immediately');
   assert.equal(get('fingerprint').textContent, 'a'.repeat(64));
   assert.equal(get('p2p-state').textContent.includes('Stopped'),true);
+  assert.equal(get('contact-list').children[0].children[1].textContent,other,'contacts sort by local message time');
   get('p2p-bind').value='127.0.0.1:7878'; get('p2p-poll').value='1000';
   await get('p2p-form').listeners.submit({preventDefault(){}});
   assert.ok(calls.some(([name])=>name==='start_p2p'));
@@ -63,6 +73,8 @@ class Element {
   assert.equal(get('stop-p2p').disabled,true);
   get('peer-select').value=peer;
   get('peer-select').listeners.change();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(get('peer-route-state').textContent.includes('No direct TCP route'),true);
   const msg=get('conversation').children[0];
   assert.equal(msg.children[1].textContent,'<img src=x onerror=alert(1)>');
   assert.equal(msg.children[1].children.length,0,'plaintext must not parse as HTML');
@@ -78,6 +90,7 @@ class Element {
   get('peer-address').value='127.0.0.1:7878';
   await get('route-form').listeners.submit({preventDefault(){}});
   assert.ok(calls.some(([name,args])=>name==='set_direct_route'&&args.address==='127.0.0.1:7878'));
+  assert.equal(get('peer-route-state').textContent.includes('reachability not checked'),true);
   get('compose').value='🙂'.repeat(513); // 2052 UTF-8 bytes
   const beforeLarge=calls.length;
   await get('send-form').listeners.submit({preventDefault(){}});
@@ -87,27 +100,41 @@ class Element {
   assert.equal(get('compose').value,'','message composer clears after successful queue');
   assert.ok(calls.some(([name,args])=>name==='queue_ratchet_message'&&args.recipientId===peer));
   assert.equal(get('conversation').children.at(-1).children[1].textContent,'Encrypted outgoing message');
+  assert.equal(get('conversation').children[0].children[1].textContent,'<img src=x onerror=alert(1)>', 'timeline interleaves by packet time');
+  assert.equal(get('contact-list').children[0].children[1].textContent,peer,'recent send reorders contacts');
+  assert.ok(get('contact-list').children[0].children[2].textContent.includes('recently queued'));
+  assert.ok(get('conversation').children.at(-1).children[0].textContent.includes('queued · on this device'));
   // The on-device retry daemon can change delivery status without a manual
   // `Deliver now` invocation. The next local IPC poll must display it.
   assert.equal(calls.filter(([name])=>name==='deliver_ratchet_now').length,0);
-  delivered=true;
+  delivered=true; extraIncoming=true;
   pollCallback();
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(get('delivered').textContent,'1');
-  assert.equal(get('conversation').children.at(-1).children[0].textContent,'SENT · delivered');
+  assert.equal(get('conversation').children.length,3);
+  assert.equal(get('conversation').children[0].children[2].textContent.includes('m1'),true);
+  assert.equal(get('conversation').children[1].children[2].textContent.includes('m2'),true);
+  assert.equal(get('conversation').children[2].children[2].textContent.includes('m3'),true);
+  assert.equal(get('conversation').children[1].children[0].textContent,'SENT · delivered · signed receipt');
 
   // Simulate a slow local database query that resolves AFTER lock. Epoch
   // invalidation must prevent its returned plaintext from repainting the DOM.
   delayedInbox=new Promise(resolve=>{resolveDelayedInbox=resolve;});
+  delayedRoute=new Promise(resolve=>{resolveDelayedRoute=resolve;});
+  get('peer-select').listeners.change();
   pollCallback();
   await new Promise(resolve=>setImmediate(resolve));
   await get('lock').listeners.click();
   resolveDelayedInbox([{sender_id:peer,message_id:'m3',plaintext:'SHOULD NEVER REAPPEAR'}]);
+  resolveDelayedRoute({schema:'aether.desktop.peer-route.v1', configured:true,
+    address:'192.0.2.5:1234',reachability:'not_checked'});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(get('conversation').children.length,0,'plaintext must be removed from DOM on lock');
   assert.equal(get('contact-list').children.length,0,'contact data must be removed from DOM on lock');
   assert.equal(get('fingerprint').textContent,'');
+  assert.equal(get('peer-route-state').textContent,'Unlock and select a trusted contact.',
+    'late route result must never reveal old peer address after lock');
   assert.equal(calls.at(-1)[0],'lock_profile');
   assert.equal(get('conversation').children.length,0,'late local reads must never repaint on lock');
-  console.log('PASS: Aether 2.5 P2P start/stop, verified contacts, UTF-8 bounds, automatic delivery refresh, stale-read suppression, lock clearing');
+  console.log('PASS: Aether 2.6 recent-message ordering, queued/delivered status, local route indication, P2P controls, safe rendering and lock race protection');
 })().catch(e=>{console.error(e);process.exit(1)});

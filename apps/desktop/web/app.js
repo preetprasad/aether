@@ -8,6 +8,7 @@ const api = () => {
 };
 let viewEpoch = 0;
 let loadSequence = 0;
+let routeSequence = 0;
 let serviceRunning = false;
 let contacts = [], inbox = [], outbox = [];
 const selectedPeer = () => $("peer-select").value;
@@ -33,8 +34,9 @@ const busy = async (control, fn) => {
 };
 const empty = (text) => { const p = document.createElement("p"); p.className = "empty"; p.textContent = text; return p; };
 const showLocked = () => {
-  viewEpoch++; loadSequence++; serviceRunning = false;
+  viewEpoch++; loadSequence++; routeSequence++; serviceRunning = false;
   $("p2p-state").textContent = "Stopped · local keys are locked";
+  $("peer-route-state").textContent = "Unlock and select a trusted contact.";
   $("start-p2p").disabled = true;
   $("stop-p2p").disabled = true;
   contacts = []; inbox = []; outbox = [];
@@ -58,16 +60,42 @@ const renderOverview = (data) => {
   $("unlocked-panel").classList.remove("hidden");
   $("lock").classList.remove("hidden");
 };
+// The backend returns at most 50 recent entries per direction. This is a
+// recent-message view, NOT a complete searchable conversation history.
+const packetTime = item => {
+  const time = Number(item.sent_at_ms);
+  return Number.isSafeInteger(time) && time >= 0 && time <= 8640000000000000 ? time : 0;
+};
+const activityFor = id => {
+  const activity = [
+    ...inbox.filter(m => m.sender_id === id),
+    ...outbox.filter(m => m.recipient_id === id),
+  ];
+  return {
+    latest: activity.reduce((t, m) => Math.max(t, packetTime(m)), 0),
+    pending: outbox.filter(m => m.recipient_id === id && m.status === "queued").length,
+  };
+};
 const renderContacts = () => {
   const list = $("contact-list"); list.replaceChildren();
   const select = $("peer-select"); const wasSelected = select.value; select.replaceChildren();
   const option = document.createElement("option"); option.value=""; option.textContent="Select a verified contact"; select.append(option);
   if (!contacts.length) list.append(empty("No trusted contacts yet."));
-  for (const c of contacts) {
+  // Sort only by LOCAL message activity; never contact an external service.
+  // A sender can choose a misleading timestamp, so this is not proof of age.
+  const ordered = [...contacts].sort((a, b) => {
+    const diff = activityFor(b.fingerprint).latest - activityFor(a.fingerprint).latest;
+    return diff || a.fingerprint.localeCompare(b.fingerprint);
+  });
+  for (const c of ordered) {
+    const activity = activityFor(c.fingerprint);
     const entry = document.createElement("div"); entry.className="contact-row";
     const title = document.createElement("strong"); title.textContent=shortId(c.fingerprint);
     const id = document.createElement("code"); id.textContent=c.fingerprint;
-    const label = document.createElement("small"); label.textContent="Pinned device identity";
+    const label = document.createElement("small");
+    label.textContent = activity.pending > 0
+      ? `${activity.pending} recently queued · Pinned identity`
+      : activity.latest > 0 ? "Recent local activity · Pinned identity" : "Pinned identity · No recent messages";
     entry.append(title,id,label); list.append(entry);
     const opt = document.createElement("option"); opt.value=c.fingerprint; opt.textContent=shortId(c.fingerprint); select.append(opt);
   }
@@ -76,22 +104,46 @@ const renderContacts = () => {
 const renderConversation = () => {
   const peer = selectedPeer(); const dest = $("conversation"); dest.replaceChildren();
   if (!peer) { dest.append(empty("Select a trusted contact to view their local messages.")); return; }
-  // Incoming records contain locally decrypted plaintext; outgoing records
-  // deliberately expose only ciphertext status, not a second plaintext copy.
   const items = [
     ...inbox.filter(x => x.sender_id === peer).map(x => ({...x, direction:"incoming"})),
     ...outbox.filter(x => x.recipient_id === peer).map(x => ({...x, direction:"outgoing"})),
-  ];
-  if (!items.length) { dest.append(empty("No ratcheted messages with this contact.")); return; }
+  ].sort((a,b) => packetTime(a) - packetTime(b)
+    || a.message_id.localeCompare(b.message_id)
+    || a.direction.localeCompare(b.direction));
+  if (!items.length) { dest.append(empty("No recent ratcheted messages with this contact.")); return; }
   for (const item of items) {
     const card = document.createElement("article"); card.className=`message ${item.direction}`;
     const author = document.createElement("div"); author.className="message-author";
-    author.textContent = item.direction === "incoming" ? "RECEIVED" : `SENT · ${item.status}`;
+    const state = item.status === "delivered" ? "delivered · signed receipt"
+      : "queued · on this device";
+    author.textContent = item.direction === "incoming" ? "RECEIVED" : `SENT · ${state}`;
     const body = document.createElement("p");
     body.textContent = item.direction === "incoming" ? item.plaintext : "Encrypted outgoing message";
-    const meta = document.createElement("small"); meta.textContent = item.message_id;
+    const meta = document.createElement("small");
+    const time = packetTime(item);
+    const displayedTime = time ? new Date(time).toLocaleString() : "time unavailable";
+    meta.textContent = `${displayedTime} · ${item.message_id}`;
     card.append(author,body,meta); dest.append(card);
   }
+};
+const renderPeerRoute = status => {
+  if (status?.schema !== "aether.desktop.peer-route.v1" || status?.reachability !== "not_checked") {
+    throw new Error("Unsupported local route status");
+  }
+  $("peer-route-state").textContent = status.configured
+    ? `Direct TCP route saved: ${status.address} · reachability not checked`
+    : "No direct TCP route saved for this contact.";
+};
+const loadPeerRoute = async () => {
+  const peer = selectedPeer(), epoch = viewEpoch, sequence = ++routeSequence;
+  if (!peer || !contacts.some(c => c.fingerprint === peer)) {
+    $("peer-route-state").textContent = "Select a trusted contact to inspect its local route.";
+    return;
+  }
+  $("peer-route-state").textContent = "Reading local route configuration…";
+  const status = await api()("get_peer_route_status", { recipientId: peer });
+  if (epoch !== viewEpoch || sequence !== routeSequence || peer !== selectedPeer()) return;
+  renderPeerRoute(status);
 };
 const renderP2pStatus = (status) => {
   const running = !!status?.running;
@@ -112,6 +164,7 @@ const loadLocalData = async () => {
   renderOverview(overview);
   contacts=newContacts; inbox=newInbox; outbox=newOutbox;
   renderContacts(); renderConversation(); renderP2pStatus(service);
+  await loadPeerRoute();
 };
 $("unlock-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -150,7 +203,11 @@ $("stop-p2p").addEventListener("click", () => busy($("stop-p2p"), async () => {
   renderP2pStatus(result);
   showNotice("Direct P2P engine stopped. Queued ciphertext remains local.");
 }));
-$("peer-select").addEventListener("change", renderConversation);
+$("peer-select").addEventListener("change", () => {
+  renderConversation();
+  const epoch = viewEpoch;
+  loadPeerRoute().catch(error => { if (epoch === viewEpoch) showError(error); });
+});
 $("contact-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   await busy($("import"), async () => {
@@ -174,7 +231,10 @@ $("route-form").addEventListener("submit", async (event) => {
     const address = $("peer-address").value.trim();
     if (!address || address.length > 128) throw new Error("Enter the peer's numeric IP:port address.");
     await api()("set_direct_route", { recipientId, address });
-    if (epoch === viewEpoch) showNotice("Direct peer route saved in the encrypted local database.");
+    if (epoch === viewEpoch) {
+      await loadPeerRoute();
+      if (epoch === viewEpoch) showNotice("Direct peer route saved locally; availability has not been checked.");
+    }
   });
 });
 $("send-form").addEventListener("submit", async (event) => {
@@ -207,5 +267,6 @@ $("lock").addEventListener("click", async () => {
 // repainting sensitive information after a lock or a newer refresh.
 setInterval(() => {
   if ($("unlocked-panel").classList.contains("hidden")) return;
-  loadLocalData().catch(showError);
+  const epoch = viewEpoch;
+  loadLocalData().catch(error => { if (epoch === viewEpoch) showError(error); });
 }, 4000);

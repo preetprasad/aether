@@ -76,15 +76,23 @@ struct Overview {
     sqlcipher_checked: bool,
 }
 #[derive(Debug, Serialize)]
-struct InboxEntry { message_id: String, sender_id: String, plaintext: String }
+struct InboxEntry { message_id: String, sender_id: String, plaintext: String, sent_at_ms: u64 }
 #[derive(Debug, Serialize)]
 struct ContactEntry { fingerprint: String }
 #[derive(Debug, Serialize)]
-struct OutboxEntry { message_id: String, recipient_id: String, status: String }
+struct OutboxEntry { message_id: String, recipient_id: String, status: String, sent_at_ms: u64 }
 #[derive(Debug, Serialize)]
 struct QueuedMessage { message_id: String, status: &'static str }
 #[derive(Debug, Serialize)]
 struct DeliveryResult { delivered: usize, remaining_total: usize }
+#[derive(Debug, Serialize)]
+struct PeerRouteStatus {
+    schema: &'static str,
+    configured: bool,
+    address: Option<String>,
+    /// Deliberately NOT a reachability test: network/handshake state can change.
+    reachability: &'static str,
+}
 
 fn overview_for(profile: &Profile) -> Result<Overview, String> {
     let store = RatchetStore::open(profile.dir(), profile.identity())
@@ -216,9 +224,9 @@ async fn get_recent_inbox(state: State<'_, SessionState>) -> Result<Vec<InboxEnt
     let result = tauri::async_runtime::spawn_blocking(move || {
         RatchetStore::open(profile.dir(), profile.identity())
             .map_err(|_| "Cannot open encrypted database".to_string())?
-            .recent_inbox_messages(50)
-            .map(|rows| rows.into_iter().map(|(message_id, sender_id, plaintext)|
-                InboxEntry { message_id, sender_id, plaintext }).collect())
+            .recent_inbox_timeline(50)
+            .map(|rows| rows.into_iter().map(|(message_id, sender_id, plaintext, sent_at_ms)|
+                InboxEntry { message_id, sender_id, plaintext, sent_at_ms }).collect())
             .map_err(|_| "Could not read local inbox".to_string())
     }).await.map_err(|_| "Local inbox task failed".to_string())??;
     require_epoch(&state, epoch)?;
@@ -230,9 +238,9 @@ async fn get_recent_outbox(state: State<'_, SessionState>) -> Result<Vec<OutboxE
     let result = tauri::async_runtime::spawn_blocking(move || {
         RatchetStore::open(profile.dir(), profile.identity())
             .map_err(|_| "Cannot open encrypted database".to_string())?
-            .recent_outbox_status(50)
-            .map(|rows| rows.into_iter().map(|(message_id, recipient_id, status)|
-                OutboxEntry { message_id, recipient_id, status }).collect())
+            .recent_outbox_timeline(50)
+            .map(|rows| rows.into_iter().map(|(message_id, recipient_id, status, sent_at_ms)|
+                OutboxEntry { message_id, recipient_id, status, sent_at_ms }).collect())
             .map_err(|_| "Could not read local outbox".to_string())
     }).await.map_err(|_| "Local outbox task failed".to_string())??;
     require_epoch(&state, epoch)?;
@@ -283,6 +291,31 @@ async fn set_direct_route(
     require_epoch(&state, epoch)?;
     Ok(())
 }
+/// Read local route configuration, not network reachability. The UI must
+/// never label a configured address "online" or "connected".
+#[tauri::command]
+async fn get_peer_route_status(
+    state: State<'_, SessionState>, recipient_id: String,
+) -> Result<PeerRouteStatus, String> {
+    let (profile, epoch) = current_profile(&state)?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        profile.contact(&recipient_id)
+            .map_err(|_| "Contact must be independently verified".to_string())?;
+        let route = profile.store()
+            .and_then(|db| db.routes_for(&recipient_id))
+            .map_err(|_| "Cannot read local route configuration".to_string())?
+            .into_iter().find(|r| r.scheme == "tcp");
+        Ok::<PeerRouteStatus, String>(PeerRouteStatus {
+            schema: "aether.desktop.peer-route.v1",
+            configured: route.is_some(),
+            address: route.map(|r| r.address),
+            reachability: "not_checked",
+        })
+    }).await.map_err(|_| "Local route task failed".to_string())??;
+    require_epoch(&state, epoch)?;
+    Ok(result)
+}
+
 #[tauri::command]
 async fn queue_ratchet_message(
     state: State<'_, SessionState>, recipient_id: String, plaintext: String,
@@ -326,7 +359,7 @@ pub fn run() {
             unlock_profile, lock_profile, get_overview, get_recent_inbox,
             get_recent_outbox, get_contacts, import_contact, set_direct_route,
             queue_ratchet_message, deliver_ratchet_now,
-            start_p2p, stop_p2p, p2p_status,
+            start_p2p, stop_p2p, p2p_status, get_peer_route_status,
         ])
         .run(tauri::generate_context!())
         .expect("Aether desktop window failed to start");

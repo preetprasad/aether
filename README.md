@@ -1,3 +1,31 @@
+# Aether MVP 1.5 — Atomic direct-peer delivery coordination
+
+> **Experimental source milestone; Rust build remains UNVERIFIED here.** No central server, relay mailbox, hosted lock service, or central message storage. Do not use for sensitive communications.
+
+## New in 1.5
+
+- **One local sender per peer:** automatic ratcheted retries and manual `flush-ratchet` share an atomic **SQLCipher per-peer outbound lease**, coordinated across processes using the same device profile. Different peers can still send concurrently. Only pinned Noise TCP sessions carry v2 messages.
+- **Crash/ownership handling:** each lease has a UUID token and a 120-second expiry; stale owners cannot release a successor's lease. Each network delivery is bounded to 60 seconds and four TCP addresses. Lease recovery and deduplication are intentionally distinct.
+- **Safer ratchet state:** outbound encryption, inbound decryption, prekey publication, and retry update transactions now reserve SQLite's writer before reading/changing ratchet state (`BEGIN IMMEDIATE`). Concurrent schema migrations are serialized as well.
+- **Ordering and scheduling:** workers refresh the oldest eligible message after claiming a peer, and backoff after a network failure is measured from failure time. Retry sends the **same encrypted Olm packet**, not a new ratchet message.
+- **Tests:** owner contention and expiry tests, stale-token fencing, immutable ciphertext, deterministic daemon/manual-lock competition, and a CLI smoke script that runs **two manual senders alongside the background worker**. These are written tests, **not yet executed Rust tests**.
+
+### Run on your MacBook
+
+```bash
+cd aether-mvp-1.5
+cargo fmt --all
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+bash examples/mvp-1.5-concurrent-sender-demo.sh
+```
+
+**Upgrading an existing profile:** back up the profile directory and **stop all v1.4 processes** first. v1.5 adds only a device-local SQLCipher lease table; existing keys, encrypted message packets, prekeys, sessions and retry metadata are preserved. Mixed v1.4/v1.5 writers are **unsupported**, since 1.4 does not respect the new lease. Read [`docs/MVP_1_5_OUTBOUND_SAFETY.md`](docs/MVP_1_5_OUTBOUND_SAFETY.md) and [`docs/VERIFICATION_1_5.md`](docs/VERIFICATION_1_5.md).
+
+---
+
+## Previous milestone — MVP 1.4
+
 # Aether MVP 1.4 — Automatic, serverless ratcheted delivery
 
 > **Source release; no successful Rust compilation or end-to-end execution has been verified in this environment.** Experimental cryptographic software, not recommended for sensitive communications. **Absolutely no central-server message storage or hosted mailbox.**

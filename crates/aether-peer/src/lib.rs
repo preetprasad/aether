@@ -12,6 +12,7 @@ use aether_discovery::{decode_private_beacon, is_local_source, LanSocket, MAX_BE
 use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
 use aether_session::EncryptedSession;
 use aether_ratchet::{RatchetPacket, RatchetStore, SignedPrekeyBundle, MAX_RATCHET_PACKET_JSON};
+use uuid::Uuid;
 use aether_core::{sign_ratchet_receipt, RatchetReceipt};
 use aether_core::protocol::codec;
 use aether_storage::LocalStore;
@@ -28,6 +29,9 @@ const MAX_DELIVERIES_PER_PASS: usize = 16;
 const MAX_PARALLEL_DELIVERIES: usize = 4;
 const MAX_RATCHET_PEERS_PER_PASS: usize = 4;
 const MAX_RATCHET_DUE_PER_PASS: usize = 8;
+/// Deliberately less than the 120-second local SQLCipher per-peer lease.
+const MAX_RATCHET_NETWORK_ATTEMPT: Duration = Duration::from_secs(60);
+const MAX_RATCHET_ROUTES_PER_ATTEMPT: usize = 4;
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PENDING_DISCOVERY_PROBES: usize = 8;
 const MAX_SESSION_ENVELOPES: usize = 2048;
@@ -360,6 +364,33 @@ pub async fn send_ratchet_direct(
     Ok(receipt)
 }
 
+/// Cross-process, device-local v2 outbound lease. Drop releases after both
+/// success and cancellation; a crashed process is recovered by expiry. The
+/// token prevents a delayed owner releasing a later worker's lease.
+struct RatchetOutboundLease<'a> {
+    profile: &'a Profile,
+    peer_id: String,
+    token: String,
+}
+
+impl<'a> RatchetOutboundLease<'a> {
+    fn acquire(profile: &'a Profile, peer_id: &str, now_ms: u64) -> Result<Option<Self>> {
+        let token = Uuid::new_v4().to_string();
+        let acquired = RatchetStore::open(profile.dir(), profile.identity())?
+            .try_acquire_peer_lease(peer_id, &token, now_ms)?;
+        Ok(acquired.then(|| Self { profile, peer_id: peer_id.to_owned(), token }))
+    }
+}
+
+impl Drop for RatchetOutboundLease<'_> {
+    fn drop(&mut self) {
+        // Best-effort release; on I/O failure the short lease will expire.
+        if let Ok(store) = RatchetStore::open(self.profile.dir(), self.profile.identity()) {
+            let _ = store.release_peer_lease(&self.peer_id, &self.token);
+        }
+    }
+}
+
 /// Retry only on explicitly configured direct TCP routes; ciphertext is never
 /// re-encrypted or silently downgraded. No intermediate storage is contacted.
 pub async fn flush_ratchet_for(
@@ -367,38 +398,43 @@ pub async fn flush_ratchet_for(
 ) -> Result<(usize, usize)> {
     let mut delivered = 0usize;
     let own = profile.card()?;
-    let (bundle, packets) = {
-        let store = RatchetStore::open(profile.dir(), profile.identity())?;
-        (store.cached_signed_prekey(&own)?, store.pending_packets(&recipient.id, 16)?)
-    };
+    let bundle = RatchetStore::open(profile.dir(), profile.identity())?
+        .cached_signed_prekey(&own)?;
     let addresses: Vec<String> = if let Some(override_tcp) = override_tcp {
         vec![override_tcp.to_owned()]
     } else {
         profile.store()?.routes_for(&recipient.id)?.into_iter()
             .filter(|route| route.scheme == "tcp")
+            .take(MAX_RATCHET_ROUTES_PER_ATTEMPT)
             .map(|route| route.address)
             .collect()
     };
-    for packet in packets {
-        let mut receipt = None;
-        for address in &addresses {
-            if let Ok(proof) = send_ratchet_direct(
-                address, profile.identity(), &packet, &bundle, recipient,
-            ).await {
-                receipt = Some(proof);
-                break;
+    for _ in 0..16 {
+        // Lease one packet at a time, allowing a daemon and a manual flush to
+        // coordinate without a permanent device-wide outbound lock.
+        let Some(_lease) = RatchetOutboundLease::acquire(
+            profile, &recipient.id, unix_time_ms()?,
+        )? else { break; };
+        let packet = RatchetStore::open(profile.dir(), profile.identity())?
+            .pending_packets(&recipient.id, 1)?.into_iter().next();
+        let Some(packet) = packet else { break; };
+        let receipt = tokio::time::timeout(MAX_RATCHET_NETWORK_ATTEMPT, async {
+            for address in &addresses {
+                if let Ok(proof) = send_ratchet_direct(
+                    address, profile.identity(), &packet, &bundle, recipient,
+                ).await { return Some(proof); }
             }
-        }
+            None
+        }).await.ok().flatten();
         match receipt {
             Some(proof) => {
                 RatchetStore::open(profile.dir(), profile.identity())?
                     .accept_delivery_receipt(&packet.message_id, recipient, &proof)?;
                 delivered += 1;
             }
-            None => break, // don't overtake the first failed ratchet packet
+            None => break, // no bypassing the oldest failed packet
         }
     }
-    // The returned remaining count includes unattempted packets.
     let (remaining, _, _) = RatchetStore::open(profile.dir(), profile.identity())?.counts()?;
     Ok((delivered, remaining as usize))
 }
@@ -411,6 +447,7 @@ pub struct RatchetDeliveryPass {
     pub delivered: usize,
     pub deferred: usize,
     pub no_route: usize,
+    pub skipped: usize, // local competing sender won the peer lease
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -418,11 +455,22 @@ enum RatchetAttempt {
     Delivered,
     Deferred,
     NoRoute,
+    Skipped,
 }
 
 async fn attempt_due_ratchet_packet(profile: &Profile, packet: &RatchetPacket, now_ms: u64)
     -> Result<RatchetAttempt>
 {
+    let Some(_lease) = RatchetOutboundLease::acquire(profile, &packet.to, now_ms)?
+    else { return Ok(RatchetAttempt::Skipped); };
+    // The selected packet may already have been delivered by a manual sender
+    // while this worker was waiting to acquire the lease. Refresh the head.
+    let current = RatchetStore::open(profile.dir(), profile.identity())?
+        .due_head_for(&packet.to, unix_time_ms()?)?;
+    if current.as_ref().map(|head| head.message_id.as_str())
+        != Some(packet.message_id.as_str()) {
+        return Ok(RatchetAttempt::Skipped);
+    }
     // Resolve the recipient from the user-pinned card before considering any
     // address. Route discovery never silently establishes identity trust.
     let pinned = profile.contact(&packet.to)?;
@@ -430,11 +478,11 @@ async fn attempt_due_ratchet_packet(profile: &Profile, packet: &RatchetPacket, n
         .into_iter().filter(|route| route.scheme == "tcp").collect();
     if routes.is_empty() { return Ok(RatchetAttempt::NoRoute); }
 
-    let attempt = async {
+    let attempt = tokio::time::timeout(MAX_RATCHET_NETWORK_ATTEMPT, async {
         let sender_bundle = RatchetStore::open(profile.dir(), profile.identity())?
             .cached_signed_prekey(&profile.card()?)?;
         let mut last_error = None;
-        for route in routes {
+        for route in routes.into_iter().take(MAX_RATCHET_ROUTES_PER_ATTEMPT) {
             match send_ratchet_direct(&route.address, profile.identity(), packet,
                 &sender_bundle, &pinned).await {
                 Ok(proof) => {
@@ -449,19 +497,26 @@ async fn attempt_due_ratchet_packet(profile: &Profile, packet: &RatchetPacket, n
             }
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no usable v2 TCP route")))
-    }.await;
+    }).await;
 
     match attempt {
-        Ok(()) => {
+        Ok(Ok(())) => {
             println!("Aether v2 delivered {} (recipient-signed ratchet receipt)", packet.message_id);
             Ok(RatchetAttempt::Delivered)
         }
-        Err(error) => {
+        other => {
+            let error = match other {
+                Ok(Err(error)) => error,
+                Err(_) => anyhow::anyhow!("v2 peer delivery exceeded 60-second deadline"),
+                Ok(Ok(())) => unreachable!(),
+            };
+            // Use failure time, not the start time: a network timeout must not
+            // schedule the next attempt in the past, triggering a tight retry.
             // Opening a fresh SQLCipher handle also ensures no database handle
             // is ever held across an await. A failed receipt does NOT mark the
             // packet delivered, and never invokes the ratchet's encrypt().
             let next = RatchetStore::open(profile.dir(), profile.identity())?
-                .defer_packet(&packet.message_id, now_ms)?;
+                .defer_packet(&packet.message_id, unix_time_ms()?)?;
             eprintln!("Aether v2 deferred {} until {:?}: {error:#}", packet.message_id, next);
             Ok(RatchetAttempt::Deferred)
         }
@@ -487,6 +542,7 @@ pub async fn deliver_ratchet_due_once(profile: &Profile, now_ms: u64)
             RatchetAttempt::Delivered => { report.attempted += 1; report.delivered += 1; }
             RatchetAttempt::Deferred => { report.attempted += 1; report.deferred += 1; }
             RatchetAttempt::NoRoute => { report.no_route += 1; }
+            RatchetAttempt::Skipped => { report.skipped += 1; }
         }
     }
     Ok(report)
@@ -924,6 +980,55 @@ mod tests {
     use aether_core::{encrypt_message, sign_receipt, verify_receipt};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
+
+    /// A user manually triggering `flush-ratchet` must not compete with the
+    /// daemon for the same recipient. This is deterministic even without a
+    /// network connection: a pre-held local lease suppresses both paths.
+    #[tokio::test]
+    async fn manual_and_daemon_ratchet_delivery_honor_cross_process_lease() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "example-test-passphrase")?;
+        let bob = Identity::generate();
+        let bob_card = bob.contact_card()?;
+        alice.add_contact(&bob_card)?;
+        let now = unix_time_ms()?;
+        let remote_bundle = {
+            let mut store = RatchetStore::open(bob_dir.path(), &bob)?;
+            store.init_account(&bob)?;
+            store.create_prekey_bundle(&bob, now)?
+        };
+        let mut store = RatchetStore::open(alice.dir(), alice.identity())?;
+        store.init_account(alice.identity())?;
+        store.create_prekey_bundle(alice.identity(), now)?;
+        store.import_prekey(&bob_card, &remote_bundle, now)?;
+        let packet = store.queue_with_cached_prekey(
+            alice.identity(), &bob_card, "queued while offline", now,
+        )?;
+        let original = serde_json::to_string(&store.queued_packet(&packet.message_id)?)?;
+        let token = Uuid::new_v4().to_string();
+        assert!(store.try_acquire_peer_lease(&bob_card.id, &token, now)?);
+        drop(store);
+        let reserved = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = reserved.local_addr()?.to_string();
+        drop(reserved);
+        alice.store()?.set_peer_endpoint(&bob_card.id, &endpoint)?;
+        let report = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
+        assert_eq!((report.skipped, report.attempted), (1, 0));
+        let (sent, remaining) = flush_ratchet_for(&alice, &bob_card, Some(&endpoint)).await?;
+        assert_eq!((sent, remaining), (0, 1));
+        let unlocked = RatchetStore::open(alice.dir(), alice.identity())?;
+        assert_eq!(unlocked.retry_metadata(&packet.message_id)?, Some((0, 0)));
+        assert_eq!(serde_json::to_string(&unlocked.queued_packet(&packet.message_id)?)?, original);
+        assert!(unlocked.release_peer_lease(&bob_card.id, &token)?);
+        // The packet becomes eligible again; no route is reachable, so it is
+        // deferred normally and the immutable ciphertext stays unchanged.
+        let retry = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
+        assert_eq!((retry.attempted, retry.deferred), (1, 1));
+        assert_eq!(serde_json::to_string(&RatchetStore::open(alice.dir(), alice.identity())?
+            .queued_packet(&packet.message_id)?)?, original);
+        Ok(())
+    }
 
     /// End-to-end automatic retry: no central server, no manual flush.
     /// First attempt fails because Bob is offline, the sender restarts, and

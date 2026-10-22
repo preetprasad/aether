@@ -10,7 +10,7 @@
 use aether_core::{verify_olm_prekey, verify_ratchet_receipt, ContactCard, Identity, RatchetReceipt};
 use aether_storage::{open_ratchet_connection, retry_delay_ms};
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use sha2::{Digest, Sha256};
@@ -21,6 +21,10 @@ pub const RATCHET_VERSION: u8 = 2;
 pub const MAX_RATCHET_PLAINTEXT: usize = 2_048;
 pub const MAX_RATCHET_PACKET_JSON: usize = 16_384;
 pub const BUNDLE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
+/// Maximum outbound attempt is 60 seconds; expired leases recover after a crash.
+/// This bounds ordinary simultaneous sends but does not fence a process paused
+/// by the OS beyond the lease duration (receiver remains idempotent).
+pub const PEER_DELIVERY_LEASE_MS: u64 = 120_000;
 
 /// Published directly between trusted contacts, never uploaded to a service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,7 +125,7 @@ pub struct RatchetStore { db: Connection }
 
 impl RatchetStore {
     pub fn open(dir: &Path, identity: &Identity) -> Result<Self> {
-        let db = open_ratchet_connection(dir, identity)?;
+        let mut db = open_ratchet_connection(dir, identity)?;
         db.execute_batch(
             "PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS ratchet_accounts (
@@ -138,25 +142,36 @@ impl RatchetStore {
                 packet_json TEXT NOT NULL, plaintext TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS ratchet_prekeys (
                 peer_id TEXT PRIMARY KEY, bundle_json TEXT NOT NULL,
-                issued_at_ms INTEGER NOT NULL);"
+                issued_at_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS ratchet_peer_leases (
+                peer_id TEXT PRIMARY KEY,
+                lease_token TEXT NOT NULL,
+                expires_at_ms INTEGER NOT NULL);"
         )?;
         // In-place migration of existing device-local v1.3 SQLCipher databases.
         // ALTER TABLE adds metadata only; it never changes stored packets or
         // serialized Olm account/session pickles. Existing queued packets are
         // eligible immediately, and delivery remains proof-gated.
-        let mut names = std::collections::HashSet::new();
+        // Schema introspection and ALTER must share one IMMEDIATE transaction:
+        // two processes starting at the same time must not both observe the
+        // old schema and race to add the same column.
         {
-            let mut stmt = db.prepare("PRAGMA table_info(ratchet_outbox)")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            for name in rows { names.insert(name?); }
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut names = std::collections::HashSet::new();
+            {
+                let mut stmt = tx.prepare("PRAGMA table_info(ratchet_outbox)")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                for name in rows { names.insert(name?); }
+            }
+            if !names.contains("attempt_count") {
+                tx.execute_batch("ALTER TABLE ratchet_outbox ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")?;
+            }
+            if !names.contains("next_attempt_ms") {
+                tx.execute_batch("ALTER TABLE ratchet_outbox ADD COLUMN next_attempt_ms INTEGER NOT NULL DEFAULT 0")?;
+            }
+            tx.execute_batch("CREATE INDEX IF NOT EXISTS due_ratchet_v2 ON ratchet_outbox(status, next_attempt_ms, peer_id)")?;
+            tx.commit()?;
         }
-        if !names.contains("attempt_count") {
-            db.execute_batch("ALTER TABLE ratchet_outbox ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")?;
-        }
-        if !names.contains("next_attempt_ms") {
-            db.execute_batch("ALTER TABLE ratchet_outbox ADD COLUMN next_attempt_ms INTEGER NOT NULL DEFAULT 0")?;
-        }
-        db.execute_batch("CREATE INDEX IF NOT EXISTS due_ratchet_v2 ON ratchet_outbox(status, next_attempt_ms, peer_id)")?;
         Ok(Self { db })
     }
 
@@ -174,7 +189,7 @@ impl RatchetStore {
     pub fn create_prekey_bundle(&mut self, owner: &Identity, now_ms: u64) -> Result<SignedPrekeyBundle> {
         let id = owner.contact_card()?.id;
         let expires_at_ms = now_ms.checked_add(BUNDLE_LIFETIME_MS).context("timestamp overflow")?;
-        let tx = self.db.transaction()?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut account = load_account(&tx, &id)?;
         let previously_published: std::collections::HashSet<_> =
             account.one_time_keys().values().copied().collect();
@@ -285,7 +300,7 @@ impl RatchetStore {
         let from = sender.contact_card()?.id;
         let to = pinned_recipient.id.clone();
         if from == to { bail!("self-message not supported in lab"); }
-        let tx = self.db.transaction()?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing: Option<String> = tx.query_row(
             "SELECT pickle_json FROM ratchet_sessions WHERE owner_id=?1 AND peer_id=?2",
             params![from, to], |r| r.get(0),
@@ -335,7 +350,7 @@ impl RatchetStore {
             bail!("unexpected ratchet sender or recipient");
         }
         let serialized = serde_json::to_string(packet)?;
-        let tx = self.db.transaction()?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous: Option<(String, String)> = tx.query_row(
             "SELECT packet_json,plaintext FROM ratchet_inbox WHERE message_id=?1",
             params![packet.message_id], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -400,6 +415,67 @@ impl RatchetStore {
         Ok(packets)
     }
 
+    /// Atomically reserve *one peer* for a bounded outbound operation across
+    /// multiple local Aether processes. The encrypted SQLCipher database is the
+    /// only coordinator; no relay, hosted lock service or account provider.
+    ///
+    /// The token is a unique UUID controlled by the caller. Expired leases may
+    /// be stolen after a crashed process; stale owners cannot release the new
+    /// owner's lease. A delivery attempt must have a shorter hard deadline.
+    pub fn try_acquire_peer_lease(
+        &self, peer_id: &str, token: &str, now_ms: u64,
+    ) -> Result<bool> {
+        if peer_id.is_empty() || Uuid::parse_str(token).is_err() {
+            bail!("invalid peer or ratchet delivery lease token");
+        }
+        let expires_at_ms = now_ms
+            .checked_add(PEER_DELIVERY_LEASE_MS)
+            .context("lease timestamp overflow")?;
+        if expires_at_ms > i64::MAX as u64 { bail!("lease timestamp out of range"); }
+        let changed = self.db.execute(
+            "INSERT INTO ratchet_peer_leases (peer_id,lease_token,expires_at_ms)
+             VALUES (?1,?2,?3)
+             ON CONFLICT(peer_id) DO UPDATE SET
+                 lease_token=excluded.lease_token,
+                 expires_at_ms=excluded.expires_at_ms
+             WHERE ratchet_peer_leases.expires_at_ms <= ?4",
+            params![peer_id, token, expires_at_ms as i64,
+                    now_ms.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Only the owning token may release. A stale process must not unlock the
+    /// currently active sender after crash recovery/lease expiration.
+    pub fn release_peer_lease(&self, peer_id: &str, token: &str) -> Result<bool> {
+        Ok(self.db.execute(
+            "DELETE FROM ratchet_peer_leases WHERE peer_id=?1 AND lease_token=?2",
+            params![peer_id, token],
+        )? == 1)
+    }
+
+    /// Re-read the *current* oldest queued message after acquiring a peer
+    /// lease; a stale in-memory snapshot must never bypass queue ordering.
+    pub fn due_head_for(&self, peer_id: &str, now_ms: u64) -> Result<Option<RatchetPacket>> {
+        let encoded: Option<String> = self.db.query_row(
+            "SELECT packet_json FROM ratchet_outbox
+             WHERE peer_id=?1 AND status='queued' AND next_attempt_ms <= ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM ratchet_outbox AS older
+                   WHERE older.peer_id=?1 AND older.status='queued'
+                     AND older.rowid < ratchet_outbox.rowid
+               )
+             ORDER BY rowid LIMIT 1",
+            params![peer_id, now_ms.min(i64::MAX as u64) as i64],
+            |row| row.get(0),
+        ).optional()?;
+        encoded.map(|json| {
+            let packet: RatchetPacket = serde_json::from_str(&json)?;
+            packet.check()?;
+            Ok(packet)
+        }).transpose()
+    }
+
     /// The oldest queued v2 packet per recipient is the only eligible packet.
     /// Head-of-line scheduling intentionally prevents a later ratchet message
     /// overtaking an earlier one after transient network failure. A different
@@ -431,7 +507,7 @@ impl RatchetStore {
     /// Failure never modifies packet_json or Olm state. Retries are bounded,
     /// exponentially backed off, and jittered per message ID.
     pub fn defer_packet(&mut self, message_id: &str, now_ms: u64) -> Result<Option<u64>> {
-        let tx = self.db.transaction()?;
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let old: Option<i64> = tx.query_row(
             "SELECT attempt_count FROM ratchet_outbox
              WHERE message_id=?1 AND status='queued'",
@@ -581,6 +657,69 @@ mod tests {
     }
 
     #[test]
+    fn peer_lease_is_atomic_between_database_handles_and_token_fenced() -> Result<()> {
+        let profile = tempdir()?;
+        let alice = Identity::generate();
+        let store_a = RatchetStore::open(profile.path(), &alice)?;
+        let store_b = RatchetStore::open(profile.path(), &alice)?;
+        let owner_a = Uuid::new_v4().to_string();
+        let owner_b = Uuid::new_v4().to_string();
+        let peer = "pinned-bob";
+        let start = 12_000;
+        assert!(store_a.try_acquire_peer_lease(peer, &owner_a, start)?);
+        assert!(!store_b.try_acquire_peer_lease(peer, &owner_b, start + 1)?);
+        assert!(!store_b.release_peer_lease(peer, &owner_b)?);
+        assert!(!store_b.try_acquire_peer_lease(
+            peer, &owner_b, start + PEER_DELIVERY_LEASE_MS - 1
+        )?);
+        // Recovery after a process crashes. Token fencing prevents the stale
+        // process from deleting the newer owner's lease.
+        assert!(store_b.try_acquire_peer_lease(
+            peer, &owner_b, start + PEER_DELIVERY_LEASE_MS
+        )?);
+        assert!(!store_a.release_peer_lease(peer, &owner_a)?);
+        assert!(!store_a.try_acquire_peer_lease(
+            peer, &owner_a, start + PEER_DELIVERY_LEASE_MS + 1
+        )?);
+        assert!(store_b.release_peer_lease(peer, &owner_b)?);
+        assert!(store_a.try_acquire_peer_lease(
+            peer, &owner_a, start + PEER_DELIVERY_LEASE_MS + 1
+        )?);
+        assert!(store_a.release_peer_lease(peer, &owner_a)?);
+        assert!(!store_a.release_peer_lease(peer, &owner_a)?);
+        assert!(store_a.try_acquire_peer_lease(peer, &owner_a, start + PEER_DELIVERY_LEASE_MS + 2)?);
+        assert!(store_a.release_peer_lease(peer, &owner_a)?);
+        assert!(store_a.try_acquire_peer_lease("another-peer", &owner_a, start + PEER_DELIVERY_LEASE_MS + 2)?);
+        Ok(())
+    }
+
+    #[test]
+    fn locked_peer_does_not_change_queued_ciphertext_or_retry_clock() -> Result<()> {
+        let dir = tempdir()?;
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let bob_dir = tempdir()?;
+        let mut source = RatchetStore::open(dir.path(), &alice)?;
+        source.init_account(&alice)?;
+        let bundle = {
+            let mut remote = RatchetStore::open(bob_dir.path(), &bob)?;
+            remote.init_account(&bob)?;
+            remote.create_prekey_bundle(&bob, 1_000)?
+        };
+        let card = bob.contact_card()?;
+        let message = source.queue_outgoing(&alice, &card, &bundle, "queued", 1_100)?;
+        let original = serde_json::to_string(&source.queued_packet(&message.message_id)?)?;
+        let token = Uuid::new_v4().to_string();
+        assert!(source.try_acquire_peer_lease(&card.id, &token, 1_200)?);
+        let other = RatchetStore::open(dir.path(), &alice)?;
+        assert!(!other.try_acquire_peer_lease(&card.id, &Uuid::new_v4().to_string(), 1_201)?);
+        assert_eq!(other.retry_metadata(&message.message_id)?, Some((0, 0)));
+        assert_eq!(serde_json::to_string(&other.queued_packet(&message.message_id)?)?, original);
+        assert!(source.release_peer_lease(&card.id, &token)?);
+        Ok(())
+    }
+
+    #[test]
     fn retry_scheduling_is_durable_and_enforces_per_peer_order() -> Result<()> {
         let alice = Identity::generate();
         let bob = Identity::generate();
@@ -612,6 +751,7 @@ mod tests {
         let deadline = a.defer_packet(&one.message_id, 2_000)?.unwrap();
         assert!(deadline > 2_000);
         assert!(!a.due_packets(2_001, 16)?.iter().any(|p| p.to == bob.contact_card().unwrap().id));
+        assert!(a.due_head_for(&bob.contact_card()?.id, 2_001)?.is_none());
         drop(a);
         let mut reopened = RatchetStore::open(alice_dir.path(), &alice)?;
         assert_eq!(reopened.retry_metadata(&one.message_id)?, Some((1, deadline)));

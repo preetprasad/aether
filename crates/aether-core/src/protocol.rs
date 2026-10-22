@@ -57,6 +57,80 @@ pub struct LanBeacon {
     pub signature: String,
 }
 
+/// MVP 0.8: contact-specific, epoch-rotated LAN advertisements. No stable
+/// fingerprint or raw public key appears in these packets. Presence, network
+/// addresses, and number of contacts can still leak to local observers.
+pub const PRIVATE_DISCOVERY_VERSION: u8 = 2;
+pub const DISCOVERY_EPOCH_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateLanBeacon {
+    pub version: u8,
+    /// 128-bit contact-specific pseudonym, rotating every 30 seconds.
+    pub tag: String,
+    pub tcp_port: u16,
+    pub udp_port: Option<u16>,
+    pub issued_at_ms: u64,
+    pub nonce: String,
+    pub signature: String,
+}
+
+/// The challenge is signed by a pinned contact, without publishing their ID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryChallenge {
+    pub version: u8,
+    pub tag: String,
+    pub issued_at_ms: u64,
+    pub challenge: String,
+    pub signature: String,
+}
+
+/// Live proof that a responding TCP endpoint has the expected identity key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryProof {
+    pub version: u8,
+    pub tag: String,
+    pub issued_at_ms: u64,
+    pub challenge: String,
+    pub responder_nonce: String,
+    pub signature: String,
+}
+
+fn private_header(prefix: &[u8], version: u8, tag: &str, issued_at_ms: u64) -> Result<Vec<u8>> {
+    if version != PRIVATE_DISCOVERY_VERSION { bail!("unsupported private discovery version"); }
+    let tag: [u8; 16] = decode_array(tag)?;
+    let mut bytes = prefix.to_vec();
+    bytes.push(version);
+    bytes.extend_from_slice(&tag);
+    bytes.extend_from_slice(&issued_at_ms.to_be_bytes());
+    Ok(bytes)
+}
+
+pub(crate) fn private_beacon_bytes(beacon: &PrivateLanBeacon) -> Result<Vec<u8>> {
+    if beacon.tcp_port == 0 || beacon.udp_port == Some(0) { bail!("invalid private discovery ports"); }
+    let mut bytes = private_header(b"AETHER_PRIVATE_LAN_BEACON_V2", beacon.version, &beacon.tag, beacon.issued_at_ms)?;
+    bytes.extend_from_slice(&beacon.tcp_port.to_be_bytes());
+    bytes.extend_from_slice(&beacon.udp_port.unwrap_or(0).to_be_bytes());
+    bytes.extend_from_slice(&decode_array::<16>(&beacon.nonce)?);
+    Ok(bytes)
+}
+
+pub(crate) fn discovery_challenge_bytes(challenge: &DiscoveryChallenge) -> Result<Vec<u8>> {
+    let mut bytes = private_header(b"AETHER_DISCOVERY_CHALLENGE_V2", challenge.version, &challenge.tag, challenge.issued_at_ms)?;
+    bytes.extend_from_slice(&decode_array::<32>(&challenge.challenge)?);
+    Ok(bytes)
+}
+
+pub(crate) fn discovery_proof_bytes(proof: &DiscoveryProof) -> Result<Vec<u8>> {
+    let mut bytes = private_header(b"AETHER_DISCOVERY_PROOF_V2", proof.version, &proof.tag, proof.issued_at_ms)?;
+    bytes.extend_from_slice(&decode_array::<32>(&proof.challenge)?);
+    bytes.extend_from_slice(&decode_array::<16>(&proof.responder_nonce)?);
+    Ok(bytes)
+}
+
 /// Canonical domain-separated encoding prevents ambiguous signed JSON formats.
 pub(crate) fn lan_beacon_bytes(b: &LanBeacon) -> Result<Vec<u8>> {
     if b.version != PROTOCOL_VERSION { bail!("unsupported LAN beacon version"); }
@@ -80,6 +154,8 @@ pub(crate) fn lan_beacon_bytes(b: &LanBeacon) -> Result<Vec<u8>> {
 pub enum PeerFrame {
     Envelope { envelope: Envelope },
     Receipt { receipt: DeliveryReceipt },
+    DiscoveryChallenge { challenge: DiscoveryChallenge },
+    DiscoveryProof { proof: DiscoveryProof },
 }
 
 pub fn codec() -> LengthDelimitedCodec {

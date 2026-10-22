@@ -78,7 +78,7 @@ enum Command {
         #[arg(long, default_value_t = 500)] poll_ms: u64,
         /// Also listen for UDP datagrams at this direct address.
         #[arg(long)] udp_bind: Option<String>,
-        /// Enable peer discovery on the LAN; broadcasts your stable public identity.
+        /// Enable private, rotating pairwise LAN discovery for existing pinned contacts.
         #[arg(long)] lan_discovery: bool,
         /// Local discovery UDP listening port (default 49577).
         #[arg(long, default_value_t = DEFAULT_DISCOVERY_PORT)] discovery_port: u16,
@@ -256,8 +256,8 @@ async fn main() -> Result<()> {
             let discovery = if lan_discovery {
                 let default_target = SocketAddr::V4(SocketAddrV4::new(GROUP, discovery_port));
                 let target = discovery_target.unwrap_or(default_target);
-                if !target.is_ipv4() { bail!("MVP 0.7 supports IPv4 discovery only"); }
-                println!("LAN discovery enabled: your public fingerprint is visible on this LAN.");
+                if !target.is_ipv4() { bail!("MVP 0.8 supports IPv4 discovery only"); }
+                println!("Private LAN discovery enabled: fingerprints are not broadcast; source IP and traffic remain visible.");
                 Some(LanConfig {
                     listen_port: discovery_port,
                     target,

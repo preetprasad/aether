@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deterministic localhost UDP discovery: zero hard-coded *peer* routes,
-# no central server, signed beacons and two separate local SQLCipher profiles.
+# no central server, rotating pairwise beacons, live authentication, and local SQLCipher.
 # Uses distinct unicast discovery ports to avoid OS-specific multicast behavior
 # when running two Aether daemons on the same laptop.
 set -euo pipefail
@@ -40,7 +40,7 @@ BOB_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])'
 printf 'Discovered delivery, no route configured manually' | alice send --dir "$ROOT/alice" --to "$BOB_ID" --stdin
 alice routes --dir "$ROOT/alice" --to "$BOB_ID"
 
-# Both peer daemons advertise their OWN signed ports to the opposite discovery
+# Both peer daemons broadcast per-contact rotating signed beacons to the opposite discovery
 # listener via loopback UDP. The ordinary LAN mode uses IPv4 multicast instead.
 bob run --dir "$ROOT/bob" --bind "127.0.0.1:$BTCP" --poll-ms 200 \
   --lan-discovery --discovery-port "$BDISC" \
@@ -75,4 +75,4 @@ bob inbox --dir "$ROOT/bob"
 if ! bob status --dir "$ROOT/bob" | grep -q '1 received'; then
   echo 'Recipient must store exactly one copy'; exit 1
 fi
-printf '\nPASS: signed LAN discovery -> ephemeral local route -> authenticated direct delivery.\n'
+printf '\nPASS: private LAN discovery -> live signed identity proof -> local route -> direct delivery.\n'

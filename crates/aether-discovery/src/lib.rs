@@ -1,7 +1,8 @@
-//! Opt-in LAN discovery. Broadcasts *only* a signed public identity and ports.
-//! No account server, relay, cloud store or plaintext enters this module.
-//! Discovery does not establish trust: callers must verify pinned cards.
-use aether_core::LanBeacon;
+//! Opt-in pairwise private LAN discovery. MVP 0.8 announcements use a
+//! rotating, contact-specific token rather than a stable public fingerprint.
+//! Legacy public beacon helpers remain only for v0.7 test/backward compatibility.
+//! No account server, relay, cloud store, or message plaintext enters this module.
+use aether_core::{LanBeacon, PrivateLanBeacon};
 use anyhow::{bail, Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -47,6 +48,13 @@ impl LanSocket {
         Ok(())
     }
 
+    pub async fn announce_private(&self, beacon: &PrivateLanBeacon) -> Result<()> {
+        let bytes = serde_json::to_vec(beacon)?;
+        if bytes.len() > MAX_BEACON_BYTES { bail!("private LAN beacon exceeds packet size limit"); }
+        self.sender.send_to(&bytes, self.target).await?;
+        Ok(())
+    }
+
     pub async fn receive(&self, buffer: &mut [u8]) -> Result<(usize, SocketAddr)> {
         self.receiver.recv_from(buffer).await.map_err(Into::into)
     }
@@ -59,6 +67,19 @@ pub fn decode_beacon(wire: &[u8]) -> Result<LanBeacon> {
         bail!("invalid discovery packet size");
     }
     Ok(serde_json::from_slice(wire)?)
+}
+
+/// Reject legacy v0.7 public-identity advertisements in private discovery mode.
+/// A bounded, versioned packet MUST carry a pairwise token, not `peer_id`.
+pub fn decode_private_beacon(wire: &[u8]) -> Result<PrivateLanBeacon> {
+    if wire.is_empty() || wire.len() > MAX_BEACON_BYTES {
+        bail!("invalid private discovery packet size");
+    }
+    let beacon: PrivateLanBeacon = serde_json::from_slice(wire)?;
+    if beacon.version != aether_core::protocol::PRIVATE_DISCOVERY_VERSION {
+        bail!("unsupported private discovery version");
+    }
+    Ok(beacon)
 }
 
 /// MVP only advertises *to* and accepts *from* local IPv4 networks. Some
@@ -83,6 +104,19 @@ mod tests {
         assert_eq!(decode_beacon(&encoded).unwrap(), beacon);
         assert!(decode_beacon(&vec![0u8; MAX_BEACON_BYTES + 1]).is_err());
         assert!(decode_beacon(b"{\"unexpected\":true}").is_err());
+    }
+
+    #[test]
+    fn private_decoder_rejects_legacy_public_identity_packets() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let now = 1_800_000_005_000u64;
+        let v2 = aether_core::sign_private_lan_beacon(&alice, &bob.contact_card().unwrap(), 7878, None, now).unwrap();
+        let wire = serde_json::to_vec(&v2).unwrap();
+        assert_eq!(decode_private_beacon(&wire).unwrap(), v2);
+        let old = sign_lan_beacon(&alice, 7878, None, now).unwrap();
+        assert!(decode_private_beacon(&serde_json::to_vec(&old).unwrap()).is_err());
+        assert!(decode_private_beacon(&vec![0u8; MAX_BEACON_BYTES + 1]).is_err());
     }
 
     #[test]

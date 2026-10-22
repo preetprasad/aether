@@ -1,4 +1,4 @@
-name: Aether MVP 2.6 Rust + Embedded Desktop P2P Gates
+name: Aether MVP 2.7 Rust + Embedded Desktop P2P Gates
 on: [push, pull_request]
 jobs:
   source-audit:
@@ -17,7 +17,7 @@ jobs:
         run: |
           python3 scripts/check_desktop_preview.py
           node --test apps/desktop-preview/tests/*.test.mjs
-      - name: Validate 2.6 local conversation and route bridge
+      - name: Validate 2.7 authenticated peer probe, conversation and route bridge
         run: |
           python3 scripts/audit_desktop.py
           node --check apps/desktop/web/app.js

@@ -9,7 +9,9 @@ const api = () => {
 let viewEpoch = 0;
 let loadSequence = 0;
 let routeSequence = 0;
+let probeSequence = 0;
 let serviceRunning = false;
+let peerRouteConfigured = false;
 let contacts = [], inbox = [], outbox = [];
 const selectedPeer = () => $("peer-select").value;
 const shortId = (id) => `${id.slice(0, 12)}…${id.slice(-8)}`;
@@ -29,14 +31,18 @@ const busy = async (control, fn) => {
   finally {
     if (control.id === "start-p2p") control.disabled = serviceRunning || $("unlocked-panel").classList.contains("hidden");
     else if (control.id === "stop-p2p") control.disabled = !serviceRunning || $("unlocked-panel").classList.contains("hidden");
-    else control.disabled = false;
+    else if (control.id === "probe-peer") {
+      control.disabled = !peerRouteConfigured || !selectedPeer() || $("unlocked-panel").classList.contains("hidden");
+    } else control.disabled = false;
   }
 };
 const empty = (text) => { const p = document.createElement("p"); p.className = "empty"; p.textContent = text; return p; };
 const showLocked = () => {
-  viewEpoch++; loadSequence++; routeSequence++; serviceRunning = false;
+  viewEpoch++; loadSequence++; routeSequence++; probeSequence++; serviceRunning = false; peerRouteConfigured = false;
   $("p2p-state").textContent = "Stopped · local keys are locked";
   $("peer-route-state").textContent = "Unlock and select a trusted contact.";
+  $("peer-probe-state").textContent = "No authenticated connectivity check performed.";
+  $("probe-peer").disabled = true;
   $("start-p2p").disabled = true;
   $("stop-p2p").disabled = true;
   contacts = []; inbox = []; outbox = [];
@@ -133,9 +139,17 @@ const renderPeerRoute = status => {
   $("peer-route-state").textContent = status.configured
     ? `Direct TCP route saved: ${status.address} · reachability not checked`
     : "No direct TCP route saved for this contact.";
+  peerRouteConfigured = status.configured;
+  $("probe-peer").disabled = !status.configured;
 };
 const loadPeerRoute = async () => {
   const peer = selectedPeer(), epoch = viewEpoch, sequence = ++routeSequence;
+  // Any route refresh invalidates an earlier probe. Never retain a stale
+  // "authenticated" label across address/peer changes or profile lock.
+  probeSequence++;
+  $("peer-probe-state").textContent = "No authenticated connectivity check performed.";
+  $("probe-peer").disabled = true;
+  peerRouteConfigured = false;
   if (!peer || !contacts.some(c => c.fingerprint === peer)) {
     $("peer-route-state").textContent = "Select a trusted contact to inspect its local route.";
     return;
@@ -202,6 +216,23 @@ $("stop-p2p").addEventListener("click", () => busy($("stop-p2p"), async () => {
   if (epoch !== viewEpoch) return;
   renderP2pStatus(result);
   showNotice("Direct P2P engine stopped. Queued ciphertext remains local.");
+}));
+$("probe-peer").addEventListener("click", () => busy($("probe-peer"), async () => {
+  const recipientId = validatedPeer();
+  const epoch = viewEpoch, sequence = ++probeSequence;
+  $("peer-probe-state").textContent = "Checking pinned peer identity over direct TCP…";
+  const result = await api()("probe_peer", { recipientId });
+  if (epoch !== viewEpoch || sequence !== probeSequence || selectedPeer() !== recipientId) return;
+  if (result?.schema !== "aether.desktop.peer-probe.v1") throw new Error("Unsupported peer probe result");
+  if (result.result === "authenticated") {
+    const time = Number.isSafeInteger(result.rtt_ms) && result.rtt_ms >= 0
+      ? ` · challenge round trip ${result.rtt_ms} ms` : "";
+    $("peer-probe-state").textContent = `Authenticated just now${time} · not continuous presence`;
+  } else if (result.result === "unconfigured") {
+    $("peer-probe-state").textContent = "No configured route. Save a direct address first.";
+  } else if (result.result === "not_verified") {
+    $("peer-probe-state").textContent = "Could not authenticate peer · offline, unreachable or identity mismatch";
+  } else throw new Error("Unexpected peer probe status");
 }));
 $("peer-select").addEventListener("change", () => {
   renderConversation();

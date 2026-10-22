@@ -2,10 +2,13 @@
 //! Native functions delegate to the same pinned-contact / Olm / SQLCipher
 //! implementation as the CLI. No hosted directory, relay, telemetry or CDN.
 use aether_core::ContactCard;
-use aether_peer::{prepare_ratchet_prekeys, flush_ratchet_for, serve_tcp_until, ratchet_outbound_until, Profile};
+use aether_peer::{
+    authenticate_discovered_peer, prepare_ratchet_prekeys, flush_ratchet_for,
+    serve_tcp_until, ratchet_outbound_until, Profile,
+};
 use aether_ratchet::{RatchetStore, MAX_RATCHET_PLAINTEXT};
 use serde::Serialize;
-use std::{net::SocketAddr, path::Path, sync::Mutex, time::Duration};
+use std::{net::SocketAddr, path::Path, sync::Mutex, time::{Duration, Instant}};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use tauri::State;
 use zeroize::Zeroizing;
@@ -92,6 +95,22 @@ struct PeerRouteStatus {
     address: Option<String>,
     /// Deliberately NOT a reachability test: network/handshake state can change.
     reachability: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct PeerProbeStatus {
+    schema: &'static str,
+    /// authenticated, not_verified, or unconfigured; transient observation only.
+    result: &'static str,
+    address: Option<String>,
+    /// Total TCP-connect + signed challenge/proof round-trip (NOT delivery latency).
+    rtt_ms: Option<u64>,
+}
+
+impl PeerProbeStatus {
+    fn new(result: &'static str, address: Option<String>) -> Self {
+        Self { schema: "aether.desktop.peer-probe.v1", result, address, rtt_ms: None }
+    }
 }
 
 fn overview_for(profile: &Profile) -> Result<Overview, String> {
@@ -316,6 +335,59 @@ async fn get_peer_route_status(
     Ok(result)
 }
 
+/// On-demand authenticated reachability test. Only a pinned peer can satisfy
+/// its fresh Ed25519 challenge; success is a point-in-time proof, not a
+/// subscription to presence. No message payload, mailbox or relay is used.
+/// Timeouts cover the entire handshake, including a connected silent peer.
+async fn probe_trusted_peer(profile: Profile, recipient_id: String) -> Result<PeerProbeStatus, String> {
+    let lookup = profile.clone();
+    let (pinned, endpoint) = tauri::async_runtime::spawn_blocking(move || {
+        let pinned = lookup.contact(&recipient_id)
+            .map_err(|_| "Contact must be independently verified".to_string())?;
+        let address = lookup.store()
+            .and_then(|db| db.routes_for(&recipient_id))
+            .map_err(|_| "Cannot read local peer route".to_string())?
+            .into_iter().find(|r| r.scheme == "tcp")
+            .map(|r| r.address);
+        Ok::<_, String>((pinned, address))
+    }).await.map_err(|_| "Local peer lookup task failed".to_string())??;
+    let Some(address) = endpoint else {
+        return Ok(PeerProbeStatus::new("unconfigured", None));
+    };
+    // Treat malformed persisted addresses as unverified rather than resolving
+    // arbitrary hostnames, contacting a directory, or trusting stored state.
+    let Ok(socket) = address.parse::<SocketAddr>() else {
+        return Ok(PeerProbeStatus::new("not_verified", Some(address)));
+    };
+    let started = Instant::now();
+    let authenticated = matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            authenticate_discovered_peer(&profile, &pinned, socket),
+        ).await,
+        Ok(Ok(()))
+    );
+    let mut status = PeerProbeStatus::new(
+        if authenticated { "authenticated" } else { "not_verified" },
+        Some(address),
+    );
+    if authenticated {
+        status.rtt_ms = Some(started.elapsed().as_millis() as u64);
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn probe_peer(
+    state: State<'_, SessionState>, recipient_id: String,
+) -> Result<PeerProbeStatus, String> {
+    let (profile, epoch) = current_profile(&state)?;
+    let result = probe_trusted_peer(profile, recipient_id).await?;
+    // Do not return an identity/address observation after Lock/profile switch.
+    require_epoch(&state, epoch)?;
+    Ok(result)
+}
+
 #[tauri::command]
 async fn queue_ratchet_message(
     state: State<'_, SessionState>, recipient_id: String, plaintext: String,
@@ -359,7 +431,7 @@ pub fn run() {
             unlock_profile, lock_profile, get_overview, get_recent_inbox,
             get_recent_outbox, get_contacts, import_contact, set_direct_route,
             queue_ratchet_message, deliver_ratchet_now,
-            start_p2p, stop_p2p, p2p_status, get_peer_route_status,
+            start_p2p, stop_p2p, p2p_status, get_peer_route_status, probe_peer,
         ])
         .run(tauri::generate_context!())
         .expect("Aether desktop window failed to start");
@@ -369,6 +441,49 @@ pub fn run() {
 mod desktop_service_tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn probe_requires_verified_contact_and_saved_route() {
+        let base = tempdir().unwrap();
+        let alice = Profile::init(&base.path().join("alice"), "password123").unwrap();
+        let bob = Profile::init(&base.path().join("bob"), "password123").unwrap();
+        let card = bob.card().unwrap();
+        alice.add_verified_contact(&card, &card.id).unwrap();
+        let result = probe_trusted_peer(alice.clone(), card.id.clone()).await.unwrap();
+        assert_eq!(result.result, "unconfigured");
+        assert!(probe_trusted_peer(alice, "not-pinned".into()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_an_unproven_endpoint_and_authenticates_real_peer() {
+        let base = tempdir().unwrap();
+        let alice = Profile::init(&base.path().join("alice"), "password123").unwrap();
+        let bob = Profile::init(&base.path().join("bob"), "password123").unwrap();
+        let alice_card = alice.card().unwrap();
+        let bob_card = bob.card().unwrap();
+        alice.add_verified_contact(&bob_card, &bob_card.id).unwrap();
+        bob.add_verified_contact(&alice_card, &alice_card.id).unwrap();
+
+        // A reachable socket without the pinned signing key is NOT online.
+        let impostor = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let impostor_addr = impostor.local_addr().unwrap();
+        alice.store().unwrap().upsert_route(&bob_card.id, "desktop-tcp", "tcp", &impostor_addr.to_string(), 10).unwrap();
+        let false_proof = probe_trusted_peer(alice.clone(), bob_card.id.clone()).await.unwrap();
+        assert_eq!(false_proof.result, "not_verified");
+        drop(impostor);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        alice.store().unwrap().upsert_route(&bob_card.id, "desktop-tcp", "tcp", &addr.to_string(), 10).unwrap();
+        let receiver = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = aether_peer::receive_connection(tcp, &bob).await;
+        });
+        let proof = probe_trusted_peer(alice, bob_card.id.clone()).await.unwrap();
+        assert_eq!(proof.result, "authenticated");
+        assert!(proof.rtt_ms.is_some());
+        receiver.await.unwrap();
+    }
 
     #[tokio::test]
     async fn locking_invalidates_epoch_and_drops_profile() {

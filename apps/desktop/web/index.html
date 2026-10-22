@@ -12,7 +12,7 @@
   <div class="window">
     <aside class="sidebar">
       <div class="logo"><span class="logo-mark">✦</span><span>AETHER</span></div>
-      <div class="edition">DESKTOP · MVP 2.6</div>
+      <div class="edition">DESKTOP · MVP 2.7</div>
       <div class="nav active">◈ <span>Direct messages</span></div>
       <div class="nav">▤ <span>Trusted contacts</span></div>
       <div class="sidebar-bottom">
@@ -81,6 +81,9 @@
               <h2>Direct peer route</h2>
               <p class="subtle">Configure a trusted peer's reachable TCP listener. A saved route is not proof that the peer is online. No directory service is contacted.</p>
               <p id="peer-route-state" class="engine-state" role="status">Select a trusted contact to inspect its local route.</p>
+              <p id="peer-probe-state" class="engine-state" role="status">No authenticated connectivity check performed.</p>
+              <button class="outline" id="probe-peer" type="button" disabled>Check peer identity now</button>
+              <p class="subtle small">A successful check proves the pinned peer answered a fresh signed challenge at this address. The displayed challenge round-trip time is NOT message-delivery latency. A successful challenge does not guarantee continued connectivity or physical proximity; a forwarding attacker can relay it.</p>
               <form id="route-form" autocomplete="off">
                 <label for="peer-address">IP address and TCP port</label>
                 <input id="peer-address" type="text" placeholder="192.168.1.40:7878" spellcheck="false" required />

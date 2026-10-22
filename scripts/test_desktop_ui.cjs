@@ -22,11 +22,14 @@ class Element {
   const peer='b'.repeat(64), other='c'.repeat(64), calls=[];
   const savedRoutes=new Map();
   let imported=false, queued=false, delivered=false, running=false, extraIncoming=false;
+  let probeResult="authenticated";
   let pollCallback;
   let delayedInbox;
   let resolveDelayedInbox;
   let delayedRoute;
   let resolveDelayedRoute;
+  let delayedProbe;
+  let resolveDelayedProbe;
   const overview=()=>({schema:'aether.desktop.overview.v1',identity_fingerprint:'a'.repeat(64),queued:queued&&!delivered?1:0,delivered:delivered?1:0,received:1,sqlcipher_checked:true});
   const invoke=async (command, args) => {
     calls.push([command,args]);
@@ -41,6 +44,7 @@ class Element {
       case 'get_recent_outbox': return queued?[{recipient_id:peer,message_id:'m2',status:delivered?'delivered':'queued',sent_at_ms:3000}]:[];
       case 'import_contact': imported=true; return null;
       case 'set_direct_route': savedRoutes.set(args.recipientId,args.address); return null;
+      case 'probe_peer': return delayedProbe || {schema:'aether.desktop.peer-probe.v1',result:probeResult,address:savedRoutes.get(args.recipientId)||null,rtt_ms:probeResult==='authenticated'?37:null};
       case 'get_peer_route_status': return delayedRoute || {schema:'aether.desktop.peer-route.v1',
         configured:savedRoutes.has(args.recipientId),address:savedRoutes.get(args.recipientId)||null,
         reachability:'not_checked'};
@@ -91,6 +95,32 @@ class Element {
   await get('route-form').listeners.submit({preventDefault(){}});
   assert.ok(calls.some(([name,args])=>name==='set_direct_route'&&args.address==='127.0.0.1:7878'));
   assert.equal(get('peer-route-state').textContent.includes('reachability not checked'),true);
+  await get('probe-peer').listeners.click();
+  assert.ok(calls.some(([name,args])=>name==='probe_peer'&&args.recipientId===peer));
+  assert.equal(get('peer-probe-state').textContent.includes('challenge round trip 37 ms'), true,
+    'challenge RTT is displayed as a measured transient probe, not delivery latency');
+  assert.equal(get('peer-probe-state').textContent.includes('Authenticated just now'), true,
+    'signed challenge proof, not saved address, indicates transient authenticated reachability');
+  probeResult='not_verified';
+  await get('probe-peer').listeners.click();
+  assert.equal(get('peer-probe-state').textContent.includes('Could not authenticate'), true,
+    'unavailable or impostor socket must not look online');
+  // A slow probe must not re-label a DIFFERENT selected contact as verified.
+  delayedProbe = new Promise(resolve => { resolveDelayedProbe=resolve; });
+  const pendingPeerProbe = get('probe-peer').listeners.click();
+  await new Promise(resolve=>setImmediate(resolve));
+  get('peer-select').value=other;
+  get('peer-select').listeners.change();
+  await new Promise(resolve=>setImmediate(resolve));
+  resolveDelayedProbe({schema:'aether.desktop.peer-probe.v1',result:'authenticated',address:'127.0.0.1:7878'});
+  await pendingPeerProbe;
+  assert.equal(get('peer-probe-state').textContent,'No authenticated connectivity check performed.',
+    'late signed proof from another contact must not paint stale success');
+  assert.equal(get('probe-peer').disabled,true,'no route for newly selected contact');
+  delayedProbe=null;
+  get('peer-select').value=peer;
+  get('peer-select').listeners.change();
+  await new Promise(resolve=>setImmediate(resolve));
   get('compose').value='🙂'.repeat(513); // 2052 UTF-8 bytes
   const beforeLarge=calls.length;
   await get('send-form').listeners.submit({preventDefault(){}});
@@ -124,7 +154,16 @@ class Element {
   get('peer-select').listeners.change();
   pollCallback();
   await new Promise(resolve=>setImmediate(resolve));
+  // Even a still-in-flight probe cannot restore authenticated status or its
+  // clickable control once Lock has removed the UI and invalidated the epoch.
+  delayedProbe=new Promise(resolve => { resolveDelayedProbe=resolve; });
+  get('probe-peer').disabled=false; // route is configured at start of test
+  const pendingLockProbe = get('probe-peer').listeners.click();
+  await new Promise(resolve=>setImmediate(resolve));
   await get('lock').listeners.click();
+  resolveDelayedProbe({schema:'aether.desktop.peer-probe.v1',result:'authenticated',address:'192.0.2.4:7878'});
+  await pendingLockProbe;
+  assert.equal(get('probe-peer').disabled,true,'late completion must not re-enable locked control');
   resolveDelayedInbox([{sender_id:peer,message_id:'m3',plaintext:'SHOULD NEVER REAPPEAR'}]);
   resolveDelayedRoute({schema:'aether.desktop.peer-route.v1', configured:true,
     address:'192.0.2.5:1234',reachability:'not_checked'});
@@ -132,9 +171,11 @@ class Element {
   assert.equal(get('conversation').children.length,0,'plaintext must be removed from DOM on lock');
   assert.equal(get('contact-list').children.length,0,'contact data must be removed from DOM on lock');
   assert.equal(get('fingerprint').textContent,'');
+  assert.equal(get('peer-probe-state').textContent,'No authenticated connectivity check performed.',
+    'stale reachability state must be removed on lock');
   assert.equal(get('peer-route-state').textContent,'Unlock and select a trusted contact.',
     'late route result must never reveal old peer address after lock');
   assert.equal(calls.at(-1)[0],'lock_profile');
   assert.equal(get('conversation').children.length,0,'late local reads must never repaint on lock');
-  console.log('PASS: Aether 2.6 recent-message ordering, queued/delivered status, local route indication, P2P controls, safe rendering and lock race protection');
+  console.log('PASS: Aether 2.7 authenticated peer challenge, recent-message ordering, queued/delivered status, local route indication, P2P controls, safe rendering and lock race protection');
 })().catch(e=>{console.error(e);process.exit(1)});

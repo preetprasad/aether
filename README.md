@@ -1,3 +1,13 @@
+# Aether MVP 2.7 — On-demand authenticated peer reachability
+
+> **Status:** Rust/Tauri source extension; native build and networking tests **not yet verified** in this environment.
+
+MVP 2.7 adds **Check peer identity now** to the desktop peer route panel. It reuses the existing signed discovery challenge protocol for an on-demand authenticated TCP probe of a previously verified contact. A configured address alone is never labelled online. An accepted challenge proves the peer identity responded **at probe time**, but not a permanent live connection or physical proximity. The UI optionally shows **challenge RTT** after successful authentication; this is not message-delivery latency. Results are memory-only; no central server or message persistence. Peer selection, route refresh and locking invalidate any displayed previous probe status.
+
+Run: `node scripts/test_desktop_ui.cjs && python3 scripts/audit_desktop.py` for simulated frontend/static tests; `cargo test --workspace --all-targets && cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` for the real Rust tests on a machine with Cargo. See `docs/VERIFICATION_2_7.md`.
+
+---
+
 # Aether MVP 2.6 — Local Conversation Timeline and Peer Route Clarity
 
 **Release classification: source milestone, not a verified native binary.** This version builds on the complete MVP 2.5 Rust/Tauri repository. The architecture continues to require **zero centralized message or key storage**. Messages, queues, contacts, and cryptographic state reside exclusively on participating devices. The configured network routes are direct TCP connections, not hosted relay mailboxes.

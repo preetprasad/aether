@@ -47,3 +47,12 @@ counts; outbound pools periodically rotate Noise sessions. TCP admission
 requires a permit before accepting a socket; UDP datagrams are rate-limited
 before cryptography and storage. These are availability safeguards **not**
 proof of cryptographic forward secrecy or DoS immunity.
+
+## MVP 1.4 note — automatic ratchet retries
+
+Automatic v2 message delivery is opt-in by using `send-ratchet` and `run`; the
+legacy `send` format is **not** automatically upgraded. The v2 retry metadata is
+stored in encrypted device-local SQLCipher, not on a server. A signed receipt
+must still be verified before acknowledging delivery, even after a retry or
+reconnect. See `docs/MVP_1_4_AUTOMATIC_RATCHET.md`. Security review, formal
+wire compatibility and successful Rust execution are outstanding.

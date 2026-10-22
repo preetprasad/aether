@@ -26,6 +26,8 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DELIVERIES_PER_PASS: usize = 16;
 const MAX_PARALLEL_DELIVERIES: usize = 4;
+const MAX_RATCHET_PEERS_PER_PASS: usize = 4;
+const MAX_RATCHET_DUE_PER_PASS: usize = 8;
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PENDING_DISCOVERY_PROBES: usize = 8;
 const MAX_SESSION_ENVELOPES: usize = 2048;
@@ -364,7 +366,6 @@ pub async fn flush_ratchet_for(
     profile: &Profile, recipient: &ContactCard, override_tcp: Option<&str>,
 ) -> Result<(usize, usize)> {
     let mut delivered = 0usize;
-    let mut failed = 0usize;
     let own = profile.card()?;
     let (bundle, packets) = {
         let store = RatchetStore::open(profile.dir(), profile.identity())?;
@@ -394,10 +395,101 @@ pub async fn flush_ratchet_for(
                     .accept_delivery_receipt(&packet.message_id, recipient, &proof)?;
                 delivered += 1;
             }
-            None => failed += 1,
+            None => break, // don't overtake the first failed ratchet packet
         }
     }
-    Ok((delivered, failed))
+    // The returned remaining count includes unattempted packets.
+    let (remaining, _, _) = RatchetStore::open(profile.dir(), profile.identity())?.counts()?;
+    Ok((delivered, remaining as usize))
+}
+
+/// Result of one automatic v2 delivery pass. A v2 NoRoute is not an
+/// attempted network delivery, so it does not increment backoff.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RatchetDeliveryPass {
+    pub attempted: usize,
+    pub delivered: usize,
+    pub deferred: usize,
+    pub no_route: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RatchetAttempt {
+    Delivered,
+    Deferred,
+    NoRoute,
+}
+
+async fn attempt_due_ratchet_packet(profile: &Profile, packet: &RatchetPacket, now_ms: u64)
+    -> Result<RatchetAttempt>
+{
+    // Resolve the recipient from the user-pinned card before considering any
+    // address. Route discovery never silently establishes identity trust.
+    let pinned = profile.contact(&packet.to)?;
+    let routes: Vec<_> = profile.store()?.routes_for(&pinned.id)?
+        .into_iter().filter(|route| route.scheme == "tcp").collect();
+    if routes.is_empty() { return Ok(RatchetAttempt::NoRoute); }
+
+    let attempt = async {
+        let sender_bundle = RatchetStore::open(profile.dir(), profile.identity())?
+            .cached_signed_prekey(&profile.card()?)?;
+        let mut last_error = None;
+        for route in routes {
+            match send_ratchet_direct(&route.address, profile.identity(), packet,
+                &sender_bundle, &pinned).await {
+                Ok(proof) => {
+                    // The reply was already cryptographically verified in the
+                    // transport operation, and is verified AGAIN against the
+                    // immutable locally queued packet before the DB update.
+                    RatchetStore::open(profile.dir(), profile.identity())?
+                        .accept_delivery_receipt(&packet.message_id, &pinned, &proof)?;
+                    return Ok::<(), anyhow::Error>(());
+                }
+                Err(error) => { last_error = Some(error); }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no usable v2 TCP route")))
+    }.await;
+
+    match attempt {
+        Ok(()) => {
+            println!("Aether v2 delivered {} (recipient-signed ratchet receipt)", packet.message_id);
+            Ok(RatchetAttempt::Delivered)
+        }
+        Err(error) => {
+            // Opening a fresh SQLCipher handle also ensures no database handle
+            // is ever held across an await. A failed receipt does NOT mark the
+            // packet delivered, and never invokes the ratchet's encrypt().
+            let next = RatchetStore::open(profile.dir(), profile.identity())?
+                .defer_packet(&packet.message_id, now_ms)?;
+            eprintln!("Aether v2 deferred {} until {:?}: {error:#}", packet.message_id, next);
+            Ok(RatchetAttempt::Deferred)
+        }
+    }
+}
+
+/// Automatic delivery of locally queued v2 ciphertext. Due selection yields
+/// at most ONE packet per recipient, in persistent queue order, so later
+/// messages cannot overtake a failed earlier ratchet packet. Different peers
+/// may progress in parallel. No UDP or legacy-v1 fallback is allowed here.
+pub async fn deliver_ratchet_due_once(profile: &Profile, now_ms: u64)
+    -> Result<RatchetDeliveryPass>
+{
+    let pending = RatchetStore::open(profile.dir(), profile.identity())?
+        .due_packets(now_ms, MAX_RATCHET_DUE_PER_PASS)?;
+    let operations = stream::iter(pending.into_iter().map(|packet| async move {
+        attempt_due_ratchet_packet(profile, &packet, unix_time_ms()?).await
+    })).buffer_unordered(MAX_RATCHET_PEERS_PER_PASS);
+    tokio::pin!(operations);
+    let mut report = RatchetDeliveryPass::default();
+    while let Some(result) = operations.next().await {
+        match result? {
+            RatchetAttempt::Delivered => { report.attempted += 1; report.delivered += 1; }
+            RatchetAttempt::Deferred => { report.attempted += 1; report.deferred += 1; }
+            RatchetAttempt::NoRoute => { report.no_route += 1; }
+        }
+    }
+    Ok(report)
 }
 
 /// Fixed-window UDP admission protects expensive authentication, cryptography
@@ -561,6 +653,9 @@ pub async fn outbound_loop(profile: Profile, interval: Duration) -> Result<()> {
     loop {
         ticker.tick().await;
         deliver_due_once_with_registry(&profile, unix_time_ms()?, &transports).await?;
+        // Opt-in v2 packets are retried through the ratchet-only path, never
+        // silently converted to v1 or the experimental UDP datagram adapter.
+        deliver_ratchet_due_once(&profile, unix_time_ms()?).await?;
     }
 }
 
@@ -638,6 +733,10 @@ pub async fn accept_private_lan_beacon(
     } else {
         store.remove_route(&pinned.id, "lan-udp")?;
     }
+    if changed {
+        RatchetStore::open(profile.dir(), profile.identity())?
+            .wake_peer(&pinned.id, now_ms)?;
+    }
     Ok(changed)
 }
 
@@ -668,6 +767,10 @@ pub fn accept_lan_beacon(
     } else {
         // A previously discovered UDP route should no longer be used.
         store.remove_route(&beacon.peer_id, "lan-udp")?;
+    }
+    if changed {
+        RatchetStore::open(profile.dir(), profile.identity())?
+            .wake_peer(&beacon.peer_id, now_ms)?;
     }
     Ok(changed)
 }
@@ -821,6 +924,118 @@ mod tests {
     use aether_core::{encrypt_message, sign_receipt, verify_receipt};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
+
+    /// End-to-end automatic retry: no central server, no manual flush.
+    /// First attempt fails because Bob is offline, the sender restarts, and
+    /// newly reachable Bob receives two ratcheted packets in original order.
+    /// Finally a duplicate packet is re-sent after its ACK was already
+    /// verified; Bob's inbox must still contain only two messages.
+    #[tokio::test]
+    async fn automatic_v2_retry_survives_restart_and_preserves_order() -> Result<()> {
+        let da = tempdir()?;
+        let db = tempdir()?;
+        let alice = Profile::init(da.path(), "example-test-passphrase")?;
+        let bob = Profile::init(db.path(), "example-test-passphrase")?;
+        let alice_card = alice.card()?;
+        let bob_card = bob.card()?;
+        alice.add_contact(&bob_card)?;
+        bob.add_contact(&alice_card)?;
+        let now = unix_time_ms()?;
+        let alice_bundle = {
+            let mut a = RatchetStore::open(alice.dir(), alice.identity())?;
+            a.init_account(alice.identity())?;
+            a.create_prekey_bundle(alice.identity(), now)?
+        };
+        let bob_bundle = {
+            let mut b = RatchetStore::open(bob.dir(), bob.identity())?;
+            b.init_account(bob.identity())?;
+            b.create_prekey_bundle(bob.identity(), now)?
+        };
+        RatchetStore::open(alice.dir(), alice.identity())?
+            .import_prekey(&bob_card, &bob_bundle, now)?;
+        RatchetStore::open(bob.dir(), bob.identity())?
+            .import_prekey(&alice_card, &alice_bundle, now)?;
+        let first = RatchetStore::open(alice.dir(), alice.identity())?
+            .queue_with_cached_prekey(alice.identity(), &bob_card, "offline packet", now)?;
+        let second = RatchetStore::open(alice.dir(), alice.identity())?
+            .queue_with_cached_prekey(alice.identity(), &bob_card, "second packet", now+1)?;
+
+        // Reserve and release an ephemeral TCP port: Bob does not listen yet.
+        let reserved = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = reserved.local_addr()?.to_string();
+        drop(reserved);
+        alice.store()?.set_peer_endpoint(&bob_card.id, &endpoint)?;
+        let report = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
+        assert_eq!((report.attempted, report.deferred), (1, 1));
+        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?
+            .retry_metadata(&first.message_id)?.unwrap().0, 1);
+        // A second packet must not overtake the earlier failed packet.
+        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?
+            .retry_metadata(&second.message_id)?.unwrap().0, 0);
+        drop(alice);
+
+        // Bob comes online after Alice's process has restarted.
+        let alice = Profile::load(da.path(), "example-test-passphrase")?;
+        let receiver_socket = TcpListener::bind(&endpoint).await?;
+        let receiver = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (tcp, _) = receiver_socket.accept().await?;
+                receive_connection(tcp, &bob).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        let now = unix_time_ms()?;
+        // This models a changed/authenticated discovered direct route.
+        RatchetStore::open(alice.dir(), alice.identity())?
+            .wake_peer(&bob_card.id, now)?;
+        let first_pass = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
+        assert_eq!(first_pass.delivered, 1);
+        let second_pass = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
+        assert_eq!(second_pass.delivered, 1);
+        let sender_bundle = RatchetStore::open(alice.dir(), alice.identity())?
+            .cached_signed_prekey(&alice.card()?)?;
+        let duplicate_receipt = send_ratchet_direct(&endpoint, alice.identity(),
+            &first, &sender_bundle, &bob_card).await?;
+        RatchetStore::open(alice.dir(), alice.identity())?
+            .accept_delivery_receipt(&first.message_id, &bob_card, &duplicate_receipt)?;
+        receiver.await??;
+        let bob = Profile::load(db.path(), "example-test-passphrase")?;
+        assert_eq!(RatchetStore::open(bob.dir(), bob.identity())?.inbox_count()?, 2);
+        let counts = RatchetStore::open(alice.dir(), alice.identity())?.counts()?;
+        assert_eq!((counts.0, counts.1), (0, 2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_does_not_fall_back_to_udp_or_untrusted_routes() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "example-test-passphrase")?;
+        let bob = Identity::generate();
+        let now = unix_time_ms()?;
+        let bob_dir = tempdir()?;
+        let bob_bundle = {
+            let mut b = RatchetStore::open(bob_dir.path(), &bob)?;
+            b.init_account(&bob)?;
+            b.create_prekey_bundle(&bob, now)?
+        };
+        let alice_bundle = {
+            let mut a = RatchetStore::open(alice.dir(), alice.identity())?;
+            a.init_account(alice.identity())?;
+            a.create_prekey_bundle(alice.identity(), now)?
+        };
+        let bob_card = bob.contact_card()?;
+        alice.add_contact(&bob_card)?;
+        let mut a = RatchetStore::open(alice.dir(), alice.identity())?;
+        a.import_prekey(&bob_card, &bob_bundle, now)?;
+        a.import_prekey(&alice.card()?, &alice_bundle, now)?;
+        a.queue_with_cached_prekey(alice.identity(), &bob_card, "not over UDP", now)?;
+        drop(a);
+        alice.store()?.upsert_route(&bob_card.id, "udp-only", "udp", "127.0.0.1:17899", 10)?;
+        let report = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
+        assert_eq!((report.attempted, report.no_route), (0, 1));
+        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?.0, 1);
+        Ok(())
+    }
 
     /// End-to-end v2 *actual network* integration, not just an isolated Olm
     /// exercise: Noise TCP, pinned contacts, SQLCipher, signed v2 receipt,

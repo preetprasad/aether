@@ -8,7 +8,7 @@
 //! Explicit `send-ratchet` is v2-only; legacy `send` remains distinct.
 //! No automatic downgrade and no claim of a production security review.
 use aether_core::{verify_olm_prekey, verify_ratchet_receipt, ContactCard, Identity, RatchetReceipt};
-use aether_storage::open_ratchet_connection;
+use aether_storage::{open_ratchet_connection, retry_delay_ms};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,23 @@ impl RatchetStore {
                 peer_id TEXT PRIMARY KEY, bundle_json TEXT NOT NULL,
                 issued_at_ms INTEGER NOT NULL);"
         )?;
+        // In-place migration of existing device-local v1.3 SQLCipher databases.
+        // ALTER TABLE adds metadata only; it never changes stored packets or
+        // serialized Olm account/session pickles. Existing queued packets are
+        // eligible immediately, and delivery remains proof-gated.
+        let mut names = std::collections::HashSet::new();
+        {
+            let mut stmt = db.prepare("PRAGMA table_info(ratchet_outbox)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in rows { names.insert(name?); }
+        }
+        if !names.contains("attempt_count") {
+            db.execute_batch("ALTER TABLE ratchet_outbox ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if !names.contains("next_attempt_ms") {
+            db.execute_batch("ALTER TABLE ratchet_outbox ADD COLUMN next_attempt_ms INTEGER NOT NULL DEFAULT 0")?;
+        }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS due_ratchet_v2 ON ratchet_outbox(status, next_attempt_ms, peer_id)")?;
         Ok(Self { db })
     }
 
@@ -383,18 +400,97 @@ impl RatchetStore {
         Ok(packets)
     }
 
+    /// The oldest queued v2 packet per recipient is the only eligible packet.
+    /// Head-of-line scheduling intentionally prevents a later ratchet message
+    /// overtaking an earlier one after transient network failure. A different
+    /// recipient can still make progress independently. Never decrypts or
+    /// re-encrypts ciphertext to construct a delivery attempt.
+    pub fn due_packets(&self, now_ms: u64, limit: usize) -> Result<Vec<RatchetPacket>> {
+        let mut stmt = self.db.prepare(
+            "SELECT ro.packet_json FROM ratchet_outbox AS ro
+             WHERE ro.status='queued' AND ro.next_attempt_ms <= ?1
+             AND NOT EXISTS (
+                 SELECT 1 FROM ratchet_outbox AS older
+                 WHERE older.peer_id=ro.peer_id AND older.status='queued'
+                   AND older.rowid < ro.rowid
+             )
+             ORDER BY ro.next_attempt_ms ASC, ro.rowid ASC LIMIT ?2"
+        )?;
+        let rows = stmt.query_map(params![now_ms.min(i64::MAX as u64) as i64,
+            limit.min(16) as i64], |r| r.get::<_, String>(0))?;
+        let mut packets = Vec::new();
+        for row in rows {
+            let packet: RatchetPacket = serde_json::from_str(&row?)?;
+            packet.check()?;
+            packets.push(packet);
+        }
+        Ok(packets)
+    }
+
+    /// Record a failed network attempt in the local encrypted database.
+    /// Failure never modifies packet_json or Olm state. Retries are bounded,
+    /// exponentially backed off, and jittered per message ID.
+    pub fn defer_packet(&mut self, message_id: &str, now_ms: u64) -> Result<Option<u64>> {
+        let tx = self.db.transaction()?;
+        let old: Option<i64> = tx.query_row(
+            "SELECT attempt_count FROM ratchet_outbox
+             WHERE message_id=?1 AND status='queued'",
+            params![message_id], |r| r.get(0),
+        ).optional()?;
+        let Some(old) = old else { return Ok(None); };
+        let attempts = old.saturating_add(1).min(30);
+        let next = now_ms.saturating_add(retry_delay_ms(attempts as u32, message_id));
+        tx.execute(
+            "UPDATE ratchet_outbox SET attempt_count=?2, next_attempt_ms=?3
+             WHERE message_id=?1 AND status='queued'",
+            params![message_id, attempts, next.min(i64::MAX as u64) as i64],
+        )?;
+        tx.commit()?;
+        Ok(Some(next))
+    }
+
+    /// When a newly verified direct route appears, retry immediately. A
+    /// duplicate discovery beacon MUST NOT call this method: otherwise an
+    /// attacker could defeat retry backoff simply by replaying announcements.
+    pub fn wake_peer(&self, peer_id: &str, now_ms: u64) -> Result<usize> {
+        let changed = self.db.execute(
+            "UPDATE ratchet_outbox SET next_attempt_ms=?2
+             WHERE peer_id=?1 AND status='queued' AND next_attempt_ms>?2",
+            params![peer_id, now_ms.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(changed)
+    }
+
+    /// Returns the stored ciphertext bytes used for retry. Useful for
+    /// assertions that the ratchet state never advances on network failure.
+    pub fn retry_metadata(&self, message_id: &str) -> Result<Option<(u32, u64)>> {
+        self.db.query_row(
+            "SELECT attempt_count,next_attempt_ms FROM ratchet_outbox WHERE message_id=?1",
+            params![message_id], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u64>(1)?)),
+        ).optional().map_err(Into::into)
+    }
+
     /// Signed acknowledgements are verified against the pinned recipient and
     /// immutable packet bytes BEFORE changing any delivery state.
     pub fn accept_delivery_receipt(
         &mut self, message_id: &str, recipient: &ContactCard,
         receipt: &RatchetReceipt,
     ) -> Result<()> {
-        let packet = self.queued_packet(message_id)?;
+        // Multiple local processes may receive the same valid signed ACK.
+        // Verify against the persisted ciphertext even if another process
+        // already committed 'delivered', then update only a queued row.
+        let encoded: String = self.db.query_row(
+            "SELECT packet_json FROM ratchet_outbox WHERE message_id=?1",
+            params![message_id], |r| r.get(0),
+        )?;
+        let packet: RatchetPacket = serde_json::from_str(&encoded)?;
+        packet.check()?;
         verify_ratchet_receipt(
             receipt, &packet.message_id, &packet.from, recipient, &packet.sha256()?,
         )?;
         self.db.execute(
-            "UPDATE ratchet_outbox SET status='delivered' WHERE message_id=?1 AND peer_id=?2",
+            "UPDATE ratchet_outbox SET status='delivered'
+             WHERE message_id=?1 AND peer_id=?2 AND status='queued'",
             params![message_id, recipient.id],
         )?;
         Ok(())
@@ -455,6 +551,86 @@ fn save_session(tx: &Transaction<'_>, owner: &str, peer: &str, session: &Session
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn opening_legacy_v13_database_adds_retry_fields_without_losing_ciphertext() -> Result<()> {
+        let owner = Identity::generate();
+        let dir = tempdir()?;
+        {
+            let old = open_ratchet_connection(dir.path(), &owner)?;
+            old.execute_batch("CREATE TABLE ratchet_outbox (
+                message_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL,
+                packet_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
+                CHECK(status IN ('queued','delivered')))")?;
+            old.execute("INSERT INTO ratchet_outbox(message_id,peer_id,packet_json)
+                VALUES ('old-packet','old-contact','immutable-ciphertext')", [])?;
+        }
+        let upgraded = RatchetStore::open(dir.path(), &owner)?;
+        let (attempts, next) = upgraded.retry_metadata("old-packet")?.unwrap();
+        assert_eq!((attempts, next), (0, 0));
+        let original: String = upgraded.db.query_row(
+            "SELECT packet_json FROM ratchet_outbox WHERE message_id='old-packet'",
+            [], |r| r.get(0),
+        )?;
+        assert_eq!(original, "immutable-ciphertext");
+        // Idempotent migration; reopening must not reset retry metadata.
+        drop(upgraded);
+        let twice = RatchetStore::open(dir.path(), &owner)?;
+        assert_eq!(twice.retry_metadata("old-packet")?, Some((0, 0)));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_scheduling_is_durable_and_enforces_per_peer_order() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let carol = Identity::generate();
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let carol_dir = tempdir()?;
+        let mut a = RatchetStore::open(alice_dir.path(), &alice)?;
+        a.init_account(&alice)?;
+        let bob_bundle = {
+            let mut b = RatchetStore::open(bob_dir.path(), &bob)?;
+            b.init_account(&bob)?;
+            b.create_prekey_bundle(&bob, 1_000)?
+        };
+        let carol_bundle = {
+            let mut c = RatchetStore::open(carol_dir.path(), &carol)?;
+            c.init_account(&carol)?;
+            c.create_prekey_bundle(&carol, 1_000)?
+        };
+        let one = a.queue_outgoing(&alice, &bob.contact_card()?, &bob_bundle, "first", 1_001)?;
+        let two = a.queue_outgoing(&alice, &bob.contact_card()?, &bob_bundle, "second", 1_002)?;
+        let three = a.queue_outgoing(&alice, &carol.contact_card()?, &carol_bundle, "third", 1_003)?;
+        let initially = a.due_packets(2_000, 16)?;
+        assert_eq!(initially.len(), 2); // oldest Bob + oldest Carol
+        assert!(initially.iter().any(|p| p.message_id == one.message_id));
+        assert!(initially.iter().any(|p| p.message_id == three.message_id));
+        assert!(!initially.iter().any(|p| p.message_id == two.message_id));
+        let original = serde_json::to_string(&a.queued_packet(&one.message_id)?)?;
+        let deadline = a.defer_packet(&one.message_id, 2_000)?.unwrap();
+        assert!(deadline > 2_000);
+        assert!(!a.due_packets(2_001, 16)?.iter().any(|p| p.to == bob.contact_card().unwrap().id));
+        drop(a);
+        let mut reopened = RatchetStore::open(alice_dir.path(), &alice)?;
+        assert_eq!(reopened.retry_metadata(&one.message_id)?, Some((1, deadline)));
+        assert_eq!(serde_json::to_string(&reopened.queued_packet(&one.message_id)?)?, original);
+        // An authenticated, changed route may explicitly wake this peer.
+        assert_eq!(reopened.wake_peer(&bob.contact_card()?.id, 2_005)?, 1);
+        assert_eq!(reopened.retry_metadata(&one.message_id)?, Some((1, 2_005)));
+        let due = reopened.due_packets(2_005, 16)?;
+        assert!(due.iter().any(|p| p.message_id == one.message_id));
+        assert!(!due.iter().any(|p| p.message_id == two.message_id));
+        let receipt = aether_core::sign_ratchet_receipt(
+            &bob, &one.message_id, &one.from, &one.sha256()?,
+        )?;
+        reopened.accept_delivery_receipt(&one.message_id, &bob.contact_card()?, &receipt)?;
+        reopened.accept_delivery_receipt(&one.message_id, &bob.contact_card()?, &receipt)?;
+        let due = reopened.due_packets(2_005, 16)?;
+        assert!(due.iter().any(|p| p.message_id == two.message_id));
+        Ok(())
+    }
 
     #[test]
     fn pinning_rejects_tampered_and_substituted_prekeys() -> Result<()> {

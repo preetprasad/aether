@@ -1,3 +1,34 @@
+# Aether MVP 1.4 — Automatic, serverless ratcheted delivery
+
+> **Source release; no successful Rust compilation or end-to-end execution has been verified in this environment.** Experimental cryptographic software, not recommended for sensitive communications. **Absolutely no central-server message storage or hosted mailbox.**
+
+## New in 1.4
+
+- **Automatic v2 retries in `aether-cli run`:** a local background delivery pass checks the encrypted ratchet outbox, uses direct pinned Noise TCP routes, and verifies recipient-signed receipts. **No manual `flush-ratchet` needed.** Legacy v1 traffic remains logically separate with no protocol downgrade.
+- **Crash-persistent retry deadlines:** `ratchet_outbox` gains two additive SQLCipher columns, `attempt_count` and `next_attempt_ms`. Existing 1.3 encrypted profiles are upgraded in place without rewriting keys, ratchet state or already-encrypted packets. Back up and stop old processes first.
+- **Strict per-peer ordering:** a newer queued message cannot overtake an undelivered older v2 message; up to four **different** peers can progress in parallel. TCP-only for v2 (UDP-only routes are ignored).
+- **Lost-ACK safety:** retries transmit exactly the same previously committed Olm ciphertext. Signed receipt verification is idempotent; receiver deduplicates retransmissions.
+- **Route wake-ups:** a newly configured TCP address or changed authenticated LAN route can make queued packets eligible immediately, without permitting repeated beacons to defeat backoff.
+- **Tests and CI:** Rust tests for database migration, restart recovery, scheduling, signed receipts, delivery and UDP non-fallback; a new offline-to-online CLI demo is part of CI.
+
+### Build and try
+
+```bash
+cd aether-mvp-1.4
+cargo fmt --all --check
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+bash examples/mvp-1.4-automatic-ratchet-demo.sh
+```
+
+A real setup requires separate encrypted Alice/Bob profile directories, independently **verified pinned public contact cards**, and directly exchanged signed Olm prekeys (see 1.3 setup below). Start `aether-cli run` for Alice and `aether-cli listen` for Bob. Alice can queue ciphertext offline using `send-ratchet`; when a direct TCP route becomes reachable, Alice's daemon will retry automatically. Messages and ratchet state are persisted only in device-local SQLCipher. No hosted relay, mailboxes or directory services are used.
+
+**Known limits:** Cargo/Rustc and registry dependencies are unavailable for execution in this environment; only static checks are possible. Concurrent daemon + manual flush still needs an atomic per-peer sending lease to avoid redundant wire sends. This Olm experiment remains unaudited, lacks proper multi-device ratchet recovery, and does not imply post-quantum security. See [MVP 1.4 design and threat notes](docs/MVP_1_4_AUTOMATIC_RATCHET.md).
+
+---
+
+## Previous milestone — MVP 1.3
+
 # Aether MVP 1.3 — Explicit ratcheted messaging over direct Noise TCP
 
 > **Rust source implementation; compilation and runtime remain UNVERIFIED here.** Aether is an experimental, unaudited security prototype, not suitable for sensitive communications. **No central server, centralized directory, hosted mailbox, message history service, or central message storage.**

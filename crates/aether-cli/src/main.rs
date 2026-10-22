@@ -301,6 +301,7 @@ async fn main() -> Result<()> {
             let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?; // only persist routes for a pinned identity
             profile.store()?.set_peer_endpoint(&to, &address)?;
+            RatchetStore::open(&dir, profile.identity())?.wake_peer(&to, aether_peer::unix_time_ms()?)?;
             println!("Saved direct route to {to}: {address} on this device only.");
             println!("Note: the route is not cryptographic identity verification.");
         }
@@ -308,6 +309,9 @@ async fn main() -> Result<()> {
             let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?;
             profile.store()?.upsert_route(&to, &name, &transport, &address, priority)?;
+            if transport == "tcp" {
+                RatchetStore::open(&dir, profile.identity())?.wake_peer(&to, aether_peer::unix_time_ms()?)?;
+            }
             println!("Local route {name}: {transport}://{address} (priority {priority}) for {to}");
         }
         Command::RemoveRoute { dir, to, name } => {
@@ -350,7 +354,7 @@ async fn main() -> Result<()> {
                 })
             } else { None };
             println!("Local-first daemon: no central connection or central message storage.");
-            println!("Polling local outbox every {poll_ms} ms. Press Ctrl+C to stop.");
+            println!("Polling both local v1 and ratcheted v2 outboxes every {poll_ms} ms. Press Ctrl+C to stop.");
             run_device_with_discovery(profile, &bind, udp_bind.as_deref(), Duration::from_millis(poll_ms), discovery).await?;
         }
         Command::Flush { dir, to, peer } => {

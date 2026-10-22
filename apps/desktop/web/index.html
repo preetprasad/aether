@@ -12,7 +12,7 @@
   <div class="window">
     <aside class="sidebar">
       <div class="logo"><span class="logo-mark">✦</span><span>AETHER</span></div>
-      <div class="edition">DESKTOP · MVP 2.4</div>
+      <div class="edition">DESKTOP · MVP 2.5</div>
       <div class="nav active">◈ <span>Direct messages</span></div>
       <div class="nav">▤ <span>Trusted contacts</span></div>
       <div class="sidebar-bottom">
@@ -35,7 +35,7 @@
           <input id="secret" type="password" placeholder="Enter passphrase" required autocomplete="off" />
           <button class="primary" id="unlock" type="submit">Unlock local profile →</button>
         </form>
-        <p class="notice">Experimental development build. Initial profile creation uses the Rust CLI; the incoming peer listener can be controlled here after unlock.</p>
+        <p class="notice">Experimental build. Create your encrypted profile with the CLI once; incoming TCP listening and v2 retries run in this desktop app.</p>
       </section>
       <section id="unlocked-panel" class="hidden">
         <div class="identity"><span>YOUR DEVICE IDENTITY</span><code id="fingerprint"></code></div>
@@ -60,17 +60,21 @@
                 </form>
               </details>
             </section>
-            <section class="main-card">
-              <h2>Receive direct messages</h2>
-              <p class="subtle">The listener runs on this device and stops when you lock the profile. It is not a relay or hosted mailbox.</p>
-              <label for="listen-address">Local TCP bind address</label>
-              <input id="listen-address" type="text" value="127.0.0.1:7878" placeholder="127.0.0.1:7878" spellcheck="false" />
-              <p id="listener-status" role="status" aria-live="polite">Listener stopped</p>
-              <div class="composer-actions">
-                <button id="start-listener" class="primary" type="button">Start listening</button>
-                <button id="stop-listener" class="outline" type="button" disabled>Stop listening</button>
-              </div>
-              <p class="subtle small">Use 127.0.0.1 for testing on one PC. For other devices on your LAN, bind to your local interface and allow the port through your firewall.</p>
+            <section class="main-card" id="peer-service-panel">
+              <h2>Direct P2P engine</h2>
+              <p class="subtle">Start an on-device TCP listener and automatic ratcheted-message retries. No central server or stored relay.</p>
+              <p id="p2p-state" class="engine-state" role="status">Stopped · messages stay encrypted locally</p>
+              <form id="p2p-form" autocomplete="off">
+                <label for="p2p-bind">Listen on this device (numeric IP:port)</label>
+                <input id="p2p-bind" type="text" value="127.0.0.1:7878" required spellcheck="false" />
+                <label for="p2p-poll">Retry interval (milliseconds)</label>
+                <input id="p2p-poll" type="number" value="1000" min="100" max="60000" required />
+                <div class="composer-actions">
+                  <button class="primary" id="start-p2p" type="submit">Start P2P</button>
+                  <button class="outline" id="stop-p2p" type="button">Stop P2P</button>
+                </div>
+              </form>
+              <p class="subtle small">127.0.0.1 accepts only this computer. To receive from another device, deliberately bind to a suitable LAN interface or 0.0.0.0 and allow the OS firewall. Only pinned peers can complete the Noise handshake.</p>
             </section>
             <section class="main-card">
               <h2>Direct peer route</h2>
@@ -96,7 +100,7 @@
                   <button class="primary" id="send" type="submit">Encrypt & queue</button>
                   <button class="outline" id="deliver" type="button">Deliver now</button>
                 </div>
-                <p class="subtle small">Queueing persists ciphertext in device-local SQLCipher. Deliver now tries a direct Noise TCP route. Offline queues can later be retried with the CLI daemon.</p>
+                <p class="subtle small">Queueing persists ciphertext in device-local SQLCipher. Deliver now tries a direct Noise TCP route. When the P2P engine is running, it retries v2 messages automatically.</p>
               </form>
             </section>
           </div>

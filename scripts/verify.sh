@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MVP 2.4 reproducible real Rust gate (macOS/Linux/Windows Bash).
+# MVP 2.5 reproducible real Rust gate (macOS/Linux/Windows Bash).
 # Unlike scripts/audit_source.py, this requires Cargo and actually executes tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -21,6 +21,10 @@ cargo fmt --all
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
+# Native Tauri compilation requires separate platform prerequisites; run on macOS.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+fi
 cargo clippy --workspace --all-targets
 if [[ "${1:-}" == '--full' ]]; then
   bash examples/mvp-2.3-snapshot-smoke.sh

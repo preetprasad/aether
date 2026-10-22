@@ -23,10 +23,14 @@ bridge=(root/'apps/desktop/src-tauri/src/lib.rs').read_text()
 required=['unlock_profile','lock_profile','get_recent_inbox','get_recent_outbox','get_contacts',
           'import_contact','set_direct_route','queue_ratchet_message','deliver_ratchet_now',
           'spawn_blocking','epoch','add_verified_contact','prepare_ratchet_prekeys','flush_ratchet_for',
-          'start_listener','stop_listener','get_listener_status','serve_listener']
+          'start_p2p','stop_p2p','p2p_status','terminate_session','finish_service']
 assert all(name in bridge for name in required)
 assert 'MAX_RATCHET_PLAINTEXT' in bridge and 'SocketAddr' in bridge
-assert 'task.abort()' in bridge and 'TcpListener::bind' in bridge
+peer=(root/'crates/aether-peer/src/lib.rs').read_text()
+assert 'serve_tcp_until' in peer and 'ratchet_outbound_until' in peer
+assert 'connections.abort_all()' in peer
+assert 'watch::Receiver<bool>' in peer
+assert '127.0.0.1:7878' in (root/'apps/desktop/web/index.html').read_text()
 ratchet=(root/'crates/aether-ratchet/src/lib.rs').read_text()
 assert 'recent_inbox_messages(50)' in bridge
 assert 'recent_outbox_status(50)' in bridge
@@ -42,4 +46,4 @@ with tempfile.TemporaryDirectory() as d:
     out=db.execute('SELECT message_id,peer_id,status FROM ratchet_outbox ORDER BY rowid DESC LIMIT ?1',(50,)).fetchall()
     inc=db.execute('SELECT message_id,peer_id,plaintext FROM ratchet_inbox ORDER BY rowid DESC LIMIT ?1',(50,)).fetchall()
     assert len(out)==len(inc)==50 and out[0][0]=='119' and inc[-1][0]=='70'
-print('PASS: Aether 2.4 static Tauri bridge/privacy checks and SQLite query semantics (not a native build)')
+print('PASS: Aether 2.5 static Tauri bridge/privacy checks and SQLite query semantics (not a native build)')

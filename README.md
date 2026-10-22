@@ -1,3 +1,54 @@
+# Aether MVP 2.5 — Embedded Desktop P2P Engine (source milestone)
+
+**Architecture remains:** direct device-to-device Noise IK TCP, pinned contacts, Olm ratcheted envelopes, device-local SQLCipher/vault and **zero central servers or central message storage**. The desktop now controls incoming peer connections and v2 outgoing retries, so users do **not** need a separate CLI `listen` or `run` process.
+
+> **Verification:** Frontend JavaScript interaction tests and local source audits passed in this environment. **Cargo, rustc and native Tauri execution are unavailable** here: the new Rust code has not been compiled or run. This is experimental source code, **not a production-secure messenger**.
+
+## New in 2.5
+
+- **Start P2P / Stop P2P** buttons in the desktop window. Native Rust binds the requested local numeric TCP socket first; a failed bind is shown to the user without launching a worker. Default `127.0.0.1:7878` is loopback-only. For access from another device, explicitly select a reachable LAN interface address or `0.0.0.0` and configure firewalls; this exposes an authenticated listener to the network.
+- The desktop owns a **cancellable direct TCP accept loop** with at most 32 concurrent handlers. Locking/swapping the profile cancels and awaits the listener, aborts in-flight handlers and releases the socket. The encrypted message database and queued ciphertext are not deleted when the listener stops.
+- While running, an **on-device v2-only retry worker** checks the SQLCipher outbox (100–60,000 ms selectable interval). It never downgrades ratcheted v2 messages to legacy v1 or UDP and uses existing signed delivery receipts, per-recipient leases and backoff mechanisms.
+- The UI periodically refreshes its **device-local** status/inbox; it never uses hosted APIs, browser storage or unsafe HTML rendering. Late responses after Lock cannot repaint the former profile's inbox.
+- Existing manual **Deliver now** is retained. The CLI continues to be useful for profile creation, diagnostics and troubleshooting, but is no longer needed for background inbound messaging while the desktop is unlocked and its P2P engine is running.
+
+### Build on macOS
+
+Install Rust plus the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) and use a development build:
+
+```bash
+cd aether-mvp-2.5
+python3 scripts/audit_source.py
+python3 scripts/audit_desktop.py
+node scripts/test_desktop_ui.cjs
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo install tauri-cli --version '^2' --locked
+cd apps/desktop
+cargo tauri dev
+```
+
+### First desktop-to-desktop conversation
+
+1. Create each device profile once with the CLI `aether-cli init --dir ./alice` / `./bob`; protect each profile with a separate passphrase and retain backups safely. Extract only public contact cards using `aether-cli card`. Verify the fingerprints through a **separate trusted channel** before importing either card.
+2. Open Aether desktop on both computers and unlock each profile. Import and pin each other's verified public contact card under **Trusted contacts**.
+3. On Bob's desktop select **Start P2P** and bind to Bob's reachable LAN address, e.g. `192.168.1.40:7878`. On Alice's desktop start P2P on Alice's own reachable address with a distinct address/port. If both peers are on one computer, use two desktop instances with different profile directories and different ports.
+4. In Alice's desktop select Bob, save Bob's LAN `IP:port` under **Direct peer route** and send a message. With Bob online, Aether can fetch his signed prekey over Noise TCP if needed. The queued ciphertext is retried automatically by Alice's desktop daemon.
+5. Bob's inbox updates through local polling while unlocked. Stop P2P or lock either profile to stop its own inbound listener/worker. Alice's ciphertext remains queued until Bob becomes reachable again; without an intermediary there is no delivery while both endpoints are unreachable.
+
+Never run `aether-cli run` and the desktop's P2P listener on the **same port** at the same time. On LAN, some firewalls or network isolation settings may prevent direct connectivity. Public-internet reachability may require NAT traversal or port-forwarding, which 2.5 does not implement.
+
+## Security / deployment boundaries
+
+The prototype still depends on manual authenticated contact exchange, does not conceal IP addresses or traffic timing, lacks hardened OS keychain integration and comprehensive rollback protection, and has not received a cryptographic audit. A successful transport handshake does not imply human identity verification. A logged-in local user or operating-system compromise can access memory and device storage. Do not use this version for sensitive communications.
+
+Full details: [MVP 2.5 architecture](docs/MVP_2_5_DESKTOP_ENGINE.md) and [verification report](docs/VERIFICATION_2_5.md).
+
+---
+
+## Historical MVP 2.4 documentation (preserved)
+
 # Aether MVP 2.4 — Interactive Desktop Messaging (source milestone)
 
 **Architecture:** Direct P2P · Rust · pinned contacts · vodozemac Olm ratchet · Noise IK TCP · device-local SQLCipher · **no central server or hosted message storage**.
@@ -14,10 +65,9 @@ The Tauri desktop window is no longer read-only:
 - Compose 1–2,048 UTF-8 bytes; encrypt with the existing Olm session, storing ciphertext and advanced ratchet state in one SQLCipher transaction. If no session/key exists, an authenticated direct prekey fetch can occur when the peer is reachable. No legacy-message downgrade.
 - Queue while offline using a previously usable cryptographic session/prekey, manually attempt `Deliver now` over direct Noise IK TCP, and display signed-receipt delivery status.
 - Read up to 50 locally decrypted incoming entries and 50 outgoing ciphertext statuses. Sent message **plaintext is not saved again** just to display it in the UI. The outgoing list shows message IDs and statuses instead.
-- Start and stop a direct TCP listener inside the desktop application (bind errors are reported before success); the listener and its owned connection tasks are cancelled when the profile is locked. A separate CLI listener is no longer needed for that instance.
-- Clear visible plaintext and contact data immediately on lock. The Rust backend clears its unlocked profile for new operations; *already-started outbound native I/O may finish after lock* and OS memory remnants are not guaranteed erased.
+- Clear visible plaintext and contact data immediately on lock. The Rust backend clears its unlocked profile for new operations; *already-started native I/O may finish after lock* and OS memory remnants are not guaranteed erased.
 
-The desktop can run its **own direct TCP listener**. Press **Start listening** after unlock; use `127.0.0.1:7878` for one-computer tests or a LAN-reachable local bind address for two computers. Locking the profile stops the desktop listener and its owned active peer sessions. You can instead run the CLI `listen` or `run` process, but **do not bind both to the same port**. The local encrypted database remains device-owned.
+The desktop app does not launch a background listener. Receive messages by running the existing **Rust CLI `listen` or `run` process** for that same profile on a separate terminal. The CLI and desktop application share the device's encrypted local database. Do not use multiple daemons on the same listener socket.
 
 ## Build and try on macOS
 
@@ -41,13 +91,13 @@ cargo tauri dev
 1. Create two profiles with the **CLI** (`aether-cli init --dir ./alice`, `aether-cli init --dir ./bob`), using a strong, distinct passphrase for each. For an already-created profile, skip initialization.
 2. Export a **public** contact card for each profile with `aether-cli card --dir ./bob --output bob-card.json` and share it outside Aether. Independently confirm fingerprints via a trusted second channel (for instance, by reading them aloud in person). The demo fixture's use of the same card file to obtain its expected fingerprint is **not** safe for real contact enrolment.
 3. Unlock Alice in the Tauri window. Under **Add a verified contact**, paste Bob's contact-card JSON and enter the independently confirmed fingerprint.
-4. Unlock Bob in a second Aether desktop instance and press **Start listening**, or run the CLI alternative `cargo run -p aether-cli -- listen --dir ./bob --bind 127.0.0.1:7878` in a separate terminal (from the project root). Also pin Alice's verified card on Bob's device so Bob authenticates Alice. On two computers use Bob's reachable LAN address and configure firewalls accordingly.
+4. Start Bob's incoming process from a separate terminal: `cargo run -p aether-cli -- listen --dir ./bob --bind 127.0.0.1:7878` (from the project root). Also pin Alice's verified card in Bob's contact list so Bob authenticates Alice. On two computers use Bob's reachable LAN address and configure firewalls accordingly.
 5. In Alice's desktop UI select Bob, save `127.0.0.1:7878` as a direct route, type a message, and select **Encrypt & queue**, then **Deliver now**. The send path can fetch Bob's signed prekey directly over Noise if this is their first contact.
 6. View Bob's ratcheted inbox with `aether-cli inbox-ratchet --dir ./bob`, or unlock Bob's profile in a second desktop instance and use Refresh.
 
 `aether-cli` may be invoked with `cargo run -p aether-cli -- <command>` from the repo root. Commands prompt for the passphrase through a hidden input. Never paste the passphrase into terminal arguments or command history. Some commands need explicit contact-card fingerprint checks before use.
 
-**Limitations:** This is a Tauri UI source integration, not an independently verified native build. The desktop has a manually controlled incoming listener and manual direct delivery, not an automatic outbound daemon or OS-backed credential manager. A newly initialized pair still needs to exchange their signed **identity contact cards** through an independently authenticated channel; encryption does not prove the human identity behind a public key. Ratchet session handling, OS key storage, rollback detection, and protocol security need additional review.
+**Limitations:** This is a Tauri UI source integration, not an independently verified native build. The desktop has manual direct delivery, not an embedded receiving daemon or OS-backed credential manager. A newly initialized pair still needs to exchange their signed **identity contact cards** through an independently authenticated channel; encryption does not prove the human identity behind a public key. Ratchet session handling, OS key storage, rollback detection, and protocol security need additional review.
 
 ## Verification
 

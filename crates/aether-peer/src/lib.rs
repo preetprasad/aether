@@ -21,7 +21,7 @@ use anyhow::{bail, Context, Result};
 use futures_util::{stream, SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
 use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, net::{SocketAddr, IpAddr}, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-use tokio::{net::{TcpListener, TcpStream, UdpSocket}, sync::Semaphore, task::JoinSet, time::timeout};
+use tokio::{net::{TcpListener, TcpStream, UdpSocket}, sync::{watch, Semaphore}, task::JoinSet, time::timeout};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
@@ -796,35 +796,90 @@ pub async fn serve_udp(profile: Profile, socket: UdpSocket) -> Result<()> {
 pub async fn listen(profile: Profile, bind: &str) -> Result<()> {
     let listener = TcpListener::bind(bind).await
         .with_context(|| format!("cannot bind direct listener to {bind}"))?;
-    serve_listener(profile, listener).await
-}
-
-/// Use an already-bound listener, so desktop callers can report bind errors
-/// *before* telling the UI that its direct peer listener has started.
-/// All active connection tasks are owned by this future. Cancelling it (for
-/// example, when a desktop profile is locked) drops the JoinSet and aborts
-/// its in-flight connections rather than leaving unlocked identity clones
-/// running as detached Tokio tasks.
-pub async fn serve_listener(profile: Profile, listener: TcpListener) -> Result<()> {
     println!("Aether direct peer listening at {}", listener.local_addr()?);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let mut connections = tokio::task::JoinSet::new();
     loop {
-        // Acquire capacity BEFORE accept; a full admission budget cannot
-        // accumulate an unbounded set of accepted but stalled connections.
+        // Acquire capacity BEFORE accepting a socket. Otherwise a flood could
+        // leave an unbounded number of already-accepted sockets waiting here.
         let permit = permits.clone().acquire_owned().await?;
         let (tcp, remote) = listener.accept().await?;
         let profile = profile.clone();
-        connections.spawn(async move {
+        tokio::spawn(async move {
             let _permit = permit;
             if let Err(error) = receive_connection(tcp, &profile).await {
                 eprintln!("Dropped connection from {remote}: {error:#}");
             }
         });
-        // Reap completed tasks opportunistically to avoid retaining all
-        // successful task metadata for the lifetime of a long-running daemon.
-        while let Some(result) = connections.try_join_next() {
-            if let Err(error) = result { eprintln!("Peer task exited: {error}"); }
+    }
+}
+
+/// MVP 2.5: desktop-owned direct TCP listener. It accepts a *prebound* socket
+/// so startup failures are returned to the UI synchronously. Every accepted
+/// connection is tracked; on profile lock we cancel the listener AND abort / join
+/// in-flight per-peer handlers. No detached listener can retain a cloned Profile.
+/// This method has no central relay, broker, or server-side durable state.
+pub async fn serve_tcp_until(
+    profile: Profile, listener: TcpListener, mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections: JoinSet<()> = JoinSet::new();
+    let result: Result<()> = loop {
+        if *stop.borrow() { break Ok(()); }
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() { break Ok(()); }
+            }
+            done = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(err)) = done {
+                    eprintln!("Direct TCP handler stopped: {err}");
+                }
+            }
+            accepted = async {
+                let permit = permits.clone().acquire_owned().await?;
+                let (stream, remote) = listener.accept().await?;
+                Ok::<_, anyhow::Error>((stream, remote, permit))
+            } => {
+                let (stream, remote, permit) = match accepted {
+                    Ok(value) => value,
+                    Err(err) => break Err(err),
+                };
+                let peer = profile.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    if let Err(err) = receive_connection(stream, &peer).await {
+                        eprintln!("Direct TCP peer {remote} disconnected: {err:#}");
+                    }
+                });
+            }
+        }
+    };
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+    result
+}
+
+/// Desktop-owned v2-only retry loop. The old experimental v1/UDP outbox is not
+/// touched by this GUI daemon. Every attempt reuses the locally stored ratchet
+/// ciphertext and requires the recipient's signed receipt.
+pub async fn ratchet_outbound_until(
+    profile: Profile, interval: Duration, mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    if interval < Duration::from_millis(100) || interval > Duration::from_secs(60) {
+        bail!("outbound interval must be between 100ms and 60s");
+    }
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if *stop.borrow() { return Ok(()); }
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() { return Ok(()); }
+            }
+            _ = ticker.tick() => {
+                deliver_ratchet_due_once(&profile, unix_time_ms()?).await?;
+            }
         }
     }
 }
@@ -1175,6 +1230,78 @@ mod tests {
     use aether_core::{encrypt_message, sign_receipt, verify_receipt};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
+
+    /// The desktop listener must stop accepting AND terminate active peer
+    /// handlers when the local profile locks; the port must be reusable.
+    #[tokio::test]
+    async fn desktop_owned_listener_releases_socket_and_peer_handlers() -> Result<()> {
+        let dir = tempdir()?;
+        let profile = Profile::init(dir.path(), "listener-test-passphrase")?;
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = tcp_listener.local_addr()?;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let daemon = tokio::spawn(serve_tcp_until(profile, tcp_listener, rx));
+        let mut untrusted = TcpStream::connect(address).await?;
+        // Keep a connection pending while stopping the profile. No handler
+        // or port reservation may survive a successful shutdown.
+        use tokio::io::AsyncWriteExt;
+        untrusted.write_all(&[0, 0, 0, 1]).await?;
+        tx.send(true)?;
+        tokio::time::timeout(Duration::from_secs(3), daemon).await???;
+        let rebound = TcpListener::bind(address).await?;
+        assert_eq!(rebound.local_addr()?, address);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_owned_retry_delivers_queued_v2_without_cli_flush() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "alice-test-passphrase")?;
+        let bob = Profile::init(bob_dir.path(), "bob-test-passphrase")?;
+        let alice_card = alice.card()?;
+        let bob_card = bob.card()?;
+        alice.add_contact(&bob_card)?;
+        bob.add_contact(&alice_card)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let (bob_tx, bob_rx) = tokio::sync::watch::channel(false);
+        let bob_server = tokio::spawn(serve_tcp_until(bob.clone(), listener, bob_rx));
+
+        assert_eq!(prepare_ratchet_prekeys(&alice, &bob_card, Some(&address)).await?,
+            PrekeyBootstrap::RefreshedDirect);
+        alice.store()?.upsert_route(&bob_card.id, "desktop-direct", "tcp", &address, 10)?;
+        RatchetStore::open(alice.dir(), alice.identity())?.queue_with_cached_prekey(
+            alice.identity(), &bob_card, "Aether 2.5 automatic v2 delivery", unix_time_ms()?
+        )?;
+        let (alice_tx, alice_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(ratchet_outbound_until(
+            alice.clone(), Duration::from_millis(100), alice_rx,
+        ));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if RatchetStore::open(alice.dir(), alice.identity())?.counts()?.1 == 1 {
+                    break Ok::<(), anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await??;
+        assert_eq!(RatchetStore::open(bob.dir(), bob.identity())?.inbox_count()?, 1);
+        let _ = alice_tx.send(true);
+        let _ = bob_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(3), worker).await???;
+        tokio::time::timeout(Duration::from_secs(3), bob_server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_retry_worker_rejects_unbounded_intervals() -> Result<()> {
+        let dir = tempdir()?;
+        let profile = Profile::init(dir.path(), "retry-test-passphrase")?;
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        assert!(ratchet_outbound_until(profile, Duration::from_millis(1), rx).await.is_err());
+        Ok(())
+    }
 
     /// First-contact message: no manual prekey-export/import/fetch commands.
     /// The trusted peer's direct Noise session supplies the signed bundle.

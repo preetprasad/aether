@@ -7,8 +7,9 @@ const api = () => {
   return window.__TAURI__.core.invoke;
 };
 let viewEpoch = 0;
+let loadSequence = 0;
+let serviceRunning = false;
 let contacts = [], inbox = [], outbox = [];
-let listenerRunning = false;
 const selectedPeer = () => $("peer-select").value;
 const shortId = (id) => `${id.slice(0, 12)}…${id.slice(-8)}`;
 const showError = (text) => { $("error").textContent = String(text || "Local operation failed"); $("error").classList.remove("hidden"); };
@@ -25,21 +26,17 @@ const busy = async (control, fn) => {
   control.disabled = true;
   try { await fn(); } catch (e) { showError(e); }
   finally {
-    if (control.id === "start-listener") control.disabled = listenerRunning;
-    else if (control.id === "stop-listener") control.disabled = !listenerRunning;
+    if (control.id === "start-p2p") control.disabled = serviceRunning || $("unlocked-panel").classList.contains("hidden");
+    else if (control.id === "stop-p2p") control.disabled = !serviceRunning || $("unlocked-panel").classList.contains("hidden");
     else control.disabled = false;
   }
 };
 const empty = (text) => { const p = document.createElement("p"); p.className = "empty"; p.textContent = text; return p; };
-const renderListenerStatus = (status) => {
-  const running = status?.running === true;
-  listenerRunning = running;
-  $("listener-status").textContent = running ? `Listening on ${status.address}` : "Listener stopped";
-  $("start-listener").disabled = running;
-  $("stop-listener").disabled = !running;
-};
 const showLocked = () => {
-  viewEpoch++;
+  viewEpoch++; loadSequence++; serviceRunning = false;
+  $("p2p-state").textContent = "Stopped · local keys are locked";
+  $("start-p2p").disabled = true;
+  $("stop-p2p").disabled = true;
   contacts = []; inbox = []; outbox = [];
   $("locked-panel").classList.remove("hidden");
   $("unlocked-panel").classList.add("hidden");
@@ -48,7 +45,6 @@ const showLocked = () => {
   ["queued", "delivered", "received"].forEach(id => { $(id).textContent = "—"; });
   ["compose", "contact-json", "contact-fingerprint", "peer-address", "secret"].forEach(id => { $(id).value = ""; });
   ["conversation", "contact-list", "peer-select"].forEach(id => $(id).replaceChildren());
-  renderListenerStatus({running:false,address:null});
   clearNotice();
 };
 const renderOverview = (data) => {
@@ -97,16 +93,25 @@ const renderConversation = () => {
     card.append(author,body,meta); dest.append(card);
   }
 };
+const renderP2pStatus = (status) => {
+  const running = !!status?.running;
+  serviceRunning = running;
+  $("p2p-state").textContent = running
+    ? `Running locally · ${status.address} · automatic v2 retries`
+    : "Stopped · messages remain in the encrypted local outbox";
+  $("start-p2p").disabled = running;
+  $("stop-p2p").disabled = !running;
+};
 const loadLocalData = async () => {
-  const epoch = viewEpoch;
-  const [overview, newContacts, newInbox, newOutbox, listenerStatus] = await Promise.all([
+  const epoch = viewEpoch, sequence = ++loadSequence;
+  const [overview, newContacts, newInbox, newOutbox, service] = await Promise.all([
     api()("get_overview"), api()("get_contacts"), api()("get_recent_inbox"),
-    api()("get_recent_outbox"), api()("get_listener_status")
+    api()("get_recent_outbox"), api()("p2p_status")
   ]);
-  if (epoch !== viewEpoch) return;
+  if (epoch !== viewEpoch || sequence !== loadSequence) return;
   renderOverview(overview);
   contacts=newContacts; inbox=newInbox; outbox=newOutbox;
-  renderContacts(); renderConversation(); renderListenerStatus(listenerStatus);
+  renderContacts(); renderConversation(); renderP2pStatus(service);
 };
 $("unlock-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -122,6 +127,29 @@ $("unlock-form").addEventListener("submit", async (event) => {
   });
 });
 $("refresh").addEventListener("click", () => busy($("refresh"), loadLocalData));
+$("p2p-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await busy($("start-p2p"), async () => {
+    const epoch = viewEpoch;
+    const bind = $("p2p-bind").value.trim();
+    const pollMs = Number($("p2p-poll").value);
+    if (!/^[0-9a-fA-F:.\[\]]+:[0-9]+$/.test(bind) || bind.length > 128)
+      throw new Error("Enter a numeric listen address, such as 127.0.0.1:7878");
+    if (!Number.isInteger(pollMs) || pollMs < 100 || pollMs > 60000)
+      throw new Error("Retry interval must be between 100 and 60000 milliseconds");
+    const result = await api()("start_p2p", { bind, pollMs });
+    if (epoch !== viewEpoch) return;
+    renderP2pStatus(result);
+    showNotice(`Direct P2P engine started on ${result.address}.`);
+  });
+});
+$("stop-p2p").addEventListener("click", () => busy($("stop-p2p"), async () => {
+  const epoch = viewEpoch;
+  const result = await api()("stop_p2p");
+  if (epoch !== viewEpoch) return;
+  renderP2pStatus(result);
+  showNotice("Direct P2P engine stopped. Queued ciphertext remains local.");
+}));
 $("peer-select").addEventListener("change", renderConversation);
 $("contact-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -170,22 +198,14 @@ $("deliver").addEventListener("click", () => busy($("deliver"), async () => {
   await loadLocalData();
   if (epoch === viewEpoch) showNotice(`${result.delivered} message(s) delivered directly; ${result.remaining_total} still queued on this device.`);
 }));
-$("start-listener").addEventListener("click", () => busy($("start-listener"), async () => {
-  const epoch = viewEpoch, bind = $("listen-address").value.trim();
-  if (!bind || bind.length > 128) throw new Error("Enter a local numeric IP:port listener address.");
-  const result = await api()("start_listener", {bind});
-  if (epoch !== viewEpoch) return;
-  renderListenerStatus(result);
-  showNotice("Direct TCP listener started on this device.");
-}));
-$("stop-listener").addEventListener("click", () => busy($("stop-listener"), async () => {
-  const epoch = viewEpoch;
-  const result = await api()("stop_listener");
-  if (epoch !== viewEpoch) return;
-  renderListenerStatus(result);
-  showNotice("Direct TCP listener stopped.");
-}));
 $("lock").addEventListener("click", async () => {
   clearError(); showLocked(); // Remove decrypted plaintext before awaiting IPC.
   try { await api()("lock_profile"); } catch (e) { showError(e); }
 });
+
+// Local-only refresh. The epoch and sequence checks prevent late responses from
+// repainting sensitive information after a lock or a newer refresh.
+setInterval(() => {
+  if ($("unlocked-panel").classList.contains("hidden")) return;
+  loadLocalData().catch(showError);
+}, 4000);

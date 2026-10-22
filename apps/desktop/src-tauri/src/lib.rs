@@ -1,12 +1,12 @@
-//! Aether MVP 2.4: local-only interactive desktop bridge.
+//! Aether MVP 2.5: local-only interactive desktop with cancellable P2P engine.
 //! Native functions delegate to the same pinned-contact / Olm / SQLCipher
 //! implementation as the CLI. No hosted directory, relay, telemetry or CDN.
 use aether_core::ContactCard;
-use aether_peer::{prepare_ratchet_prekeys, flush_ratchet_for, Profile};
+use aether_peer::{prepare_ratchet_prekeys, flush_ratchet_for, serve_tcp_until, ratchet_outbound_until, Profile};
 use aether_ratchet::{RatchetStore, MAX_RATCHET_PLAINTEXT};
 use serde::Serialize;
-use std::{net::SocketAddr, path::Path, sync::Mutex};
-use tokio::{net::TcpListener, task::JoinHandle};
+use std::{net::SocketAddr, path::Path, sync::Mutex, time::Duration};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use tauri::State;
 use zeroize::Zeroizing;
 
@@ -16,8 +16,54 @@ struct SessionState { inner: Mutex<UnlockedSession> }
 struct UnlockedSession {
     epoch: u64,
     profile: Option<Profile>,
-    incoming: Option<JoinHandle<()>>,
-    incoming_address: Option<String>,
+    peer_service: Option<PeerService>,
+}
+
+/// One daemon per unlocked desktop profile. No detached listeners: the
+/// JoinHandle and cancellation sender are owned by the lockable desktop state.
+struct PeerService {
+    address: SocketAddr,
+    cancel: watch::Sender<bool>,
+    task: JoinHandle<Result<(), String>>,
+}
+
+#[derive(Debug, Serialize)]
+struct PeerServiceStatus {
+    running: bool,
+    address: Option<String>,
+    auto_retry: bool,
+}
+
+async fn finish_service(mut peer: PeerService) {
+    let _ = peer.cancel.send(true);
+    // Normal stop drains active connections. A bounded wait prevents a hung
+    // worker from retaining identity keys after the user presses Lock.
+    if tokio::time::timeout(Duration::from_secs(3), &mut peer.task).await.is_err() {
+        peer.task.abort();
+        let _ = peer.task.await;
+    }
+}
+
+/// Invalidate the profile epoch BEFORE waiting for shutdown, so overlapping
+/// frontend reads cannot publish results from an old unlocked profile.
+async fn terminate_session(state: &SessionState) -> Result<u64, String> {
+    let (epoch, peer_service) = {
+        let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.profile = None;
+        (guard.epoch, guard.peer_service.take())
+    };
+    if let Some(peer) = peer_service { finish_service(peer).await; }
+    Ok(epoch)
+}
+
+async fn stop_service(state: &SessionState) -> Result<(), String> {
+    let service = {
+        let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
+        guard.peer_service.take()
+    };
+    if let Some(peer) = service { finish_service(peer).await; }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -39,8 +85,6 @@ struct OutboxEntry { message_id: String, recipient_id: String, status: String }
 struct QueuedMessage { message_id: String, status: &'static str }
 #[derive(Debug, Serialize)]
 struct DeliveryResult { delivered: usize, remaining_total: usize }
-#[derive(Debug, Serialize)]
-struct ListenerStatus { running: bool, address: Option<String> }
 
 fn overview_for(profile: &Profile) -> Result<Overview, String> {
     let store = RatchetStore::open(profile.dir(), profile.identity())
@@ -65,20 +109,12 @@ fn require_epoch(state: &SessionState, epoch: u64) -> Result<(), String> {
         Err("Profile was locked or switched".to_string())
     } else { Ok(()) }
 }
-fn lock_state(state: &SessionState) -> Result<u64, String> {
-    let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
-    guard.epoch = guard.epoch.wrapping_add(1);
-    if let Some(task) = guard.incoming.take() { task.abort(); }
-    guard.incoming_address = None;
-    guard.profile = None;
-    Ok(guard.epoch)
-}
 
 #[tauri::command]
 async fn unlock_profile(state: State<'_, SessionState>, profile_path: String, passphrase: String)
     -> Result<Overview, String>
 {
-    let epoch = lock_state(&state)?;
+    let epoch = terminate_session(&state).await?;
     if profile_path.is_empty() || profile_path.len() > 4096 || passphrase.len() > 4096 {
         return Err("Invalid profile path or passphrase".into());
     }
@@ -94,8 +130,77 @@ async fn unlock_profile(state: State<'_, SessionState>, profile_path: String, pa
     Ok(snapshot)
 }
 #[tauri::command]
-fn lock_profile(state: State<'_, SessionState>) -> Result<(), String> {
-    lock_state(&state).map(|_| ())
+async fn lock_profile(state: State<'_, SessionState>) -> Result<(), String> {
+    terminate_session(&state).await.map(|_| ())
+}
+
+/// Explicit opt-in: bind to localhost by default. Binding 0.0.0.0 exposes a
+/// direct listener on reachable interfaces but still authenticates pinned peers.
+/// Bind before committing worker state to make startup errors visible to UI.
+#[tauri::command]
+async fn start_p2p(
+    state: State<'_, SessionState>, bind: String, poll_ms: u64,
+) -> Result<PeerServiceStatus, String> {
+    let address: SocketAddr = bind.parse()
+        .map_err(|_| "Enter a numeric IP:port for the local listener".to_string())?;
+    if address.port() == 0 { return Err("Local listener port cannot be zero".into()); }
+    if !(100..=60_000).contains(&poll_ms) {
+        return Err("Retry interval must be between 100 and 60000 milliseconds".into());
+    }
+    let (profile, epoch) = current_profile(&state)?;
+    // A completed worker is not a live service. Join it before restarting,
+    // otherwise a previous transient error prevents the GUI from recovering.
+    let previous = {
+        let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
+        if guard.epoch != epoch { return Err("Profile changed during startup".into()); }
+        if guard.peer_service.as_ref().is_some_and(|p| !p.task.is_finished()) {
+            return Err("P2P engine already running".into());
+        }
+        guard.peer_service.take()
+    };
+    if let Some(previous) = previous { finish_service(previous).await; }
+    // A failed port reservation does not start an outgoing worker.
+    let listener = TcpListener::bind(address).await
+        .map_err(|_| "Cannot bind listener (address in use or not assigned to this device)".to_string())?;
+    let (cancel, rx) = watch::channel(false);
+    let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
+    if guard.epoch != epoch || guard.profile.is_none() {
+        return Err("Profile was locked or switched before listener startup".into());
+    }
+    if guard.peer_service.is_some() {
+        return Err("P2P engine already configured: stop it before starting again".into());
+    }
+    let task = tokio::spawn(async move {
+        let incoming = serve_tcp_until(profile.clone(), listener, rx.clone());
+        let outgoing = ratchet_outbound_until(profile, Duration::from_millis(poll_ms), rx);
+        tokio::select! {
+            incoming_result = incoming => incoming_result.map_err(|_| "Direct TCP listener stopped".to_string()),
+            outgoing_result = outgoing => outgoing_result.map_err(|_| "Local retry worker stopped".to_string()),
+        }
+    });
+    guard.peer_service = Some(PeerService { address, cancel, task });
+    Ok(PeerServiceStatus { running: true, address: Some(address.to_string()), auto_retry: true })
+}
+
+#[tauri::command]
+async fn stop_p2p(state: State<'_, SessionState>) -> Result<PeerServiceStatus, String> {
+    stop_service(&state).await?;
+    Ok(PeerServiceStatus { running: false, address: None, auto_retry: false })
+}
+
+#[tauri::command]
+fn p2p_status(state: State<'_, SessionState>) -> Result<PeerServiceStatus, String> {
+    let guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
+    if guard.profile.is_none() {
+        return Err("Unlock a local profile first".into());
+    }
+    let service = guard.peer_service.as_ref();
+    let running = service.is_some_and(|p| !p.task.is_finished());
+    Ok(PeerServiceStatus {
+        running,
+        address: if running { service.map(|p| p.address.to_string()) } else { None },
+        auto_retry: running,
+    })
 }
 #[tauri::command]
 async fn get_overview(state: State<'_, SessionState>) -> Result<Overview, String> {
@@ -213,63 +318,6 @@ async fn deliver_ratchet_now(
     Ok(DeliveryResult { delivered, remaining_total })
 }
 
-/// Starts only a direct listener on this desktop. No relay or background
-/// account service is contacted. Binding occurs before reporting success.
-#[tauri::command]
-async fn start_listener(
-    state: State<'_, SessionState>, bind: String,
-) -> Result<ListenerStatus, String> {
-    let socket: SocketAddr = bind.parse()
-        .map_err(|_| "Enter a numeric local IP:port for the listener".to_string())?;
-    if socket.port() == 0 { return Err("Listener port must be nonzero".into()); }
-    let (profile, epoch) = current_profile(&state)?;
-    {
-        let guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
-        if guard.incoming.as_ref().is_some_and(|task| !task.is_finished()) {
-            return Err("An incoming listener is already running".into());
-        }
-    }
-    let listener = TcpListener::bind(socket).await
-        .map_err(|_| "Could not bind incoming TCP listener; check address or port".to_string())?;
-    let bound = listener.local_addr().map_err(|_| "Could not read local bind address".to_string())?.to_string();
-    let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
-    if guard.epoch != epoch || guard.profile.is_none() { return Err("Profile was locked".into()); }
-    if guard.incoming.as_ref().is_some_and(|task| !task.is_finished()) {
-        return Err("An incoming listener is already running".into());
-    }
-    let task = tauri::async_runtime::spawn(async move {
-        if let Err(error) = aether_peer::serve_listener(profile, listener).await {
-            eprintln!("Aether direct listener stopped: {error:#}");
-        }
-    });
-    guard.incoming = Some(task);
-    guard.incoming_address = Some(bound.clone());
-    Ok(ListenerStatus { running: true, address: Some(bound) })
-}
-
-#[tauri::command]
-fn stop_listener(state: State<'_, SessionState>) -> Result<ListenerStatus, String> {
-    let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
-    if guard.profile.is_none() { return Err("Unlock a profile first".into()); }
-    if let Some(task) = guard.incoming.take() { task.abort(); }
-    guard.incoming_address = None;
-    Ok(ListenerStatus { running: false, address: None })
-}
-
-#[tauri::command]
-fn get_listener_status(state: State<'_, SessionState>) -> Result<ListenerStatus, String> {
-    let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
-    if guard.profile.is_none() { return Err("Unlock a profile first".into()); }
-    if guard.incoming.as_ref().is_some_and(|task| task.is_finished()) {
-        guard.incoming.take();
-        guard.incoming_address = None;
-    }
-    Ok(ListenerStatus {
-        running: guard.incoming.is_some(),
-        address: guard.incoming_address.clone(),
-    })
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -278,8 +326,29 @@ pub fn run() {
             unlock_profile, lock_profile, get_overview, get_recent_inbox,
             get_recent_outbox, get_contacts, import_contact, set_direct_route,
             queue_ratchet_message, deliver_ratchet_now,
-            start_listener, stop_listener, get_listener_status,
+            start_p2p, stop_p2p, p2p_status,
         ])
         .run(tauri::generate_context!())
         .expect("Aether desktop window failed to start");
+}
+
+#[cfg(test)]
+mod desktop_service_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn locking_invalidates_epoch_and_drops_profile() {
+        let dir = tempdir().unwrap();
+        let state = SessionState::default();
+        let profile = Profile::init(dir.path(), "test-password").unwrap();
+        {
+            let mut guard = state.inner.lock().unwrap();
+            guard.profile = Some(profile);
+        }
+        let before = current_profile(&state).unwrap().1;
+        terminate_session(&state).await.unwrap();
+        assert!(current_profile(&state).is_err());
+        assert!(require_epoch(&state, before).is_err());
+    }
 }

@@ -1,4 +1,4 @@
-name: Aether MVP 2.4 Rust + Interactive Desktop Messaging Gates
+name: Aether MVP 2.5 Rust + Embedded Desktop P2P Gates
 on: [push, pull_request]
 jobs:
   source-audit:
@@ -17,7 +17,7 @@ jobs:
         run: |
           python3 scripts/check_desktop_preview.py
           node --test apps/desktop-preview/tests/*.test.mjs
-      - name: Validate 2.4 interactive desktop UI and native bridge source
+      - name: Validate 2.5 local desktop P2P engine bridge and UI
         run: |
           python3 scripts/audit_desktop.py
           node --check apps/desktop/web/app.js
@@ -37,7 +37,7 @@ jobs:
         run: cargo fmt --all
       - name: Check compilation
         run: cargo check --workspace --all-targets
-      - name: Run tests
+      - name: Run tests (includes the embedded listener and retry-worker tests)
         run: cargo test --workspace --all-targets
       - name: Clippy
         run: cargo clippy --workspace --all-targets
@@ -98,3 +98,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Compile the native Tauri v2 shell (separate workspace)
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Test native desktop lock/worker lifecycle
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

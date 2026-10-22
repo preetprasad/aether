@@ -31,8 +31,14 @@ enum Command {
     MigrateStorage { #[arg(long)] dir: PathBuf },
     /// Display a shareable PUBLIC contact card, or write a JSON file.
     Card { #[arg(long)] dir: PathBuf, #[arg(long)] output: Option<PathBuf> },
-    /// Import a pinned contact; verify its fingerprint out of band first!
-    AddContact { #[arg(long)] dir: PathBuf, #[arg(long)] file: PathBuf },
+    /// Import contact only after verifying its fingerprint through a separate trusted channel.
+    AddContact {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] file: PathBuf,
+        /// Required, independently verified 64-character lowercase hex fingerprint.
+        #[arg(long, value_name = "FINGERPRINT")]
+        expect_fingerprint: String,
+    },
     /// Encrypt and persist locally. Optional --peer attempts immediate P2P delivery.
     Send {
         #[arg(long)] dir: PathBuf,
@@ -219,12 +225,13 @@ async fn main() -> Result<()> {
                 println!("Exported public card to {}", path.display());
             } else { println!("{json}"); }
         }
-        Command::AddContact { dir, file } => {
+        Command::AddContact { dir, file, expect_fingerprint } => {
             let profile = load_profile(&dir, password_file)?;
             let card = read_json(&file)?;
-            profile.add_contact(&card)?;
-            println!("Pinned contact {}", card.id);
-            println!("Verify the fingerprint over an independent trusted channel.");
+            // Fail closed: never store a newly encountered identity without an
+            // explicit expected value from an independently trusted channel.
+            profile.add_verified_contact(&card, &expect_fingerprint)?;
+            println!("Verified and pinned contact {}", card.id);
         }
         Command::Send { dir, to, text, stdin, peer } => {
             let plaintext = if stdin {
@@ -365,7 +372,7 @@ async fn main() -> Result<()> {
             // access only device-local SQLCipher files. Do not print secrets.
             profile.store()?;
             let report = RatchetStore::open(&dir, profile.identity())?.audit()?;
-            println!("Aether 2.0 local diagnostics: PASS");
+            println!("Aether 2.1 local diagnostics: PASS");
             println!("SQLCipher: unlocked; SQLite quick_check: ok");
             println!("v2 outbox: {}, inbox: {}, accounts: {}, sessions: {}, cached prekeys: {}",
                 report.outbox_packets, report.inbox_packets, report.accounts,

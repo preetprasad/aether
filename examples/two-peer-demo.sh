@@ -2,6 +2,8 @@
 # Alice and Bob each run on their OWN device profile. No central relay.
 # An actual P2P delivery occurs over TCP loopback as two independent processes.
 set -euo pipefail
+# TEST FIXTURES ONLY: generated local card IDs used below as expected fingerprints.
+# In real use, obtain the expected fingerprint independently (e.g. QR or voice).
 cd "$(dirname "$0")/.."
 BOB_PORT="${AETHER_DEMO_BOB_PORT:-17878}"
 ALICE_PORT="${AETHER_DEMO_ALICE_PORT:-17879}"
@@ -26,8 +28,8 @@ alice init --dir "$ROOT/alice"
 bob init --dir "$ROOT/bob"
 alice card --dir "$ROOT/alice" --output "$ROOT/alice.json"
 bob card --dir "$ROOT/bob" --output "$ROOT/bob.json"
-alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json"
-bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json"
+alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
+bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/alice.json")"
 BOB_ID="$(python3 -c 'import sys,json;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
 alice set-peer --dir "$ROOT/alice" --to "$BOB_ID" --address "127.0.0.1:$BOB_PORT"
 

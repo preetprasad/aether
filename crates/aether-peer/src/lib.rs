@@ -118,7 +118,29 @@ impl Profile {
         aether_storage::migrate_storage(&self.dir, self.identity.as_ref())
     }
 
-    pub fn add_contact(&self, card: &ContactCard) -> Result<()> {
+    /// Require a fingerprint obtained independently of the contact-card file.
+    /// A self-signature proves key consistency, not the human's identity.
+    /// Do NOT take `expected_fingerprint` from the same untrusted file or link.
+    pub fn add_verified_contact(&self, card: &ContactCard, expected_fingerprint: &str) -> Result<()> {
+        // Canonical lowercase hex prevents confusing alternate textual IDs.
+        if expected_fingerprint.len() != 64
+            || !expected_fingerprint.bytes().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        {
+            bail!("expected fingerprint must be exactly 64 lowercase hexadecimal characters");
+        }
+        card.verify()?;
+        if card.id != expected_fingerprint {
+            bail!("contact fingerprint does not match the independently verified fingerprint");
+        }
+        if card.id == self.card()?.id {
+            bail!("cannot import own identity as a contact");
+        }
+        self.add_contact(card)
+    }
+
+    /// Internal persistence method used after an explicit trust decision, and
+    /// by crate-local trusted fixture tests. Not available to external callers.
+    pub(crate) fn add_contact(&self, card: &ContactCard) -> Result<()> {
         card.verify()?;
         let dir = self.dir.join("contacts");
         private_directory(&dir)?;
@@ -1568,6 +1590,37 @@ mod tests {
         // A new one-second window restores both budgets, without persistence.
         assert!(gate.allow(first, start + Duration::from_secs(1)));
         assert!(gate.allow(ninth, start + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn verified_contact_import_requires_independent_matching_fingerprint() {
+        let a = tempdir().unwrap();
+        let b = tempdir().unwrap();
+        let alice = Profile::init(a.path(), "alice test passphrase 1234").unwrap();
+        let bob = Profile::init(b.path(), "bob test passphrase 12345").unwrap();
+        let bob_card = bob.card().unwrap();
+        let wrong_fingerprint = "0".repeat(64);
+        assert!(alice.add_verified_contact(&bob_card, &wrong_fingerprint).is_err());
+        assert!(alice.contact(&bob_card.id).is_err());
+        assert!(alice.add_verified_contact(&bob_card, &bob_card.id.to_ascii_uppercase()).is_err());
+        assert!(alice.contact(&bob_card.id).is_err());
+        alice.add_verified_contact(&bob_card, &bob_card.id).unwrap();
+        // Re-import of the identical verified identity remains idempotent.
+        alice.add_verified_contact(&bob_card, &bob_card.id).unwrap();
+        assert_eq!(alice.contact(&bob_card.id).unwrap(), bob_card);
+        assert!(alice.add_verified_contact(&alice.card().unwrap(), &alice.card().unwrap().id).is_err());
+    }
+
+    #[test]
+    fn verified_contact_import_rejects_forged_card_even_with_matching_id() {
+        let a = tempdir().unwrap();
+        let b = tempdir().unwrap();
+        let alice = Profile::init(a.path(), "alice test passphrase 1234").unwrap();
+        let bob = Profile::init(b.path(), "bob test passphrase 12345").unwrap();
+        let mut forged = bob.card().unwrap();
+        forged.encryption_public = "00".repeat(32);
+        assert!(alice.add_verified_contact(&forged, &forged.id).is_err());
+        assert!(alice.contact(&forged.id).is_err());
     }
 
     #[test]

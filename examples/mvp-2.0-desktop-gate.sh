@@ -3,6 +3,8 @@
 # signed receipt, profile diagnostics and explicit fail-closed missing-prekey path.
 # Does not start a relay, hosted mailbox or central storage.
 set -euo pipefail
+# TEST FIXTURES ONLY: generated local card IDs used below as expected fingerprints.
+# In real use, obtain the expected fingerprint independently (e.g. QR or voice).
 cd "$(dirname "$0")/.."
 ROOT="$(mktemp -d)"
 BOB_PID=""
@@ -22,8 +24,8 @@ alice init --dir "$ROOT/alice"
 bob init --dir "$ROOT/bob"
 alice card --dir "$ROOT/alice" --output "$ROOT/alice.json"
 bob card --dir "$ROOT/bob" --output "$ROOT/bob.json"
-alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json"
-bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json"
+alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
+bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/alice.json")"
 BOB_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
 
 # No cached key + no reachable endpoint MUST NOT enqueue plaintext or downgrade.

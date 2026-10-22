@@ -2,6 +2,8 @@
 # Executable smoke test for whole-database SQLCipher storage and v0.5 migration.
 # No network connections or centralized resources are used.
 set -euo pipefail
+# TEST FIXTURES ONLY: generated local card IDs used below as expected fingerprints.
+# In real use, obtain the expected fingerprint independently (e.g. QR or voice).
 cd "$(dirname "$0")/.."
 ROOT="$(mktemp -d)"
 trap 'rm -rf "$ROOT"' EXIT
@@ -13,7 +15,7 @@ chmod 600 "$ROOT/test.pass"
 "$CLI" --passphrase-file "$ROOT/test.pass" init --dir "$ROOT/alice"
 "$CLI" --passphrase-file "$ROOT/test.pass" init --dir "$ROOT/bob"
 "$CLI" --passphrase-file "$ROOT/test.pass" card --dir "$ROOT/bob" --output "$ROOT/bob.json"
-"$CLI" --passphrase-file "$ROOT/test.pass" add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json"
+"$CLI" --passphrase-file "$ROOT/test.pass" add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
 ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
 "$CLI" --passphrase-file "$ROOT/test.pass" add-route --dir "$ROOT/alice" --to "$ID" --name initial --transport tcp --address 127.0.0.1:7890
 python3 - "$ROOT/alice/messages.sqlite3" "$ID" <<'PY'

@@ -36,11 +36,18 @@ def run() -> None:
                         fail(f'broken local dependency: {item}: {dep}')
     if names != REQUIRED_CRATES:
         fail(f'unexpected or missing crates: {names ^ REQUIRED_CRATES}')
-    if workspace['workspace']['package']['version'] != '2.0.0':
-        fail('workspace version was not bumped to 2.0.0')
+    if workspace['workspace']['package']['version'] != '2.1.0':
+        fail('workspace version was not bumped to 2.1.0')
     forbidden_dirs = ('relay', 'central-server', 'mailbox-server')
     if any((ROOT / 'crates' / d).exists() for d in forbidden_dirs):
         fail('unexpected central relay/server crate')
+    # All sample imports must model the new fail-closed CLI pinning requirement.
+    for p in sorted((ROOT / 'examples').glob('*.sh')):
+        for line in p.read_text().splitlines():
+            if ' add-contact ' in line and not line.lstrip().startswith('#') and '--expect-fingerprint' not in line:
+                # Explicit negative case is valid only in the verification smoke test.
+                if p.name != 'mvp-2.1-contact-verification-smoke.sh':
+                    fail(f'demo imports contact without independent fingerprint argument: {p.name}')
     for p in sorted((ROOT / 'examples').glob('*.sh')):
         subprocess.run(['bash', '-n', str(p)], check=True)
     for p in sorted((ROOT / 'scripts').glob('*.sh')):

@@ -2,6 +2,8 @@
 # No hosted key directory: two verified peers fetch public Olm prekeys from
 # one another via mutually authenticated direct Noise IK TCP sessions.
 set -euo pipefail
+# TEST FIXTURES ONLY: generated local card IDs used below as expected fingerprints.
+# In real use, obtain the expected fingerprint independently (e.g. QR or voice).
 cd "$(dirname "$0")/.."
 ROOT="$(mktemp -d)"
 ALICE_PID=""; BOB_PID=""
@@ -22,8 +24,8 @@ alice init --dir "$ROOT/alice"
 bob init --dir "$ROOT/bob"
 alice card --dir "$ROOT/alice" --output "$ROOT/alice-card.json"
 bob card --dir "$ROOT/bob" --output "$ROOT/bob-card.json"
-alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob-card.json"
-bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice-card.json"
+alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob-card.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob-card.json")"
+bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice-card.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/alice-card.json")"
 ALICE_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/alice-card.json")"
 BOB_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob-card.json")"
 # The demo uses two direct loopback ports; no relay, API, or shared message DB.

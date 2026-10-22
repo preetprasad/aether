@@ -1,4 +1,4 @@
-name: Aether MVP 2.0 Rust Build and Security Regression CI
+name: Aether MVP 2.1 Rust Build and Security Regression CI
 on: [push, pull_request]
 jobs:
   source-audit:
@@ -38,6 +38,8 @@ jobs:
         run: cargo fmt --all
       - name: Build workspace and tests once for smoke runs
         run: cargo build --workspace --all-targets
+      - name: MVP 2.1 verified contact pinning and fail-closed import
+        run: timeout 120s bash examples/mvp-2.1-contact-verification-smoke.sh
       - name: MVP 2.0 direct desktop release gate (no relay)
         run: timeout 180s bash examples/mvp-2.0-desktop-gate.sh
       - name: MVP 1.9 automatic authenticated first-contact prekey bootstrap

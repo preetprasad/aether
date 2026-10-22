@@ -2,6 +2,8 @@
 # No central server. Two independent local profiles, one misconfigured TCP
 # path and one reachable UDP backup. Alice's durable outbox survives Bob offline.
 set -euo pipefail
+# TEST FIXTURES ONLY: generated local card IDs used below as expected fingerprints.
+# In real use, obtain the expected fingerprint independently (e.g. QR or voice).
 cd "$(dirname "$0")/.."
 BOB_TCP_PORT="${AETHER_DEMO_BOB_TCP_PORT:-18987}"
 BOB_UDP_PORT="${AETHER_DEMO_BOB_UDP_PORT:-18988}"
@@ -28,8 +30,8 @@ alice init --dir "$ROOT/alice"
 bob init --dir "$ROOT/bob"
 alice card --dir "$ROOT/alice" --output "$ROOT/alice.json"
 bob card --dir "$ROOT/bob" --output "$ROOT/bob.json"
-alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json"
-bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json"
+alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
+bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/alice.json")"
 BOB_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
 
 alice add-route --dir "$ROOT/alice" --to "$BOB_ID" --name primary-tcp \

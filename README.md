@@ -1,3 +1,25 @@
+# Aether MVP 2.1 — Explicit identity fingerprint verification (source release)
+
+**Security-critical change:** `aether-cli add-contact` now **requires** `--expect-fingerprint` and will not pin an unfamiliar contact until the supplied, independently confirmed fingerprint matches the card's verified Ed25519 identity. It also refuses self-import and malformed fingerprints. **Do not copy the expected value from the same untrusted card**: verify via an independent trusted channel, such as face-to-face QR comparison or a previously authenticated conversation. The demo scripts read local fixture cards because they generate and control both identities; that is **not a safe production enrollment process**.
+
+```bash
+# Display/contact ID obtained independently from Bob, not from bob-card.json:
+aether-cli add-contact --dir ./alice --file ./bob-card.json \
+  --expect-fingerprint <BOBS_INDEPENDENTLY_VERIFIED_64_CHARACTER_ID>
+
+# Dependency-free static checks (NOT a Rust build):
+python3 scripts/audit_source.py
+
+# Full Rust build/integration gate requires rustc and Cargo:
+bash scripts/verify.sh --full
+```
+
+**Upgrade:** No wire format or database changes from 2.0. Existing imported contacts are not retroactively authenticated by this change; independently reverify their fingerprints before relying on them. This update does not address a compromised endpoint, stolen passphrase or unaudited cryptographic code. No centralized server or message storage has been introduced. See [MVP 2.1 release notes](docs/MVP_2_1_VERIFIED_CONTACTS.md).
+
+**Build status:** Rust compilation and tests are unverified until run under a working Cargo toolchain; this is not a production-secure messenger.
+
+---
+
 # Aether MVP 2.0 — Desktop Release Candidate (source only)
 
 **Status:** New v2.0 engineering/source package; Rust compilation and runtime behaviour have **not** been verified in this environment. **Do not use for sensitive communication.** The project is intended to compile into a local-first, direct peer-to-peer CLI messenger; it does not run central servers or store messages centrally.
@@ -224,7 +246,7 @@ Static checks cover file layout, manifests, YAML, shell scripts and ZIP package 
 ### Try the isolated ratchet laboratory
 
 ```bash
-cd aether-mvp-1.2
+cd aether-mvp-2.1
 cargo fmt --all --check
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
@@ -329,7 +351,8 @@ The demo scripts create **temporary profiles**, exchange public contact cards, a
 cargo run -p aether-cli -- init --dir ./alice
 cargo run -p aether-cli -- card --dir ./alice --output alice-card.json
 # Import only a card whose identity fingerprint you have checked independently.
-cargo run -p aether-cli -- add-contact --dir ./alice --file bob-card.json
+cargo run -p aether-cli -- add-contact --dir ./alice --file bob-card.json \
+  --expect-fingerprint <BOBS_INDEPENDENTLY_VERIFIED_FULL_FINGERPRINT>
 cargo run -p aether-cli -- run --dir ./alice --bind 0.0.0.0:7878 --lan-discovery
 # In another terminal, queue plaintext securely through stdin (not argv):
 printf 'hello Bob\n' | cargo run -p aether-cli -- send --dir ./alice --to '<BOB_ID>' --stdin

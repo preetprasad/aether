@@ -3,6 +3,8 @@
 # Olm prekey bootstrap on send. No relay, key directory, hosted mailbox, or
 # shared database. Demonstrates sending again while the peer is disconnected.
 set -euo pipefail
+# TEST FIXTURES ONLY: generated local card IDs used below as expected fingerprints.
+# In real use, obtain the expected fingerprint independently (e.g. QR or voice).
 cd "$(dirname "$0")/.."
 ROOT="$(mktemp -d)"
 BOB_PID=""
@@ -23,8 +25,8 @@ alice init --dir "$ROOT/alice"
 bob init --dir "$ROOT/bob"
 alice card --dir "$ROOT/alice" --output "$ROOT/alice-card.json"
 bob card --dir "$ROOT/bob" --output "$ROOT/bob-card.json"
-alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob-card.json"
-bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice-card.json"
+alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob-card.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob-card.json")"
+bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice-card.json" --expect-fingerprint "$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/alice-card.json")"
 BOB_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob-card.json")"
 # Pick a loopback port; all traffic is local to this machine.
 BOB_PORT="${AETHER_19_BOB_PORT:-19893}"

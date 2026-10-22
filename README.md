@@ -1,106 +1,78 @@
-# Aether — Rust MVP 0.9
+# Aether — Rust MVP 1.0 (engineering milestone)
 
-**Authenticated encrypted TCP sessions (Noise IK) · Local-first storage · Direct P2P · No central server**
+**Direct peer-to-peer encrypted messaging, device-local durable queues, reusable authenticated TCP sessions, concurrent delivery, private LAN discovery. Zero central server.**
 
-Aether is a desktop-first Rust messaging prototype. Each participating device
-retains its own passphrase-encrypted identity vault and encrypted SQLCipher
-message database. Aether does **not** operate an internet relay, central
-account directory, shared mailbox, or central message database. Peers must have
-a direct reachable IP address or a permitted local communications path; when
-unreachable, the sender's own device retains the queued ciphertext.
+> **Experimental, unaudited security prototype.** MVP 1.0 is a project milestone, **not a production security rating**. There is no central server, hosted mailbox, account directory, or centrally retained message history. Data is stored on the participating devices only.
 
-## New in 0.9
+## What changed from MVP 0.9
 
-- New `aether-session` Rust crate provides **Noise IK** over direct TCP using
-  `snow` and `Noise_IK_25519_ChaChaPoly_BLAKE2s`.
-- **Mutual pinned-key authentication**: Alice configures Bob's verified public
-  X25519 key, while Bob checks Alice's static key against his locally pinned
-  contacts **before processing any application message**.
-- **Encrypted TCP application frames**: existing envelopes and signed receipts
-  travel inside the Noise channel; plaintext TCP envelopes are rejected.
-- **Session reuse**: the API and receiving listener can carry multiple messages
-  and receipts in one session. **The background sender currently connects per
-  message**, so pooling/batching is not yet built.
-- **Failover retained**: a missed or invalid TCP receipt leads to a retry of the
-  exact same ciphertext over the next configured direct route, including UDP;
-  duplicate envelopes still store once.
-- **Discovery retained**: pairwise rotating LAN beacons and signed discovery
-  challenges; neither needs a central server.
+- **Outbound Noise IK session pooling:** the daemon reuses an authenticated TCP connection for multiple envelopes and receipts instead of making a handshake for every message. The cache is limited to 64 `(local device, pinned peer, numeric address)` entries; per-session access is serialized to preserve Noise record ordering. A failed exchange invalidates that session and leaves the original envelope available for retry/failover.
+- **Concurrent delivery:** each pass processes at most 16 queued messages, with at most **four concurrent delivery operations**. The encrypted SQLite handle is not held across awaited network I/O. Messages to different peers can progress independently.
+- **Concurrent discovery authentication:** private signed LAN beacons are filtered against pinned contacts before starting bounded live TCP identity proofs. At most **eight proofs** can run concurrently; an unreachable device cannot pause all other discovery traffic.
+- **Tests:** one Noise connection transports two outbox messages; dropping a cached session forces a clean authenticated reconnection. Existing tests cover signatures, database migration, tampering, duplicate deliveries, and TCP → UDP failover.
+- **No protocol or storage migration:** v1.0 reuses v0.9 wire format and the same locally encrypted database schema and identity vault.
 
-### Repository
+## Structure
 
 ```text
-aether-mvp-0.9/
-├── Cargo.toml
+aether-mvp-1.0/
+├── Cargo.toml                  # 8-crate Rust workspace
 ├── crates/
-│   ├── aether-core/          # Identities, signed cards, application E2EE envelopes
-│   ├── aether-vault/         # Passphrase-encrypted local identity vault
-│   ├── aether-storage/       # SQLCipher local inbox/outbox and route state
-│   ├── aether-session/       # NEW: authenticated Noise IK TCP session
-│   ├── aether-transport/     # TCP Noise transport and experimental UDP adapter
-│   ├── aether-discovery/     # Opt-in contact-specific LAN discovery
-│   ├── aether-peer/          # TCP/UDP listeners, auth and retry worker
-│   └── aether-cli/           # CLI entry point
+│   ├── aether-core/           # Signed identity cards, encrypted message envelopes
+│   ├── aether-vault/          # Argon2id passphrase-encrypted identity vault
+│   ├── aether-storage/        # SQLCipher per-device inbox, outbox, routes, retry state
+│   ├── aether-session/        # Noise IK authenticated encrypted TCP sessions
+│   ├── aether-transport/      # Bounded TCP session cache, experimental UDP transport
+│   ├── aether-discovery/      # Contact-specific private LAN discovery beacons
+│   ├── aether-peer/           # Direct listeners, retry worker, bounded concurrency
+│   └── aether-cli/            # init/card/add-contact/send/run/inbox/etc.
 ├── examples/
-│   ├── noise-session-smoke.sh # NEW: authentication and downgrade checks
-│   ├── two-peer-demo.sh
+│   ├── mvp-1.0-smoke.sh       # NEW: focused tests for session pooling/reconnect
+│   ├── two-peer-demo.sh       # Offline → online local direct delivery
 │   ├── transport-failover-demo.sh
 │   └── lan-discovery-demo.sh
 ├── docs/
-│   ├── NOISE_SESSIONS_0_9.md  # NEW: threat model and wire compatibility
+│   ├── MVP_1_0_ENGINEERING.md # NEW: behaviour, acceptance criteria, tradeoffs
+│   ├── SECURITY.md
 │   └── ZERO_CENTRAL_STORAGE.md
 └── .github/workflows/ci.yml
 ```
 
-## Build and try it
+## Build and run on your MacBook
 
-Install a current stable Rust/Cargo toolchain using https://rustup.rs and a C
-compiler (SQLCipher bundles native dependencies; on macOS, install the Xcode
-Command Line Tools). Extract the archive, then:
+Install a current stable Rust toolchain via <https://rustup.rs>. The SQLCipher feature bundles its native build, requiring a C compiler and OpenSSL build dependencies; on macOS install Xcode Command Line Tools (`xcode-select --install`). Then:
 
 ```bash
-cd aether-mvp-0.9
+cd aether-mvp-1.0
 cargo fmt --all
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
-bash examples/noise-session-smoke.sh
-bash examples/lan-discovery-demo.sh
+bash examples/mvp-1.0-smoke.sh
+bash examples/two-peer-demo.sh
 bash examples/transport-failover-demo.sh
+bash examples/lan-discovery-demo.sh
 ```
 
-A one-machine demo creates local profiles Alice and Bob, exchanges their
-**public** contact cards, sends a message while Bob is offline, then delivers
-it directly after Bob starts listening:
+The demo scripts create **temporary profiles**, exchange public contact cards, and communicate directly over loopback. To create a persistent real device profile:
 
 ```bash
-bash examples/two-peer-demo.sh
+cargo run -p aether-cli -- init --dir ./alice
+cargo run -p aether-cli -- card --dir ./alice --output alice-card.json
+# Import only a card whose identity fingerprint you have checked independently.
+cargo run -p aether-cli -- add-contact --dir ./alice --file bob-card.json
+cargo run -p aether-cli -- run --dir ./alice --bind 0.0.0.0:7878 --lan-discovery
+# In another terminal, queue plaintext securely through stdin (not argv):
+printf 'hello Bob\n' | cargo run -p aether-cli -- send --dir ./alice --to '<BOB_ID>' --stdin
 ```
 
-On different LAN-connected PCs, each peer must exchange and independently
-verify its counterpart's contact card before importing it. Start the CLI
-listener with `run --dir ./alice --bind 0.0.0.0:7878 --lan-discovery` and send
-with `send --stdin`; see `examples/lan-discovery-demo.sh` for a scripted demo.
-Firewall and router rules must permit direct TCP; some networks isolate peers.
+Both peers must pin each other's public contact card for Noise IK authentication. LAN discovery is opt-in; real devices need reachable direct IP connectivity, firewall permissions and matching discovery settings. A disconnected peer does not receive messages until devices reconnect; the sender retains ciphertext locally.
 
-## Security boundaries
+## Compatibility and security boundary
 
-Noise IK strengthens **transport session** authentication and confidentiality.
-It does **not** upgrade the persistent Aether encrypted message envelopes to a
-ratcheting E2EE scheme. Thus **archived messages do not have Signal-style
-forward secrecy or post-compromise recovery**. UDP retains the older signed,
-application-encrypted envelope/receipt transport without Noise. Identity keys
-are reused across the transport and envelope cryptosystems in this
-compatibility milestone. Metadata, network activity and contact files also
-have residual exposure. Do not use this unaudited prototype for sensitive data.
+MVP 1.0 does **not** add a Double Ratchet, PQXDH, MLS or post-compromise recovery. The application-level message envelopes still use the **experimental non-ratcheting scheme** from earlier milestones, even though TCP *transport sessions* use Noise. UDP remains an unaudited datagram adapter carrying encrypted application envelopes without a Noise session. An attacker who compromises long-term device keys may be able to decrypt previously recorded envelopes. Do **not** use this prototype for sensitive communications.
 
-Read `docs/NOISE_SESSIONS_0_9.md` and `docs/SECURITY.md` before extending the
-protocol. Both peers must use 0.9 for TCP: **the TCP wire format intentionally
-breaks backward compatibility with the plaintext v0.8 transport**. Existing
-local databases, vaults, and contact cards need no schema conversion.
+The next cryptography milestone requires adopting a reviewed ratcheting E2EE protocol, per-device session state, protected prekey exchange, replay windows, multi-device handling and migration tests. It should **not** be approximated with an improvised ratchet just to call this “v1.0.” See `docs/MVP_1_0_ENGINEERING.md` and `docs/SECURITY.md`.
 
 ## Verification status
 
-The workspace includes Rust unit and integration tests, but successful
-compilation/runtime verification must be confirmed on a machine with Cargo
-and its dependencies. If the archive was produced in a container without
-Rust tooling or registry access, tests are *supplied*, not verified.
+This archive contains Rust source and tests. The authoring environment did **not** have `cargo`, `rustc`, or registry connectivity; compilation, runtime tests and performance measurements **have not been performed here**. Run the commands above before relying on this build. GitHub Actions configuration includes multi-OS Cargo checks and unit tests. Do not promote the version as verified until CI passes and the source is reviewed.

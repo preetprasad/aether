@@ -8,7 +8,7 @@ use aether_core::{verify_receipt, ContactCard, Envelope, Identity, PeerFrame};
 use aether_session::EncryptedSession;
 use anyhow::{bail, Context, Result};
 use std::{collections::BTreeMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
-use tokio::{net::{TcpStream, UdpSocket}, time::timeout};
+use tokio::{net::{TcpStream, UdpSocket}, sync::Mutex, time::timeout};
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(4);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -40,7 +40,7 @@ impl TransportRegistry {
     pub fn new() -> Self { Self::default() }
     pub fn defaults() -> Self {
         let mut registry = Self::new();
-        registry.register(TcpTransport);
+        registry.register(TcpTransport::default());
         registry.register(UdpTransport);
         registry
     }
@@ -52,12 +52,78 @@ impl TransportRegistry {
     }
 }
 
-pub struct TcpTransport;
+/// A bounded cache of authenticated TCP Noise sessions. It is LOCAL to this
+/// process: no discovery server, transport broker or message persistence.
+///
+/// The connection key includes the device identity, pinned recipient and
+/// socket address. A different device/account must never reuse an old session.
+/// Each session has its own async mutex, so messages to the same peer remain
+/// sequential while distinct peers can send concurrently.
+const MAX_POOLED_SESSIONS: usize = 64;
+type SessionKey = (String, String, String);
+type SessionSlot = Arc<Mutex<Option<EncryptedSession>>>;
+
+#[derive(Default)]
+pub struct TcpTransport {
+    sessions: Mutex<BTreeMap<SessionKey, SessionSlot>>,
+}
+
+impl TcpTransport {
+    pub fn new() -> Self { Self::default() }
+
+    async fn send_pooled(
+        &self, address: &str, sender: &Identity, envelope: &Envelope,
+        recipient: &ContactCard,
+    ) -> Result<()> {
+        if envelope.to != recipient.id { bail!("TCP: recipient fingerprint mismatch"); }
+        let from = sender.contact_card()?.id;
+        if envelope.from != from { bail!("TCP: sender identity mismatch"); }
+        recipient.verify()?;
+
+        let key = (from, recipient.id.clone(), address.to_owned());
+        let slot = {
+            let mut pool = self.sessions.lock().await;
+            if let Some(existing) = pool.get(&key) {
+                Arc::clone(existing)
+            } else {
+                // Evict a cached reference when capacity is reached. Existing
+                // senders retain their own Arc until the operation completes.
+                // Do not close an in-progress session under another sender.
+                if pool.len() >= MAX_POOLED_SESSIONS {
+                    if let Some(evict) = pool.keys().next().cloned() { pool.remove(&evict); }
+                }
+                let new = Arc::new(Mutex::new(None));
+                pool.insert(key, Arc::clone(&new));
+                new
+            }
+        };
+        let mut session = slot.lock().await;
+        if session.is_none() {
+            let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
+                .context("TCP dial timed out")?
+                .with_context(|| format!("TCP dial failed: {address}"))?;
+            *session = Some(EncryptedSession::initiate(tcp, sender, recipient).await?);
+        }
+
+        let result = async {
+            let channel = session.as_mut().expect("session initialized before sending");
+            channel.send(&PeerFrame::Envelope { envelope: envelope.clone() }).await?;
+            match channel.recv().await? {
+                Some(PeerFrame::Receipt { receipt }) => verify_receipt(&receipt, envelope, recipient),
+                _ => bail!("TCP: no authenticated signed recipient receipt"),
+            }
+        }.await;
+        // A failed read, handshake, or receipt makes session reuse unsafe.
+        // Keep the original ciphertext queued; the caller can retry or fail over.
+        if result.is_err() { session.take(); }
+        result
+    }
+}
 
 impl Transport for TcpTransport {
     fn scheme(&self) -> &'static str { "tcp" }
     fn send<'a>(&'a self, address: &'a str, sender: &'a Identity, envelope: &'a Envelope, recipient: &'a ContactCard) -> TransportFuture<'a> {
-        Box::pin(async move { send_tcp(address, sender, envelope, recipient).await })
+        Box::pin(async move { self.send_pooled(address, sender, envelope, recipient).await })
     }
 }
 

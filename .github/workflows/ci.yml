@@ -27,6 +27,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Apply rustfmt
         run: cargo fmt --all
+      - name: MVP 1.0 pooled Noise + reconnect smoke
+        run: timeout 120s bash examples/mvp-1.0-smoke.sh
       - name: Authenticated Noise IK session smoke
         run: timeout 100s bash examples/noise-session-smoke.sh
       - name: Offline to online (TCP)

@@ -15,15 +15,17 @@ use aether_core::protocol::codec;
 use aether_storage::LocalStore;
 use aether_vault::{open_identity, seal_identity, LEGACY_IDENTITY_FILENAME, MAX_VAULT_BYTES, VAULT_FILENAME};
 use anyhow::{bail, Context, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream, SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
 use std::{fs, fs::OpenOptions, io::Write, net::{SocketAddr, IpAddr}, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
-use tokio::{net::{TcpListener, TcpStream, UdpSocket}, sync::Semaphore, time::timeout};
+use tokio::{net::{TcpListener, TcpStream, UdpSocket}, sync::Semaphore, task::JoinSet, time::timeout};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DELIVERIES_PER_PASS: usize = 16;
+const MAX_PARALLEL_DELIVERIES: usize = 4;
 const MAX_CONNECTIONS: usize = 32;
+const MAX_PENDING_DISCOVERY_PROBES: usize = 8;
 type FramedTcp = Framed<TcpStream, LengthDelimitedCodec>;
 
 #[derive(Clone)]
@@ -350,33 +352,47 @@ pub struct DeliveryPass {
 /// A valid signed recipient receipt is required to mark a message delivered.
 /// Any failed connection/verification leaves the same ciphertext in SQLite.
 pub async fn deliver_due_once(profile: &Profile, now_ms: u64) -> Result<DeliveryPass> {
-    // Open one SQLite connection to read a short bounded batch, then close it
-    // before awaiting any network operations.
+    let transports = TransportRegistry::defaults();
+    deliver_due_once_with_registry(profile, now_ms, &transports).await
+}
+
+/// A single bounded delivery pass. Distinct peers can progress independently,
+/// while each pooled TCP Noise session serializes its own message/receipt pairs.
+/// Retaining the registry between passes avoids unnecessary Noise handshakes.
+/// SQLite is always opened and closed locally, never held across network I/O.
+pub async fn deliver_due_once_with_registry(
+    profile: &Profile, now_ms: u64, transports: &TransportRegistry,
+) -> Result<DeliveryPass> {
     let pending = profile.store()?.due_outgoing(now_ms, MAX_DELIVERIES_PER_PASS)?;
     let mut report = DeliveryPass::default();
-    let transports = TransportRegistry::defaults();
-    for item in pending {
-        report.attempted += 1;
+    let attempts = stream::iter(pending.into_iter().map(|item| async move {
         let result = match profile.contact(&item.envelope.to) {
-            Ok(contact) => send_over_routes(profile.identity(), &item.envelope, &contact, &item.routes, &transports).await,
+            Ok(contact) => send_over_routes(
+                profile.identity(), &item.envelope, &contact, &item.routes, transports,
+            ).await,
             Err(error) => Err(error),
         };
         match result {
             Ok(route) => {
                 profile.store()?.mark_delivered(&item.envelope)?;
-                report.delivered += 1;
                 println!("Aether delivered {} on {route} (recipient-signed ACK)", item.envelope.message_id);
+                Ok::<bool, anyhow::Error>(true)
             }
             Err(error) => {
-                // Use the actual time of failure, not the time the batch started,
-                // so a slow socket does not cause immediate repeated attempts.
+                // Timeout or a bad receipt never deletes the encrypted outbox.
+                // Use the time at failure to avoid immediate retry loops.
                 let next = profile.store()?.record_failed_attempt(&item.envelope, unix_time_ms()?)?;
-                report.deferred += 1;
                 if let Some(deadline) = next {
                     eprintln!("Aether delivery deferred {} until {deadline} ms: {error:#}", item.envelope.message_id);
                 }
+                Ok(false)
             }
         }
+    })).buffer_unordered(MAX_PARALLEL_DELIVERIES);
+    tokio::pin!(attempts);
+    while let Some(result) = attempts.next().await {
+        report.attempted += 1;
+        if result? { report.delivered += 1; } else { report.deferred += 1; }
     }
     Ok(report)
 }
@@ -388,11 +404,13 @@ pub async fn outbound_loop(profile: Profile, interval: Duration) -> Result<()> {
     if interval < Duration::from_millis(100) || interval > Duration::from_secs(60) {
         bail!("outbound interval must be between 100ms and 60s");
     }
+    // Keep the same TCP session cache for the whole lifetime of this daemon.
+    let transports = TransportRegistry::defaults();
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
-        deliver_due_once(&profile, unix_time_ms()?).await?;
+        deliver_due_once_with_registry(&profile, unix_time_ms()?, &transports).await?;
     }
 }
 
@@ -539,6 +557,8 @@ pub async fn lan_discovery_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut frame = [0u8; MAX_BEACON_BYTES + 1];
     let mut replay = DiscoveryReplayCache::default();
+    let mut in_flight = std::collections::HashSet::<String>::new();
+    let mut proofs = JoinSet::<(String, PrivateLanBeacon, Result<bool>)>::new();
     loop {
         tokio::select! {
             _ = ticker.tick() => {
@@ -551,13 +571,46 @@ pub async fn lan_discovery_loop(
             result = channel.receive(&mut frame) => {
                 let (length, remote) = result?;
                 if let Ok(beacon) = decode_private_beacon(&frame[..length]) {
-                    // Don't block all announcements while an unresponsive peer
-                    // times out: concurrent loop optimization follows in 0.9.
-                    match accept_private_lan_beacon(&profile, &beacon, remote, unix_time_ms()?, &mut replay).await {
-                        Ok(true) => println!("Authenticated private LAN route refreshed"),
-                        Ok(false) => {},
-                        Err(error) => eprintln!("Ignored private LAN packet: {error:#}"),
+                    let now = unix_time_ms()?;
+                    if !is_local_source(remote) { continue; }
+                    let key = format!("{}:{}", beacon.tag, beacon.nonce);
+                    if replay.contains(&beacon, now) || in_flight.contains(&key) { continue; }
+                    if proofs.len() >= MAX_PENDING_DISCOVERY_PROBES { continue; }
+                    // Verify against pinned contacts before allocating network
+                    // probe resources. Unknown multicast traffic never creates a route.
+                    let trusted = profile.pinned_contacts()?.iter().any(|card| {
+                        verify_private_lan_beacon(&beacon, profile.identity(), card, now).is_ok()
+                    });
+                    if !trusted { continue; }
+                    in_flight.insert(key.clone());
+                    let device = profile.clone();
+                    proofs.spawn(async move {
+                        let mut task_cache = DiscoveryReplayCache::default();
+                        let result = accept_private_lan_beacon(
+                            &device, &beacon, remote, now, &mut task_cache,
+                        ).await;
+                        (key, beacon, result)
+                    });
+                }
+            }
+            result = proofs.join_next(), if !proofs.is_empty() => {
+                match result {
+                    Some(Ok((key, beacon, result))) => {
+                        in_flight.remove(&key);
+                        match result {
+                            Ok(changed) => {
+                                replay.record(&beacon, unix_time_ms()?);
+                                if changed { println!("Authenticated private LAN route refreshed"); }
+                            }
+                            Err(error) => eprintln!("Ignored private LAN packet: {error:#}"),
+                        }
                     }
+                    Some(Err(error)) => {
+                        // A crashed probe must not permanently block all further probes.
+                        in_flight.clear();
+                        eprintln!("LAN discovery probe task failed: {error}");
+                    }
+                    None => {}
                 }
             }
         }
@@ -1030,4 +1083,160 @@ mod tests {
         assert_eq!(unlocked.store().unwrap().queued_for(&destination.id).unwrap(), vec![envelope]);
     }
 
+
+    #[tokio::test]
+    async fn v1_background_batch_reuses_one_authenticated_tcp_connection() {
+        let alice_dir = tempdir().unwrap();
+        let bob_dir = tempdir().unwrap();
+        let alice = Profile::init(alice_dir.path(), "alice secure test passphrase").unwrap();
+        let bob = Profile::init(bob_dir.path(), "bob secure test passphrase").unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let first = encrypt_message(alice.identity(), &bob.card().unwrap(), "pooled first").unwrap();
+        let second = encrypt_message(alice.identity(), &bob.card().unwrap(), "pooled second").unwrap();
+        alice.store().unwrap().queue_outgoing(&first).unwrap();
+        alice.store().unwrap().queue_outgoing(&second).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        alice.store().unwrap().upsert_route(
+            &bob.card().unwrap().id, "primary", "tcp", &listener.local_addr().unwrap().to_string(), 1,
+        ).unwrap();
+        let bob_server = bob.clone();
+        // Only ONE accepted connection: a per-message dial would deadlock the test.
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            receive_connection(tcp, &bob_server).await.unwrap();
+        });
+        let registry = TransportRegistry::defaults();
+        let report = tokio::time::timeout(Duration::from_secs(15),
+            deliver_due_once_with_registry(&alice, unix_time_ms().unwrap(), &registry),
+        ).await.unwrap().unwrap();
+        assert_eq!(report.attempted, 2);
+        assert_eq!(report.delivered, 2);
+        assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
+        drop(registry); // close the cached session so the receiver can exit
+        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        assert_eq!(bob.store().unwrap().inbox().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn v1_broken_pooled_connection_is_evicted_and_can_reconnect() {
+        let alice_dir = tempdir().unwrap();
+        let bob_dir = tempdir().unwrap();
+        let alice = Profile::init(alice_dir.path(), "alice secure test passphrase").unwrap();
+        let bob = Profile::init(bob_dir.path(), "bob secure test passphrase").unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let first = encrypt_message(alice.identity(), &bob.card().unwrap(), "before disconnect").unwrap();
+        let second = encrypt_message(alice.identity(), &bob.card().unwrap(), "after disconnect").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let bob_server = bob.clone();
+        let server = tokio::spawn(async move {
+            // The receiving device closes this Noise session after one ACK.
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut frames = Framed::new(tcp, codec());
+            let first_packet = frames.next().await.unwrap().unwrap();
+            let contacts = bob_server.pinned_contacts().unwrap();
+            let (mut session, _) = EncryptedSession::respond_to_first(
+                frames, &first_packet, bob_server.identity(), &contacts,
+            ).await.unwrap();
+            if let Some(PeerFrame::Envelope { envelope }) = session.recv().await.unwrap() {
+                let receipt = accept_envelope(&bob_server, &envelope).unwrap();
+                session.send(&PeerFrame::Receipt { receipt }).await.unwrap();
+            } else { panic!("expected encrypted frame"); }
+            drop(session);
+            closed_tx.send(()).unwrap();
+            // Aether must not reuse the old Noise state for this new socket.
+            let (tcp, _) = listener.accept().await.unwrap();
+            receive_connection(tcp, &bob_server).await.unwrap();
+        });
+        let registry = TransportRegistry::defaults();
+        let card = bob.card().unwrap();
+        let routes = [PeerRoute { name: "primary".into(), scheme: "tcp".into(), address, priority: 1 }];
+        send_over_routes(alice.identity(), &first, &card, &routes, &registry).await.unwrap();
+        closed_rx.await.unwrap();
+        // The first attempt discovers the stale connection and invalidates it.
+        assert!(send_over_routes(alice.identity(), &second, &card, &routes, &registry).await.is_err());
+        // Exactly the same immutable ciphertext can be retried over a fresh IK session.
+        send_over_routes(alice.identity(), &second, &card, &routes, &registry).await.unwrap();
+        drop(registry);
+        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        assert_eq!(bob.store().unwrap().inbox().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn v1_second_peer_progresses_while_first_peer_withholds_receipt() {
+        let alice_dir = tempdir().unwrap();
+        let bob_dir = tempdir().unwrap();
+        let carol_dir = tempdir().unwrap();
+        let alice = Profile::init(alice_dir.path(), "alice concurrency test passphrase").unwrap();
+        let bob = Profile::init(bob_dir.path(), "bob concurrency test passphrase").unwrap();
+        let carol = Profile::init(carol_dir.path(), "carol concurrency test passphrase").unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        alice.add_contact(&carol.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        carol.add_contact(&alice.card().unwrap()).unwrap();
+        let to_bob = encrypt_message(alice.identity(), &bob.card().unwrap(), "Bob first").unwrap();
+        let to_carol = encrypt_message(alice.identity(), &carol.card().unwrap(), "Carol concurrently").unwrap();
+        alice.store().unwrap().queue_outgoing(&to_bob).unwrap();
+        alice.store().unwrap().queue_outgoing(&to_carol).unwrap();
+        let bob_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let carol_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        alice.store().unwrap().upsert_route(
+            &bob.card().unwrap().id, "bob", "tcp", &bob_listener.local_addr().unwrap().to_string(), 1,
+        ).unwrap();
+        alice.store().unwrap().upsert_route(
+            &carol.card().unwrap().id, "carol", "tcp", &carol_listener.local_addr().unwrap().to_string(), 1,
+        ).unwrap();
+
+        let (release_bob_tx, release_bob_rx) = tokio::sync::oneshot::channel::<()>();
+        let (carol_acked_tx, carol_acked_rx) = tokio::sync::oneshot::channel::<()>();
+        let bob_task = tokio::spawn(async move {
+            let (socket, _) = bob_listener.accept().await.unwrap();
+            let mut frames = Framed::new(socket, codec());
+            let first_packet = frames.next().await.unwrap().unwrap();
+            let (mut session, _) = EncryptedSession::respond_to_first(
+                frames, &first_packet, bob.identity(), &bob.pinned_contacts().unwrap(),
+            ).await.unwrap();
+            let envelope = match session.recv().await.unwrap().unwrap() {
+                PeerFrame::Envelope { envelope } => envelope,
+                _ => panic!("expected Bob envelope"),
+            };
+            let receipt = accept_envelope(&bob, &envelope).unwrap();
+            // Keep Bob pending while Carol must complete independently.
+            release_bob_rx.await.unwrap();
+            session.send(&PeerFrame::Receipt { receipt }).await.unwrap();
+        });
+        let carol_task = tokio::spawn(async move {
+            let (socket, _) = carol_listener.accept().await.unwrap();
+            let mut frames = Framed::new(socket, codec());
+            let first_packet = frames.next().await.unwrap().unwrap();
+            let (mut session, _) = EncryptedSession::respond_to_first(
+                frames, &first_packet, carol.identity(), &carol.pinned_contacts().unwrap(),
+            ).await.unwrap();
+            let envelope = match session.recv().await.unwrap().unwrap() {
+                PeerFrame::Envelope { envelope } => envelope,
+                _ => panic!("expected Carol envelope"),
+            };
+            let receipt = accept_envelope(&carol, &envelope).unwrap();
+            session.send(&PeerFrame::Receipt { receipt }).await.unwrap();
+            carol_acked_tx.send(()).unwrap();
+        });
+        let registry = TransportRegistry::defaults();
+        let operation = deliver_due_once_with_registry(&alice, unix_time_ms().unwrap(), &registry);
+        tokio::pin!(operation);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::select! {
+                _ = &mut operation => panic!("delivery pass ended before Bob's ACK was released"),
+                seen = carol_acked_rx => { seen.unwrap(); }
+            }
+        }).await.unwrap();
+        release_bob_tx.send(()).unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(8), operation).await.unwrap().unwrap();
+        assert_eq!(report.delivered, 2);
+        drop(registry);
+        bob_task.await.unwrap();
+        carol_task.await.unwrap();
+    }
 }

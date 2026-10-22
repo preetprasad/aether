@@ -68,6 +68,13 @@ impl Profile {
 
     /// Explicitly unlock the encrypted identity on this device. No plaintext fallback.
     pub fn load(dir: &Path, passphrase: &str) -> Result<Self> {
+        // Protect the directory containing the encrypted vault and contact pins.
+        // A secure vault file inside a world-readable/symlinked profile is NOT
+        // a secure profile: contacts and database metadata are sensitive too.
+        check_private_directory(dir)?;
+        if dir.join("contacts").exists() {
+            check_private_directory(&dir.join("contacts"))?;
+        }
         if dir.join(LEGACY_IDENTITY_FILENAME).exists() {
             bail!("unencrypted identity.json is still present: migrate or securely remove it before unlocking this profile");
         }
@@ -82,6 +89,7 @@ impl Profile {
     /// BEFORE deleting legacy material. Filesystem snapshots and backups may
     /// still contain the old plaintext file and cannot be erased by this action.
     pub fn migrate_legacy_identity(dir: &Path, passphrase: &str) -> Result<Self> {
+        check_private_directory(dir)?;
         let legacy = dir.join(LEGACY_IDENTITY_FILENAME);
         let vault = dir.join(VAULT_FILENAME);
         if vault.exists() { bail!("encrypted vault already exists: refusing to overwrite"); }
@@ -132,6 +140,7 @@ impl Profile {
     let mut cards = Vec::new();
     let dir = self.dir.join("contacts");
     if !dir.exists() { return Ok(cards); }
+    check_private_directory(&dir)?;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() { continue; }
@@ -145,6 +154,7 @@ impl Profile {
     }
 
     pub fn contact(&self, id: &str) -> Result<ContactCard> {
+        check_private_directory(&self.dir.join("contacts"))?;
         if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
             bail!("contact fingerprint must be exactly 64 hexadecimal characters");
         }
@@ -155,6 +165,23 @@ impl Profile {
     }
 }
 
+fn check_private_directory(path: &Path) -> Result<()> {
+    // symlink_metadata does not follow a symlink: never place secrets or
+    // contact pins under a directory redirected by another local user.
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect private directory {}", path.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("private profile directory must be a real directory, not a symlink: {}", path.display());
+    }
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            bail!("private directory permissions too broad; run chmod 700 {}", path.display());
+        }
+    }
+    Ok(())
+}
+
 fn private_directory(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -163,7 +190,9 @@ fn private_directory(path: &Path) -> Result<()> {
         builder.mode(0o700);
     }
     builder.create(path)?;
-    Ok(())
+    // The target might have existed already. Creation mode does NOT protect
+    // an existing world-readable directory or a symlink.
+    check_private_directory(path)
 }
 
 /// Refuse insecure permissions and symlinks for private identity files.
@@ -199,7 +228,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     // This helper handles PUBLIC contact-card JSON, not message bodies. Reject
     // oversized files before allocating memory for an untrusted card import.
-    let metadata = fs::metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect {}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        bail!("contact card must be a regular file, not a symlink: {}", path.display());
+    }
     if metadata.len() > MAX_CONTACT_JSON_BYTES {
         bail!("contact card exceeds {} bytes", MAX_CONTACT_JSON_BYTES);
     }
@@ -2118,4 +2151,64 @@ mod tests {
         bob_task.await.unwrap();
         carol_task.await.unwrap();
     }
+
+    // MVP 2.0: profile directories must not expose contact pins or metadata
+    // through permissive permissions, even when identity.vault is mode 0600.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_world_readable_profile_before_creating_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir().unwrap();
+        let target = root.path().join("aether-profile");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rejected = Profile::init(&target, "a sufficiently long test passphrase");
+        assert!(rejected.is_err(), "insecure profile permissions must fail closed");
+        assert!(!target.join(VAULT_FILENAME).exists());
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Profile::init(&target, "a sufficiently long test passphrase").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Profile::load(&target, "a sufficiently long test passphrase").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_profile_directories_and_contact_files() {
+        use std::os::unix::fs::symlink;
+        let root = tempdir().unwrap();
+        let real = root.path().join("real");
+        let redirected = root.path().join("redirected");
+        Profile::init(&real, "a sufficiently long test passphrase").unwrap();
+        symlink(&real, &redirected).unwrap();
+        assert!(Profile::load(&redirected, "a sufficiently long test passphrase").is_err());
+        // Reject even if the symlink target is a new empty directory: otherwise
+        // init could create private key material in an attacker-selected path.
+        let empty = root.path().join("empty");
+        let redirect_empty = root.path().join("redirect-empty");
+        std::fs::create_dir(&empty).unwrap();
+        symlink(&empty, &redirect_empty).unwrap();
+        assert!(Profile::init(&redirect_empty, "a sufficiently long test passphrase").is_err());
+        assert!(!empty.join(VAULT_FILENAME).exists());
+
+        let card = Profile::load(&real, "a sufficiently long test passphrase")
+            .unwrap().card().unwrap();
+        let source = root.path().join("card.json");
+        std::fs::write(&source, serde_json::to_vec(&card).unwrap()).unwrap();
+        let linked = root.path().join("linked-card.json");
+        symlink(&source, &linked).unwrap();
+        assert!(read_json::<ContactCard>(&linked).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_world_readable_contact_directory_after_initialization() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir().unwrap();
+        let alice = Profile::init(root.path(), "a sufficiently long test passphrase").unwrap();
+        let contacts = root.path().join("contacts");
+        std::fs::set_permissions(&contacts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(alice.pinned_contacts().is_err());
+        assert!(Profile::load(root.path(), "a sufficiently long test passphrase").is_err());
+    }
+
 }

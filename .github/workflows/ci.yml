@@ -1,6 +1,15 @@
-name: Rust CI
+name: Aether MVP 2.0 Rust Build and Security Regression CI
 on: [push, pull_request]
 jobs:
+  source-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check workspace and prevent accidentally bundling private profiles
+        run: python3 scripts/audit_source.py
   verify:
     strategy:
       fail-fast: false
@@ -29,6 +38,8 @@ jobs:
         run: cargo fmt --all
       - name: Build workspace and tests once for smoke runs
         run: cargo build --workspace --all-targets
+      - name: MVP 2.0 direct desktop release gate (no relay)
+        run: timeout 180s bash examples/mvp-2.0-desktop-gate.sh
       - name: MVP 1.9 automatic authenticated first-contact prekey bootstrap
         run: timeout 180s bash examples/mvp-1.9-auto-prekey-demo.sh
       - name: MVP 1.8 direct prekey fetching without hosted services

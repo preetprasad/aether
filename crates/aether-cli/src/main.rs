@@ -365,7 +365,7 @@ async fn main() -> Result<()> {
             // access only device-local SQLCipher files. Do not print secrets.
             profile.store()?;
             let report = RatchetStore::open(&dir, profile.identity())?.audit()?;
-            println!("Aether 1.8 local diagnostics: PASS");
+            println!("Aether 2.0 local diagnostics: PASS");
             println!("SQLCipher: unlocked; SQLite quick_check: ok");
             println!("v2 outbox: {}, inbox: {}, accounts: {}, sessions: {}, cached prekeys: {}",
                 report.outbox_packets, report.inbox_packets, report.accounts,

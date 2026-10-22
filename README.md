@@ -1,3 +1,21 @@
+# Aether MVP 2.0 — Desktop Release Candidate (source only)
+
+**Status:** New v2.0 engineering/source package; Rust compilation and runtime behaviour have **not** been verified in this environment. **Do not use for sensitive communication.** The project is intended to compile into a local-first, direct peer-to-peer CLI messenger; it does not run central servers or store messages centrally.
+
+**What's new:** Hardened device-profile and contact-file path checks, targeted filesystem regression tests, reproducible Cargo verification script and a complete first-contact/offline delivery smoke scenario. See [MVP 2.0 release gate](docs/MVP_2_0_RELEASE_GATE.md) and [verification evidence](docs/VERIFICATION_2_0.md).
+
+```bash
+# 1. Inspect workspace without Rust
+python3 scripts/audit_source.py
+
+# 2. On macOS/Linux with Rust installed (requires online crate downloads)
+bash scripts/verify.sh --full
+```
+
+**Upgrade from 1.9:** The protocol and SQLCipher database remain unchanged. Existing profile directories on Unix must be private (`chmod 700`), and stored contact JSON must not be symlinked. Back up the encrypted profile before trying a new build.
+
+---
+
 # Aether MVP 1.9 — automatic authenticated prekeys on first send
 
 > **Experimental source milestone; not Cargo-build verified or security audited.** No central server or message/key storage. Messages, ratchets, private keys and delivery state remain device-local. Only signed *public* prekeys are fetched, directly from an authenticated pinned peer.

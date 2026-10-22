@@ -1,3 +1,5 @@
+**Historical document:** This note describes MVP 0.5. Since MVP 0.6, Aether uses device-local SQLCipher encryption for its SQLite database; the plaintext-database limitation described below is no longer intended to apply to new encrypted profiles. See docs/SECURITY.md and docs/MVP_2_0_RELEASE_GATE.md for current security boundaries. Runtime verification remains outstanding.
+
 # Zero-central-storage contract (unchanged in MVP 0.5)
 
 **Non-negotiable invariant:** Aether runs without a central server. No cloud

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# A reproducible **real Rust** verification gate for macOS/Linux/Windows Bash environments.
+# Unlike scripts/audit_source.py, this requires Cargo and actually executes tests.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+  echo 'BLOCKED: Rust toolchain is missing. Install from https://rustup.rs/' >&2
+  exit 127
+fi
+rustc --version
+cargo --version
+python3 scripts/audit_source.py
+# Format first because historical code predates the 2.0 release gate.
+cargo fmt --all
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets
+if [[ "${1:-}" == '--full' ]]; then
+  bash examples/mvp-2.0-desktop-gate.sh
+  bash examples/mvp-1.9-auto-prekey-demo.sh
+  bash examples/transport-failover-demo.sh
+fi
+echo 'Cargo verification completed: check, test, clippy.'

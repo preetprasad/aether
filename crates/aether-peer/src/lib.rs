@@ -11,6 +11,8 @@ use aether_storage::PeerRoute;
 use aether_discovery::{decode_private_beacon, is_local_source, LanSocket, MAX_BEACON_BYTES};
 use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
 use aether_session::EncryptedSession;
+use aether_ratchet::{RatchetPacket, RatchetStore, SignedPrekeyBundle, MAX_RATCHET_PACKET_JSON};
+use aether_core::{sign_ratchet_receipt, RatchetReceipt};
 use aether_core::protocol::codec;
 use aether_storage::LocalStore;
 use aether_vault::{open_identity, seal_identity, LEGACY_IDENTITY_FILENAME, MAX_VAULT_BYTES, VAULT_FILENAME};
@@ -287,18 +289,115 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
         && started.elapsed() < MAX_INBOUND_SESSION_AGE
     {
         let Some(frame) = session.recv_inbound().await? else { break; };
-        let envelope = match frame {
-            PeerFrame::Envelope { envelope } => envelope,
+        match frame {
+            PeerFrame::Envelope { envelope } => {
+                if envelope.from != authenticated.id {
+                    bail!("Noise peer identity does not match signed envelope sender");
+                }
+                let receipt = accept_envelope(profile, &envelope)?;
+                session.send(&PeerFrame::Receipt { receipt }).await?;
+            }
+            PeerFrame::RatchetMessage { packet_json, sender_bundle_json } => {
+                if packet_json.len() > MAX_RATCHET_PACKET_JSON || sender_bundle_json.len() > 4096 {
+                    bail!("ratchet frame exceeded its length limit");
+                }
+                let packet: RatchetPacket = serde_json::from_str(&packet_json)?;
+                if packet.from != authenticated.id {
+                    bail!("ratchet sender not bound to authenticated Noise identity");
+                }
+                let bundle: SignedPrekeyBundle = serde_json::from_str(&sender_bundle_json)?;
+                // Keep rusqlite's non-Send Connection entirely OUTSIDE the
+                // subsequent network await; the listener is a Tokio Send task.
+                {
+                    let mut store = RatchetStore::open(profile.dir(), profile.identity())?;
+                    store.accept_incoming(
+                        profile.identity(), &authenticated, &bundle, &packet, unix_time_ms()?,
+                    )?;
+                }
+                // Signed ACK only AFTER ratchet, ciphertext and inbox are committed.
+                let receipt = sign_ratchet_receipt(
+                    profile.identity(), &packet.message_id, &packet.from, &packet.sha256()?,
+                )?;
+                session.send(&PeerFrame::RatchetReceipt { receipt }).await?;
+            }
             _ => bail!("unexpected control frame inside Noise session"),
-        };
-        if envelope.from != authenticated.id {
-            bail!("Noise peer identity does not match signed envelope sender");
         }
-        let receipt = accept_envelope(profile, &envelope)?;
-        session.send(&PeerFrame::Receipt { receipt }).await?;
         accepted += 1;
     }
     Ok(())
+}
+
+/// Transmit exactly one stored Olm packet through authenticated direct TCP.
+/// Only v2 works here. There is deliberately no v1/UDP fallback.
+/// Returns a *verified* v2 receipt; the caller commits delivery locally.
+pub async fn send_ratchet_direct(
+    address: &str, sender: &Identity, packet: &RatchetPacket,
+    sender_bundle: &SignedPrekeyBundle, pinned_recipient: &ContactCard,
+) -> Result<RatchetReceipt> {
+    if packet.from != sender.contact_card()?.id || packet.to != pinned_recipient.id
+        || sender_bundle.peer_id != packet.from {
+        bail!("ratchet route, sender bundle and pinned identities disagree");
+    }
+    sender_bundle.verify(&sender.contact_card()?, sender_bundle.issued_at_ms)?;
+    let address: SocketAddr = address.parse().context("v2 needs a numeric direct TCP address")?;
+    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address)).await
+        .context("direct v2 TCP connection timed out")??;
+    let mut session = EncryptedSession::initiate(tcp, sender, pinned_recipient).await?;
+    session.send(&PeerFrame::RatchetMessage {
+        packet_json: serde_json::to_string(packet)?,
+        sender_bundle_json: serde_json::to_string(sender_bundle)?,
+    }).await?;
+    let response = session.recv().await?.context("recipient closed without v2 receipt")?;
+    let receipt = match response {
+        PeerFrame::RatchetReceipt { receipt } => receipt,
+        _ => bail!("recipient did not acknowledge v2 (no legacy downgrade)")
+    };
+    aether_core::verify_ratchet_receipt(
+        &receipt, &packet.message_id, &packet.from, pinned_recipient, &packet.sha256()?,
+    )?;
+    Ok(receipt)
+}
+
+/// Retry only on explicitly configured direct TCP routes; ciphertext is never
+/// re-encrypted or silently downgraded. No intermediate storage is contacted.
+pub async fn flush_ratchet_for(
+    profile: &Profile, recipient: &ContactCard, override_tcp: Option<&str>,
+) -> Result<(usize, usize)> {
+    let mut delivered = 0usize;
+    let mut failed = 0usize;
+    let own = profile.card()?;
+    let (bundle, packets) = {
+        let store = RatchetStore::open(profile.dir(), profile.identity())?;
+        (store.cached_signed_prekey(&own)?, store.pending_packets(&recipient.id, 16)?)
+    };
+    let addresses: Vec<String> = if let Some(override_tcp) = override_tcp {
+        vec![override_tcp.to_owned()]
+    } else {
+        profile.store()?.routes_for(&recipient.id)?.into_iter()
+            .filter(|route| route.scheme == "tcp")
+            .map(|route| route.address)
+            .collect()
+    };
+    for packet in packets {
+        let mut receipt = None;
+        for address in &addresses {
+            if let Ok(proof) = send_ratchet_direct(
+                address, profile.identity(), &packet, &bundle, recipient,
+            ).await {
+                receipt = Some(proof);
+                break;
+            }
+        }
+        match receipt {
+            Some(proof) => {
+                RatchetStore::open(profile.dir(), profile.identity())?
+                    .accept_delivery_receipt(&packet.message_id, recipient, &proof)?;
+                delivered += 1;
+            }
+            None => failed += 1,
+        }
+    }
+    Ok((delivered, failed))
 }
 
 /// Fixed-window UDP admission protects expensive authentication, cryptography
@@ -722,6 +821,71 @@ mod tests {
     use aether_core::{encrypt_message, sign_receipt, verify_receipt};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
+
+    /// End-to-end v2 *actual network* integration, not just an isolated Olm
+    /// exercise: Noise TCP, pinned contacts, SQLCipher, signed v2 receipt,
+    /// duplicate retransmission and independent message ratchet advancement.
+    #[tokio::test]
+    async fn ratcheted_noise_tcp_delivery_is_signed_and_deduplicated() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "example-test-passphrase")?;
+        let bob = Profile::init(bob_dir.path(), "example-test-passphrase")?;
+        let alice_card = alice.card()?;
+        let bob_card = bob.card()?;
+        alice.add_contact(&bob_card)?;
+        bob.add_contact(&alice_card)?;
+        let now = unix_time_ms()?;
+        let alice_bundle = {
+            let mut store = RatchetStore::open(alice.dir(), alice.identity())?;
+            store.init_account(alice.identity())?;
+            store.create_prekey_bundle(alice.identity(), now)?
+        };
+        let bob_bundle = {
+            let mut store = RatchetStore::open(bob.dir(), bob.identity())?;
+            store.init_account(bob.identity())?;
+            store.create_prekey_bundle(bob.identity(), now)?
+        };
+        RatchetStore::open(alice.dir(), alice.identity())?.import_prekey(&bob_card, &bob_bundle, now)?;
+        RatchetStore::open(bob.dir(), bob.identity())?.import_prekey(&alice_card, &alice_bundle, now)?;
+        let first = RatchetStore::open(alice.dir(), alice.identity())?
+            .queue_with_cached_prekey(alice.identity(), &bob_card, "ratcheted one", now + 1)?;
+        let second = RatchetStore::open(alice.dir(), alice.identity())?
+            .queue_with_cached_prekey(alice.identity(), &bob_card, "ratcheted two", now + 2)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = listener.local_addr()?.to_string();
+        let receiver = tokio::spawn(async move {
+            // Three connections: first message, retransmission, next message.
+            for _ in 0..3 {
+                let (tcp, _) = listener.accept().await?;
+                receive_connection(tcp, &bob).await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        let ack1 = send_ratchet_direct(&endpoint, alice.identity(), &first, &alice_bundle, &bob_card).await?;
+        let mut corrupt = ack1.clone();
+        corrupt.packet_sha256 = "00".repeat(32);
+        assert!(RatchetStore::open(alice.dir(), alice.identity())?
+            .accept_delivery_receipt(&first.message_id, &bob_card, &corrupt).is_err());
+        RatchetStore::open(alice.dir(), alice.identity())?
+            .accept_delivery_receipt(&first.message_id, &bob_card, &ack1)?;
+        let ack_again = send_ratchet_direct(&endpoint, alice.identity(), &first, &alice_bundle, &bob_card).await?;
+        aether_core::verify_ratchet_receipt(
+            &ack_again, &first.message_id, &first.from, &bob_card, &first.sha256()?,
+        )?;
+        let ack2 = send_ratchet_direct(&endpoint, alice.identity(), &second, &alice_bundle, &bob_card).await?;
+        RatchetStore::open(alice.dir(), alice.identity())?
+            .accept_delivery_receipt(&second.message_id, &bob_card, &ack2)?;
+        receiver.await??;
+        let bob = Profile::load(bob_dir.path(), "example-test-passphrase")?;
+        let local_messages = RatchetStore::open(bob.dir(), bob.identity())?.inbox_messages()?;
+        assert_eq!(local_messages.len(), 2, "first ciphertext must be idempotent");
+        assert!(local_messages.iter().any(|(_, _, text)| text == "ratcheted one"));
+        assert!(local_messages.iter().any(|(_, _, text)| text == "ratcheted two"));
+        let (pending, delivered, _) = RatchetStore::open(alice.dir(), alice.identity())?.counts()?;
+        assert_eq!((pending, delivered), (0, 2));
+        Ok(())
+    }
 
     #[test]
     fn udp_admission_limits_individual_sources_and_global_load() {

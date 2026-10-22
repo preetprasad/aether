@@ -142,6 +142,42 @@ pub fn verify_receipt(receipt: &DeliveryReceipt, envelope: &Envelope, trusted_re
         .context("invalid delivery receipt signature")
 }
 
+/// Signature is domain separated from the original v1 delivery receipt.
+pub fn sign_ratchet_receipt(
+    recipient: &Identity, message_id: &str, sender_id: &str, packet_sha256: &str,
+) -> Result<crate::protocol::RatchetReceipt> {
+    let mut receipt = crate::protocol::RatchetReceipt {
+        version: 2,
+        message_id: message_id.to_owned(),
+        from: recipient.contact_card()?.id,
+        to: sender_id.to_owned(),
+        packet_sha256: packet_sha256.to_owned(),
+        signature: String::new(),
+    };
+    let bytes = crate::protocol::ratchet_receipt_bytes(&receipt)?;
+    receipt.signature = hex::encode(recipient.signing_key()?.sign(&bytes).to_bytes());
+    Ok(receipt)
+}
+
+pub fn verify_ratchet_receipt(
+    receipt: &crate::protocol::RatchetReceipt,
+    message_id: &str, sender_id: &str, trusted_recipient: &ContactCard,
+    packet_sha256: &str,
+) -> Result<()> {
+    trusted_recipient.verify()?;
+    if receipt.version != 2 || receipt.message_id != message_id
+        || receipt.to != sender_id || receipt.from != trusted_recipient.id
+        || receipt.packet_sha256 != packet_sha256 {
+        bail!("ratchet delivery receipt does not bind the intended recipient and ciphertext");
+    }
+    let payload = crate::protocol::ratchet_receipt_bytes(receipt)?;
+    let signature: [u8; 64] = decode_array(&receipt.signature)?;
+    let public: [u8; 32] = decode_array(&trusted_recipient.signing_public)?;
+    VerifyingKey::from_bytes(&public)?
+        .verify_strict(&payload, &Signature::from_bytes(&signature))
+        .context("invalid signed ratchet delivery receipt")
+}
+
 /// Only the owner's unlocked identity may sign advertisements for its ports.
 /// The IP address is deliberately NOT advertised: receivers use the packet's
 /// observed source address to avoid arbitrary attacker-supplied addresses.

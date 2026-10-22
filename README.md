@@ -1,3 +1,52 @@
+# Aether MVP 1.3 — Explicit ratcheted messaging over direct Noise TCP
+
+> **Rust source implementation; compilation and runtime remain UNVERIFIED here.** Aether is an experimental, unaudited security prototype, not suitable for sensitive communications. **No central server, centralized directory, hosted mailbox, message history service, or central message storage.**
+
+## What is new in 1.3
+
+- **Actual v2 network delivery**, not only the offline ratchet lab: signed Olm prekeys tied to pinned contact cards; v2 ratchet ciphertext travels inside authenticated Noise IK TCP; sender identity is checked against the Noise peer and signed Olm prekey.
+- **Device-local, crash-consistent persistence**: account/session pickle advancement and immutable outgoing ciphertext are committed atomically in local SQLCipher. Recipient stores before signing a receipt; duplicate ciphertext is stored once.
+- **Receipt validation bound to ciphertext**: a separate v2 signed acknowledgement binds message UUID, sender, recipient and SHA-256 of the immutable ratchet packet. A recipient-signed receipt must verify before sender marks delivered.
+- **Explicit CLI**: `prekey-export`, `prekey-import`, `send-ratchet`, `flush-ratchet`, `inbox-ratchet`, and `status-ratchet`. Legacy `send` remains v1; **v2 commands never auto-downgrade to v1**.
+- **Verified-contact requirement**: both devices must independently pin each other's contact cards. They exchange their signed public prekey bundles directly or out of band, not through a hosted service. First-time sessions require a fresh, not-expired prekey bundle.
+- **Offline constraint**: ratchet ciphertext queues **only on the sender's device**. v2 delivery is **manual `flush-ratchet` for this milestone**, not automatic; normal `run` accepts incoming v2 packets while its background worker continues to retry legacy v1 only. No relay is used.
+
+### Build and run
+
+```bash
+cd aether-mvp-1.3
+cargo fmt --all
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+bash examples/mvp-1.3-ratchet-tcp-demo.sh
+```
+
+The v2 demo creates two temporary device profiles, exchanges independently pinned contact cards and signed prekeys, queues ciphertext with Bob offline, then starts his listener, flushes it over direct Noise TCP, verifies his signed receipt, and checks Bob's local ratchet inbox. For a durable profile (assuming both contacts are already pinned):
+
+```bash
+# On each device, use YOUR OWN profile path and export its PUBLIC prekey.
+aether-cli prekey-export --dir ./device --output ./my-public-prekey.json
+# Receive the other user's bundle out of band after verifying their contact card.
+aether-cli prekey-import --dir ./device --file ./peer-public-prekey.json
+# Bob starts a direct listener on his device.
+aether-cli listen --dir ./bob --bind 0.0.0.0:7878
+# On Alice's device (pipe plaintext on stdin rather than in process arguments):
+printf 'Hello over Olm\n' | aether-cli send-ratchet --dir ./alice --to '<BOB_ID>'
+aether-cli flush-ratchet --dir ./alice --to '<BOB_ID>' --peer 192.168.1.40:7878
+# On Bob's device:
+aether-cli inbox-ratchet --dir ./bob
+```
+
+See [MVP 1.3 implementation and security limitations](docs/MVP_1_3_RATCHET_WIRE.md). **Important limitations**: v2 has manual delivery retry rather than background scheduling, a single Olm session per peer (simultaneous sessions not handled), no automatic prekey exchange/replenishment, no robust recovery from restored ratchet backups, and no independent security audit. Olm is not Signal/PQXDH nor post-quantum.
+
+### Verification status
+
+Static checks cover file layout, manifests, YAML, shell scripts and ZIP package integrity. **Cargo and Rustc are not installed in the available environment; no successful build or end-to-end runtime test is claimed.** The GitHub Actions workflow includes the new v2 end-to-end smoke script, but it has not been executed here.
+
+---
+
+## MVP 1.2 and earlier historical details
+
 # Aether MVP 1.2 — Experimental ratcheting E2EE integration
 
 > **Source implementation; build not verified in this environment.** Aether remains a non-production, unaudited prototype. **No central server, no hosted mailbox, no centrally stored data.**

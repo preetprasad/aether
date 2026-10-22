@@ -1,7 +1,8 @@
 use aether_core::{decrypt_message, encrypt_message};
-use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, LanConfig, Profile};
+use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, flush_ratchet_for, LanConfig, Profile};
 use aether_discovery::{DEFAULT_DISCOVERY_PORT, GROUP};
 use aether_storage::PeerRoute;
+use aether_ratchet::{RatchetStore, SignedPrekeyBundle};
 use aether_transport::TransportRegistry;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -41,6 +42,29 @@ enum Command {
         #[arg(long)] stdin: bool,
         #[arg(long)] peer: Option<String>,
     },
+    /// Generate and export a signed, expiring Olm prekey (PUBLIC). Share only
+    /// with already pinned peers using a direct or trusted out-of-band channel.
+    PrekeyExport { #[arg(long)] dir: PathBuf, #[arg(long)] output: PathBuf },
+    /// Import a peer's signed prekey; its contact card must already be pinned.
+    PrekeyImport { #[arg(long)] dir: PathBuf, #[arg(long)] file: PathBuf },
+    /// Explicit v2-only message. Read plaintext from stdin, queue ciphertext
+    /// in local SQLCipher, optionally attempt immediate direct Noise TCP.
+    SendRatchet {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] to: String,
+        #[arg(long)] peer: Option<String>,
+    },
+    /// Manually retry previously encrypted v2 packets over pinned TCP routes.
+    /// Never downgrades to v1 or switches to experimental UDP.
+    FlushRatchet {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] to: String,
+        #[arg(long)] peer: Option<String>,
+    },
+    /// Show locally decrypted ratcheted history from encrypted storage.
+    InboxRatchet { #[arg(long)] dir: PathBuf },
+    /// Show ratchet v2 queued/delivered/received counts on this device.
+    StatusRatchet { #[arg(long)] dir: PathBuf },
     /// Pin an explicit direct IP:port route on THIS device (no directory server).
     SetPeer {
         #[arg(long)] dir: PathBuf,
@@ -211,6 +235,67 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Command::PrekeyExport { dir, output } => {
+            let profile = load_profile(&dir, password_file)?;
+            let mut ratchet = RatchetStore::open(&dir, profile.identity())?;
+            ratchet.init_account(profile.identity())?;
+            let bundle = ratchet.create_prekey_bundle(profile.identity(), aether_peer::unix_time_ms()?)?;
+            let data = serde_json::to_vec_pretty(&bundle)?;
+            // Public file, create_new prevents silently overwriting an older
+            // unexpired key bundle peers may still be using.
+            use std::{fs::OpenOptions, io::Write};
+            let mut file = OpenOptions::new().write(true).create_new(true).open(&output)?;
+            file.write_all(&data)?;
+            println!("Exported signed v2 prekey to {} (public, expires in 24h)", output.display());
+        }
+        Command::PrekeyImport { dir, file } => {
+            let metadata = fs::metadata(&file)?;
+            if metadata.len() > 4096 { bail!("prekey file exceeds 4096-byte limit"); }
+            let bundle: SignedPrekeyBundle = serde_json::from_slice(&fs::read(&file)?)?;
+            let profile = load_profile(&dir, password_file)?;
+            let pinned = profile.contact(&bundle.peer_id)?;
+            RatchetStore::open(&dir, profile.identity())?.import_prekey(
+                &pinned, &bundle, aether_peer::unix_time_ms()?,
+            )?;
+            println!("Imported signed prekey for previously pinned contact {}", pinned.id);
+        }
+        Command::SendRatchet { dir, to, peer } => {
+            let mut plaintext = String::new();
+            std::io::stdin().take(2049).read_to_string(&mut plaintext)?;
+            let plaintext = Zeroizing::new(plaintext);
+            if plaintext.is_empty() || plaintext.len() > 2048 {
+                bail!("ratcheted message must be 1..=2048 UTF-8 bytes");
+            }
+            let profile = load_profile(&dir, password_file)?;
+            let pinned = profile.contact(&to)?;
+            let packet = RatchetStore::open(&dir, profile.identity())?
+                .queue_with_cached_prekey(profile.identity(), &pinned, &plaintext,
+                    aether_peer::unix_time_ms()?)?;
+            println!("Queued v2 ratchet ciphertext locally: {}", packet.message_id);
+            if let Some(address) = peer {
+                let (sent, remaining) = flush_ratchet_for(&profile, &pinned, Some(&address)).await?;
+                println!("v2 TCP: {sent} delivered; {remaining} queued after failed attempt(s)");
+            }
+        }
+        Command::FlushRatchet { dir, to, peer } => {
+            let profile = load_profile(&dir, password_file)?;
+            let pinned = profile.contact(&to)?;
+            let (sent, remaining) = flush_ratchet_for(&profile, &pinned, peer.as_deref()).await?;
+            println!("v2 TCP: {sent} delivered; {remaining} queued after failed attempt(s)");
+        }
+        Command::InboxRatchet { dir } => {
+            let profile = load_profile(&dir, password_file)?;
+            let messages = RatchetStore::open(&dir, profile.identity())?.inbox_messages()?;
+            if messages.is_empty() { println!("No ratcheted v2 messages on this device"); }
+            for (id, from, text) in messages {
+                println!("v2 FROM {from} [{id}]\n{text}\n");
+            }
+        }
+        Command::StatusRatchet { dir } => {
+            let profile = load_profile(&dir, password_file)?;
+            let (queued, delivered, received) = RatchetStore::open(&dir, profile.identity())?.counts()?;
+            println!("Device-local ratchet v2: {queued} queued, {delivered} delivered, {received} received");
         }
         Command::SetPeer { dir, to, address } => {
             let profile = load_profile(&dir, password_file)?;

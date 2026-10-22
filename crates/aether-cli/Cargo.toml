@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 aether-core = { path = "../aether-core" }
+aether-ratchet = { path = "../aether-ratchet" }
 aether-discovery = { path = "../aether-discovery" }
 aether-peer = { path = "../aether-peer" }
 aether-storage = { path = "../aether-storage" }

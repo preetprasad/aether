@@ -42,6 +42,33 @@ pub struct DeliveryReceipt {
     pub signature: String,
 }
 
+/// v2 ratcheted delivery acknowledgement; signed after durable inbox commit.
+/// Includes the SHA-256 of the entire v2 packet so no other packet can reuse it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RatchetReceipt {
+    pub version: u8,
+    pub message_id: String,
+    pub from: String,
+    pub to: String,
+    pub packet_sha256: String,
+    pub signature: String,
+}
+
+pub(crate) fn ratchet_receipt_bytes(r: &RatchetReceipt) -> Result<Vec<u8>> {
+    if r.version != 2 { bail!("unsupported v2 receipt version"); }
+    let id = Uuid::parse_str(&r.message_id)?;
+    let from: [u8; 32] = decode_array(&r.from)?;
+    let to: [u8; 32] = decode_array(&r.to)?;
+    let hash: [u8; 32] = decode_array(&r.packet_sha256)?;
+    let mut result = b"AETHER_RATCHET_DELIVERY_RECEIPT_V2".to_vec();
+    result.extend_from_slice(id.as_bytes());
+    result.extend_from_slice(&from);
+    result.extend_from_slice(&to);
+    result.extend_from_slice(&hash);
+    Ok(result)
+}
+
 /// Opt-in LAN advertisements reveal a stable public device fingerprint to the
 /// local network. They do NOT establish contacts or carry chat messages.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -154,6 +181,9 @@ pub(crate) fn lan_beacon_bytes(b: &LanBeacon) -> Result<Vec<u8>> {
 pub enum PeerFrame {
     Envelope { envelope: Envelope },
     Receipt { receipt: DeliveryReceipt },
+    /// Experimental v2 packet: only valid INSIDE a pinned-key Noise TCP session.
+    RatchetMessage { packet_json: String, sender_bundle_json: String },
+    RatchetReceipt { receipt: RatchetReceipt },
     DiscoveryChallenge { challenge: DiscoveryChallenge },
     DiscoveryProof { proof: DiscoveryProof },
 }

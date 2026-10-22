@@ -17,7 +17,7 @@ use aether_vault::{open_identity, seal_identity, LEGACY_IDENTITY_FILENAME, MAX_V
 use anyhow::{bail, Context, Result};
 use futures_util::{stream, SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
-use std::{fs, fs::OpenOptions, io::Write, net::{SocketAddr, IpAddr}, path::{Path, PathBuf}, sync::Arc, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, net::{SocketAddr, IpAddr}, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use tokio::{net::{TcpListener, TcpStream, UdpSocket}, sync::Semaphore, task::JoinSet, time::timeout};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -26,6 +26,13 @@ const MAX_DELIVERIES_PER_PASS: usize = 16;
 const MAX_PARALLEL_DELIVERIES: usize = 4;
 const MAX_CONNECTIONS: usize = 32;
 const MAX_PENDING_DISCOVERY_PROBES: usize = 8;
+const MAX_SESSION_ENVELOPES: usize = 2048;
+const MAX_INBOUND_SESSION_AGE: Duration = Duration::from_secs(30 * 60);
+const MAX_CONTACT_JSON_BYTES: u64 = 16 * 1024;
+/// Bounded UDP packet admission before JSON parsing, ECDSA/Ed25519 verification,
+/// decrypting or opening an encrypted database. No IP address is saved to disk.
+const MAX_UDP_PER_IP_PER_SECOND: u32 = 16;
+const MAX_UDP_TOTAL_PER_SECOND: u32 = 128;
 type FramedTcp = Framed<TcpStream, LengthDelimitedCodec>;
 
 #[derive(Clone)]
@@ -182,6 +189,12 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    // This helper handles PUBLIC contact-card JSON, not message bodies. Reject
+    // oversized files before allocating memory for an untrusted card import.
+    let metadata = fs::metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
+    if metadata.len() > MAX_CONTACT_JSON_BYTES {
+        bail!("contact card exceeds {} bytes", MAX_CONTACT_JSON_BYTES);
+    }
     Ok(serde_json::from_slice(&fs::read(path)
         .with_context(|| format!("cannot read {}", path.display()))?)?)
 }
@@ -268,7 +281,12 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
     let (mut session, authenticated) = EncryptedSession::respond_to_first(
         stream, &first, profile.identity(), &pinned,
     ).await?;
-    while let Some(frame) = session.recv().await? {
+    let started = Instant::now();
+    let mut accepted = 0usize;
+    while accepted < MAX_SESSION_ENVELOPES
+        && started.elapsed() < MAX_INBOUND_SESSION_AGE
+    {
+        let Some(frame) = session.recv_inbound().await? else { break; };
         let envelope = match frame {
             PeerFrame::Envelope { envelope } => envelope,
             _ => bail!("unexpected control frame inside Noise session"),
@@ -278,8 +296,36 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
         }
         let receipt = accept_envelope(profile, &envelope)?;
         session.send(&PeerFrame::Receipt { receipt }).await?;
+        accepted += 1;
     }
     Ok(())
+}
+
+/// Fixed-window UDP admission protects expensive authentication, cryptography
+/// and SQLCipher writes from trivial datagram floods. Both per-IP and global
+/// budgets apply; there is no per-IP tracking across process restarts.
+struct UdpAdmission {
+    window_started: Instant,
+    accepted: u32,
+    peers: HashMap<IpAddr, u32>,
+}
+impl UdpAdmission {
+    fn new(now: Instant) -> Self {
+        Self { window_started: now, accepted: 0, peers: HashMap::new() }
+    }
+    fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if now.saturating_duration_since(self.window_started) >= Duration::from_secs(1) {
+            self.window_started = now;
+            self.accepted = 0;
+            self.peers.clear();
+        }
+        if self.accepted >= MAX_UDP_TOTAL_PER_SECOND { return false; }
+        let peer_count = self.peers.entry(ip).or_insert(0);
+        if *peer_count >= MAX_UDP_PER_IP_PER_SECOND { return false; }
+        *peer_count += 1;
+        self.accepted += 1;
+        true
+    }
 }
 
 /// UDP datagrams are bounded; there is no intermediate relay or mailbox.
@@ -294,9 +340,12 @@ pub async fn listen_udp(profile: Profile, bind: &str) -> Result<()> {
 pub async fn serve_udp(profile: Profile, socket: UdpSocket) -> Result<()> {
     println!("Aether UDP direct peer listening at {}", socket.local_addr()?);
     let mut buf = [0u8; MAX_UDP_DATAGRAM + 1];
+    let mut admission = UdpAdmission::new(Instant::now());
     loop {
         let (size, remote) = socket.recv_from(&mut buf).await?;
-        if size > MAX_UDP_DATAGRAM { continue; }
+        if size > MAX_UDP_DATAGRAM || !admission.allow(remote.ip(), Instant::now()) {
+            continue;
+        }
         let response = (|| -> Result<Vec<u8>> {
             let frame: PeerFrame = serde_json::from_slice(&buf[..size])?;
             let envelope = match frame {
@@ -324,8 +373,10 @@ pub async fn listen(profile: Profile, bind: &str) -> Result<()> {
     println!("Aether direct peer listening at {}", listener.local_addr()?);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let (tcp, remote) = listener.accept().await?;
+        // Acquire capacity BEFORE accepting a socket. Otherwise a flood could
+        // leave an unbounded number of already-accepted sockets waiting here.
         let permit = permits.clone().acquire_owned().await?;
+        let (tcp, remote) = listener.accept().await?;
         let profile = profile.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -672,6 +723,37 @@ mod tests {
     use tempfile::tempdir;
     use tokio::net::TcpListener;
 
+    #[test]
+    fn udp_admission_limits_individual_sources_and_global_load() {
+        let start = Instant::now();
+        let mut gate = UdpAdmission::new(start);
+        let first: IpAddr = "192.0.2.1".parse().unwrap();
+        for _ in 0..MAX_UDP_PER_IP_PER_SECOND {
+            assert!(gate.allow(first, start));
+        }
+        assert!(!gate.allow(first, start));
+        for octet in 2..=8u8 {
+            let ip: IpAddr = format!("192.0.2.{octet}").parse().unwrap();
+            for _ in 0..MAX_UDP_PER_IP_PER_SECOND {
+                assert!(gate.allow(ip, start));
+            }
+        }
+        let ninth: IpAddr = "192.0.2.9".parse().unwrap();
+        assert!(!gate.allow(ninth, start)); // global budget reached
+        // A new one-second window restores both budgets, without persistence.
+        assert!(gate.allow(first, start + Duration::from_secs(1)));
+        assert!(gate.allow(ninth, start + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn contact_import_rejects_oversized_json_before_deserializing() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("oversized.json");
+        std::fs::write(&file, vec![b'X'; MAX_CONTACT_JSON_BYTES as usize + 1]).unwrap();
+        let error = read_json::<ContactCard>(&file).unwrap_err().to_string();
+        assert!(error.contains("exceeds"), "{error}");
+    }
+
     #[tokio::test]
     async fn noise_session_carries_two_envelopes_with_signed_receipts() {
         let alice_dir = tempdir().unwrap();
@@ -691,8 +773,13 @@ mod tests {
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut session = EncryptedSession::initiate(tcp, alice.identity(), &bob.card().unwrap()).await.unwrap();
-        for envelope in [&first, &second, &first] {
-            session.send(&PeerFrame::Envelope { envelope: (*envelope).clone() }).await.unwrap();
+        for (index, envelope) in [&first, &second, &first].iter().enumerate() {
+            if index == 1 {
+                // MVP 1.0 closed an otherwise healthy inbound session after 8s;
+                // MVP 1.1 keeps it open for an authenticated pooled sender.
+                tokio::time::sleep(Duration::from_secs(9)).await;
+            }
+            session.send(&PeerFrame::Envelope { envelope: (**envelope).clone() }).await.unwrap();
             let receipt = match session.recv().await.unwrap().unwrap() {
                 PeerFrame::Receipt { receipt } => receipt,
                 _ => panic!("expected signed ACK inside Noise"),

@@ -20,6 +20,10 @@ pub const PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE: &[u8] = b"AETHER_DIRECT_TCP_SESSION_0_9_V1";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+/// A receiver allows a pooled authenticated connection to remain idle. Outbound
+/// receipt reads continue to use the short FRAME_TIMEOUT so failed deliveries
+/// do not stall the retry worker.
+pub const INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HANDSHAKE_BYTES: usize = 1024;
 const MAX_PLAINTEXT_BYTES: usize = 32 * 1024;
 type Frames = Framed<TcpStream, LengthDelimitedCodec>;
@@ -36,13 +40,17 @@ async fn put(frames: &mut Frames, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn take(frames: &mut Frames) -> Result<Option<Vec<u8>>> {
-    let packet = timeout(FRAME_TIMEOUT, frames.next())
+async fn take_with_timeout(frames: &mut Frames, wait: Duration) -> Result<Option<Vec<u8>>> {
+    let packet = timeout(wait, frames.next())
         .await.context("encrypted frame read timed out")?;
     match packet {
         None => Ok(None),
         Some(frame) => Ok(Some(frame?.to_vec())),
     }
+}
+
+async fn take(frames: &mut Frames) -> Result<Option<Vec<u8>>> {
+    take_with_timeout(frames, FRAME_TIMEOUT).await
 }
 
 fn to_transport(handshake: HandshakeState) -> Result<TransportState> {
@@ -120,8 +128,20 @@ impl EncryptedSession {
         put(&mut self.frames, &encrypted[..len]).await
     }
 
+    /// Read a recipient acknowledgement with a short bounded deadline.
     pub async fn recv(&mut self) -> Result<Option<PeerFrame>> {
-        let Some(encrypted) = take(&mut self.frames).await? else { return Ok(None); };
+        self.recv_with_timeout(FRAME_TIMEOUT).await
+    }
+
+    /// Read the next incoming message with the longer idle deadline appropriate
+    /// for an authenticated peer-to-peer connection reused between messages.
+    /// This is intentionally *not* used by the sender waiting for an ACK.
+    pub async fn recv_inbound(&mut self) -> Result<Option<PeerFrame>> {
+        self.recv_with_timeout(INBOUND_IDLE_TIMEOUT).await
+    }
+
+    async fn recv_with_timeout(&mut self, deadline: Duration) -> Result<Option<PeerFrame>> {
+        let Some(encrypted) = take_with_timeout(&mut self.frames, deadline).await? else { return Ok(None); };
         if encrypted.len() < 16 || encrypted.len() > MAX_PLAINTEXT_BYTES + 16 {
             bail!("Noise ciphertext length outside accepted range");
         }

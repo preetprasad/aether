@@ -29,3 +29,13 @@ No component communicates with a central identity provider, relay, or storage se
 The migration can leave traces in OS snapshots, SSD wear leveling, page caches, crash dumps or separately created backups. Do not mistake deletion of the legacy file for secure erasure.
 
 See `ENCRYPTED_STORAGE_0_6.md` for implementation and migration failure recovery details.
+
+
+## MVP 1.1 resource-lifetime hardening
+
+See [MVP_1_1_HARDENING.md](MVP_1_1_HARDENING.md). Authenticated inbound TCP
+connections now have a 120-second idle deadline and bounded lifetime/message
+counts; outbound pools periodically rotate Noise sessions. TCP admission
+requires a permit before accepting a socket; UDP datagrams are rate-limited
+before cryptography and storage. These are availability safeguards **not**
+proof of cryptographic forward secrecy or DoS immunity.

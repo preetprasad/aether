@@ -7,7 +7,7 @@
 use aether_core::{verify_receipt, ContactCard, Envelope, Identity, PeerFrame};
 use aether_session::EncryptedSession;
 use anyhow::{bail, Context, Result};
-use std::{collections::BTreeMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::{Duration, Instant}};
 use tokio::{net::{TcpStream, UdpSocket}, sync::Mutex, time::timeout};
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(4);
@@ -60,8 +60,26 @@ impl TransportRegistry {
 /// Each session has its own async mutex, so messages to the same peer remain
 /// sequential while distinct peers can send concurrently.
 const MAX_POOLED_SESSIONS: usize = 64;
+/// Bound exposure to long-running sessions, even when peers exchange messages
+/// frequently. These limits are below the receiver's own session limits.
+const MAX_SESSION_DELIVERIES: u32 = 1024;
+const MAX_SESSION_AGE: Duration = Duration::from_secs(10 * 60);
 type SessionKey = (String, String, String);
-type SessionSlot = Arc<Mutex<Option<EncryptedSession>>>;
+struct CachedSession {
+    channel: EncryptedSession,
+    opened: Instant,
+    completed: u32,
+}
+fn rotation_required(completed: u32, opened: Instant, now: Instant) -> bool {
+    completed >= MAX_SESSION_DELIVERIES
+        || now.saturating_duration_since(opened) >= MAX_SESSION_AGE
+}
+impl CachedSession {
+    fn needs_rotation(&self, now: Instant) -> bool {
+        rotation_required(self.completed, self.opened, now)
+    }
+}
+type SessionSlot = Arc<Mutex<Option<CachedSession>>>;
 
 #[derive(Default)]
 pub struct TcpTransport {
@@ -98,24 +116,36 @@ impl TcpTransport {
             }
         };
         let mut session = slot.lock().await;
+        if session.as_ref().is_some_and(|cached| cached.needs_rotation(Instant::now())) {
+            // Close before creating a new authenticated Noise session.
+            session.take();
+        }
         if session.is_none() {
             let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
                 .context("TCP dial timed out")?
                 .with_context(|| format!("TCP dial failed: {address}"))?;
-            *session = Some(EncryptedSession::initiate(tcp, sender, recipient).await?);
+            *session = Some(CachedSession {
+                channel: EncryptedSession::initiate(tcp, sender, recipient).await?,
+                opened: Instant::now(),
+                completed: 0,
+            });
         }
 
         let result = async {
             let channel = session.as_mut().expect("session initialized before sending");
-            channel.send(&PeerFrame::Envelope { envelope: envelope.clone() }).await?;
-            match channel.recv().await? {
+            channel.channel.send(&PeerFrame::Envelope { envelope: envelope.clone() }).await?;
+            match channel.channel.recv().await? {
                 Some(PeerFrame::Receipt { receipt }) => verify_receipt(&receipt, envelope, recipient),
                 _ => bail!("TCP: no authenticated signed recipient receipt"),
             }
         }.await;
         // A failed read, handshake, or receipt makes session reuse unsafe.
         // Keep the original ciphertext queued; the caller can retry or fail over.
-        if result.is_err() { session.take(); }
+        if result.is_err() {
+            session.take();
+        } else if let Some(cached) = session.as_mut() {
+            cached.completed += 1;
+        }
         result
     }
 }
@@ -180,6 +210,15 @@ pub async fn send_udp(address: &str, envelope: &Envelope, recipient: &ContactCar
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotation_is_bounded_by_time_and_acknowledged_message_count() {
+        let start = Instant::now();
+        assert!(!rotation_required(0, start, start));
+        assert!(!rotation_required(1023, start, start + Duration::from_secs(599)));
+        assert!(rotation_required(1024, start, start));
+        assert!(rotation_required(0, start, start + Duration::from_secs(600)));
+    }
+
     #[test]
     fn default_registry_has_independent_adapters() {
         let registry = TransportRegistry::defaults();

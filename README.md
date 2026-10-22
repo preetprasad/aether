@@ -1,8 +1,29 @@
-# Aether — Rust MVP 1.0 (engineering milestone)
+# Aether — Rust MVP 1.1 (peer-session hardening)
 
 **Direct peer-to-peer encrypted messaging, device-local durable queues, reusable authenticated TCP sessions, concurrent delivery, private LAN discovery. Zero central server.**
 
-> **Experimental, unaudited security prototype.** MVP 1.0 is a project milestone, **not a production security rating**. There is no central server, hosted mailbox, account directory, or centrally retained message history. Data is stored on the participating devices only.
+> **Experimental, unaudited security prototype.** MVP 1.1 is a project milestone, **not a production security rating**. There is no central server, hosted mailbox, account directory, or centrally retained message history. Data is stored on the participating devices only.
+
+## What changed from MVP 1.0
+
+- **Pooled Noise sessions remain usable after eight seconds idle.** The inbound
+  authenticated read now has a 120-second idle deadline; outbound receipt reads
+  keep the shorter eight-second timeout. Regression test waits nine seconds on
+  the **same authenticated connection**.
+- **Bounded Noise session lifetime.** Client rotates cached connections after
+  1,024 confirmed deliveries or 10 minutes; the server enforces 2,048 accepted
+  envelopes or 30 minutes per session, in addition to an idle timeout.
+- **Backpressure on inbound TCP connections.** A 32-slot semaphore is acquired
+  **before** the server accepts another socket.
+- **UDP admission control.** At most 16 packets/second per source IP and 128
+  packets/second globally reach expensive parsing/crypto/database operations.
+- **Contact import limit.** Public contact JSON exceeding 16 KiB is rejected
+  before deserialization.
+- **No key or database migration.** Same identity format, SQLite/SQLCipher
+  schema, signed receipts, and direct TCP/UDP network wire format as v1.0.
+
+See [`docs/MVP_1_1_HARDENING.md`](docs/MVP_1_1_HARDENING.md) for failure modes,
+security boundaries and detailed acceptance criteria.
 
 ## What changed from MVP 0.9
 
@@ -15,7 +36,7 @@
 ## Structure
 
 ```text
-aether-mvp-1.0/
+aether-mvp-1.1/
 ├── Cargo.toml                  # 8-crate Rust workspace
 ├── crates/
 │   ├── aether-core/           # Signed identity cards, encrypted message envelopes
@@ -47,6 +68,7 @@ cd aether-mvp-1.0
 cargo fmt --all
 cargo check --workspace --all-targets
 cargo test --workspace --all-targets
+bash examples/mvp-1.1-smoke.sh
 bash examples/mvp-1.0-smoke.sh
 bash examples/two-peer-demo.sh
 bash examples/transport-failover-demo.sh
@@ -75,4 +97,8 @@ The next cryptography milestone requires adopting a reviewed ratcheting E2EE pro
 
 ## Verification status
 
-This archive contains Rust source and tests. The authoring environment did **not** have `cargo`, `rustc`, or registry connectivity; compilation, runtime tests and performance measurements **have not been performed here**. Run the commands above before relying on this build. GitHub Actions configuration includes multi-OS Cargo checks and unit tests. Do not promote the version as verified until CI passes and the source is reviewed.
+This archive contains Rust source and tests, but the authoring environment
+lacks `cargo`, `rustc`, and registry connectivity. **No Rust compilation,
+execution, or performance measurement has been verified here.** Run the commands
+above before using the program. A successful CI run and a security review are
+necessary before treating it as a functional security build.

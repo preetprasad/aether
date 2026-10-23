@@ -1,3 +1,58 @@
+# Aether MVP 2.8 — Local P2P performance lab
+
+> **Release status:** Rust and native Tauri compilation have **not** been executed in the authoring environment (no Cargo/Rustc and no working Rust registry/toolchain download). Unit/integration tests are included for execution on a Rust-capable machine. **This is experimental source, not a verified binary or security-audited messenger.**
+
+**Architecture invariant:** no centralized servers, message mailboxes, key directories, telemetry, external analytics, or message storage. All durable messages, cryptographic state, queues and contacts are device-local; direct TCP connects to another participant.
+
+## New in 2.8
+
+- **`aether-metrics` shared Rust crate** calculates local-only percentiles from real `std::time::Instant` durations (monotonic process-local time). Bounded to 1–20 observations, nearest-rank method, nearest-rank P50/P95/P99, microsecond precision. Failed authentication/timeout samples are reported separately and excluded from the percentile distribution; 0 successful samples produce `null` latencies.
+- **`aether-cli bench-peer`** contacts an **already pinned contact** over a numeric, direct TCP address and performs 1–20 new signed challenge/proof handshakes, measuring *TCP connect + challenge round-trip*. Prints human-readable output or `--json` with schema `aether.bench.authenticated-probe.v1`. Nothing is uploaded, persisted or written to a server.
+- **Desktop "Benchmark authenticated RTT"** gives an on-demand, local-only profile-specific benchmark (up to 20 samples) with P50/P95/P99 and failure counts. Network address, permanent identity and plaintext are absent from its statistics report. Locking the profile, changing contacts or updating the route invalidates stale results. The single quick probe from 2.7 remains available.
+- **Actual direct batch-attempt timer** measures the wall time of the **manual** Deliver now operation using `Instant`, including per-batch network handshakes and verified receipts. It is *not* per-message end-to-end latency, not offline queue wait, and not benchmark throughput. These distinctions are explicit in the UI.
+- **New tests:** percentile edge cases; live local challenge benchmark; offline samples; UI input validation; stale benchmark result after contact switching/lock; CLI loopback benchmark smoke test.
+
+## Run on macOS (working Rust toolchain required)
+
+```bash
+cd aether-mvp-2.8
+python3 scripts/audit_source.py
+python3 scripts/audit_desktop.py
+node scripts/test_desktop_ui.cjs
+cargo fmt --all
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+bash examples/mvp-2.8-local-benchmark-smoke.sh
+```
+
+### Benchmark an actual pinned peer
+
+Start the other device's TCP listener (previously enrolled and verified contact):
+
+```bash
+cargo run -p aether-cli -- listen --dir ./bob --bind 127.0.0.1:7878
+```
+
+From the sender's computer/profile (in a separate terminal):
+
+```bash
+cargo run -p aether-cli -- bench-peer \
+  --dir ./alice --to <PINNED_BOB_FINGERPRINT> \
+  --peer 127.0.0.1:7878 --samples 10 --json
+```
+
+If `--peer` is omitted, the CLI selects the first locally configured TCP route for the pinned recipient. `--json` is optional. A local passphrase prompt unlocks the identity, or for unattended testing use the existing permission-checked `--passphrase-file` option. Results can be redirected into a **local** file; Aether never sends them elsewhere.
+
+**Interpretation:** this measures fresh TCP connection establishment + signed Ed25519 challenge/proof exchange with an already trusted key. It does **not** benchmark Olm encryption, SQLCipher commit, UDP/BLE/LoRa, NAT traversal, offline queue delay or full message-delivery latency. A local `127.0.0.1` RTT must not be presented as realistic LAN/Internet/mesh performance. With only 10 samples, P95/P99 are very unstable; use larger independently repeated experiments for conclusions. Failed probes are a distinct reliability metric and **must not be silently dropped**.
+
+## Verification, limitations and next gate
+
+See `docs/VERIFICATION_2_8.md` and `docs/MVP_2_8_METRICS.md`. The 2.7 protocol, message formats, SQLCipher schema and peer identity model are unchanged. No migration is necessary. For claims of actual application behaviour, first get `cargo check` and the Tauri/native integration tests passing on macOS or the GitHub Actions workflow. Before comparing with C/C++, run identical payloads, crypto implementations, retry conditions and environmental controls, and collect message-level latency distributions, not just handshake RTT.
+
+---
+
 # Aether MVP 2.7 — On-demand authenticated peer reachability
 
 > **Status:** Rust/Tauri source extension; native build and networking tests **not yet verified** in this environment.

@@ -1,4 +1,4 @@
-name: Aether MVP 2.7 Rust + Embedded Desktop P2P Gates
+name: Aether MVP 2.8 Rust + Local Peer Benchmarks
 on: [push, pull_request]
 jobs:
   source-audit:
@@ -17,7 +17,7 @@ jobs:
         run: |
           python3 scripts/check_desktop_preview.py
           node --test apps/desktop-preview/tests/*.test.mjs
-      - name: Validate 2.7 authenticated peer probe, conversation and route bridge
+      - name: Validate 2.8 authenticated benchmark, conversation and route bridge
         run: |
           python3 scripts/audit_desktop.py
           node --check apps/desktop/web/app.js
@@ -50,6 +50,8 @@ jobs:
         run: cargo fmt --all
       - name: Build workspace and tests once for smoke runs
         run: cargo build --workspace --all-targets
+      - name: MVP 2.8 local authenticated RTT benchmark (no intermediary)
+        run: timeout 120s bash examples/mvp-2.8-local-benchmark-smoke.sh
       - name: MVP 2.3 local JSON snapshot for read-only preview
         run: timeout 120s bash examples/mvp-2.3-snapshot-smoke.sh
       - name: MVP 2.2 local machine-readable offline diagnostics

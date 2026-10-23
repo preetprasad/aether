@@ -1,5 +1,5 @@
 use aether_core::{decrypt_message, encrypt_message};
-use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, flush_ratchet_for, fetch_prekey_direct, LanConfig, Profile};
+use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, flush_ratchet_for, fetch_prekey_direct, benchmark_authenticated_peer, LanConfig, Profile};
 use aether_discovery::{DEFAULT_DISCOVERY_PORT, GROUP};
 use aether_storage::PeerRoute;
 use aether_ratchet::{RatchetStore, SignedPrekeyBundle};
@@ -119,6 +119,17 @@ enum Command {
     },
     /// Remove one named route without deleting queued messages.
     RemoveRoute { #[arg(long)] dir: PathBuf, #[arg(long)] to: String, #[arg(long)] name: String },
+    /// Measure real direct TCP + signed-challenge RTT (NOT message delivery).
+    /// Opt-in only, no telemetry, no message payload or hosted server.
+    BenchPeer {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] to: String,
+        /// Numeric IP:port override; otherwise use the first pinned TCP route.
+        #[arg(long)] peer: Option<String>,
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(1..=20))]
+        samples: u8,
+        #[arg(long)] json: bool,
+    },
     /// Show ordered routes pinned locally for a contact.
     Routes { #[arg(long)] dir: PathBuf, #[arg(long)] to: String },
     /// Show the original named TCP route (legacy v0.3 command).
@@ -264,6 +275,30 @@ async fn main() -> Result<()> {
             profile.migrate_local_storage()?;
             println!("Device-local SQLite migrated and verified with SQLCipher encryption.");
             println!("NOTE: Pre-migration copies may remain in OS backups/snapshots; handle them separately.");
+        }
+        Command::BenchPeer { dir, to, peer, samples, json } => {
+            let profile = load_profile(&dir, password_file)?;
+            let pinned = profile.contact(&to)?;
+            let endpoint = match peer {
+                Some(address) => address,
+                None => profile.store()?.routes_for(&to)?.into_iter()
+                    .find(|r| r.scheme == "tcp")
+                    .map(|r| r.address)
+                    .context("no pinned TCP route; supply --peer IP:port")?,
+            };
+            let address: SocketAddr = endpoint.parse()
+                .context("bench-peer requires a numeric direct TCP IP:port")?;
+            let result = benchmark_authenticated_peer(&profile, &pinned, address, samples).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!("Authenticated peer benchmark: {} success / {} attempts; {} failures",
+                    result.succeeded, result.requested, result.failed);
+                println!("TCP connect + signed challenge RTT (microseconds):");
+                println!("min={:?} p50={:?} p95={:?} p99={:?} max={:?}",
+                    result.min_us, result.p50_us, result.p95_us, result.p99_us, result.max_us);
+                println!("NOT full message-delivery latency; 1-20 sequential fresh connections; no telemetry.");
+            }
         }
         Command::Card { dir, output } => {
             let card = load_profile(&dir, password_file)?.card()?;

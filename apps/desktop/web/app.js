@@ -10,6 +10,7 @@ let viewEpoch = 0;
 let loadSequence = 0;
 let routeSequence = 0;
 let probeSequence = 0;
+let benchmarkSequence = 0;
 let serviceRunning = false;
 let peerRouteConfigured = false;
 let contacts = [], inbox = [], outbox = [];
@@ -31,18 +32,20 @@ const busy = async (control, fn) => {
   finally {
     if (control.id === "start-p2p") control.disabled = serviceRunning || $("unlocked-panel").classList.contains("hidden");
     else if (control.id === "stop-p2p") control.disabled = !serviceRunning || $("unlocked-panel").classList.contains("hidden");
-    else if (control.id === "probe-peer") {
+    else if (control.id === "probe-peer" || control.id === "benchmark-peer") {
       control.disabled = !peerRouteConfigured || !selectedPeer() || $("unlocked-panel").classList.contains("hidden");
     } else control.disabled = false;
   }
 };
 const empty = (text) => { const p = document.createElement("p"); p.className = "empty"; p.textContent = text; return p; };
 const showLocked = () => {
-  viewEpoch++; loadSequence++; routeSequence++; probeSequence++; serviceRunning = false; peerRouteConfigured = false;
+  viewEpoch++; loadSequence++; routeSequence++; probeSequence++; benchmarkSequence++; serviceRunning = false; peerRouteConfigured = false;
   $("p2p-state").textContent = "Stopped · local keys are locked";
   $("peer-route-state").textContent = "Unlock and select a trusted contact.";
   $("peer-probe-state").textContent = "No authenticated connectivity check performed.";
+  $("peer-bench-state").textContent = "No local probe benchmark performed.";
   $("probe-peer").disabled = true;
+  $("benchmark-peer").disabled = true;
   $("start-p2p").disabled = true;
   $("stop-p2p").disabled = true;
   contacts = []; inbox = []; outbox = [];
@@ -141,14 +144,19 @@ const renderPeerRoute = status => {
     : "No direct TCP route saved for this contact.";
   peerRouteConfigured = status.configured;
   $("probe-peer").disabled = !status.configured;
+  $("benchmark-peer").disabled = !status.configured;
 };
 const loadPeerRoute = async () => {
   const peer = selectedPeer(), epoch = viewEpoch, sequence = ++routeSequence;
   // Any route refresh invalidates an earlier probe. Never retain a stale
   // "authenticated" label across address/peer changes or profile lock.
-  probeSequence++;
+  probeSequence++; benchmarkSequence++;
+  $("peer-bench-state").textContent = "No local probe benchmark performed.";
+  $("benchmark-peer").disabled = true;
   $("peer-probe-state").textContent = "No authenticated connectivity check performed.";
+  $("peer-bench-state").textContent = "No local probe benchmark performed.";
   $("probe-peer").disabled = true;
+  $("benchmark-peer").disabled = true;
   peerRouteConfigured = false;
   if (!peer || !contacts.some(c => c.fingerprint === peer)) {
     $("peer-route-state").textContent = "Select a trusted contact to inspect its local route.";
@@ -234,6 +242,31 @@ $("probe-peer").addEventListener("click", () => busy($("probe-peer"), async () =
     $("peer-probe-state").textContent = "Could not authenticate peer · offline, unreachable or identity mismatch";
   } else throw new Error("Unexpected peer probe status");
 }));
+$("benchmark-peer").addEventListener("click", () => busy($("benchmark-peer"), async () => {
+  const recipientId = validatedPeer();
+  const samples = Number($("peer-bench-samples").value);
+  if (!Number.isInteger(samples) || samples < 1 || samples > 20) {
+    throw new Error("Choose 1–20 authenticated probe samples");
+  }
+  const epoch = viewEpoch, sequence = ++benchmarkSequence;
+  $("peer-bench-state").textContent = `Measuring ${samples} authenticated TCP challenges locally…`;
+  const result = await api()("benchmark_peer", { recipientId, samples });
+  if (epoch !== viewEpoch || sequence !== benchmarkSequence || selectedPeer() !== recipientId) return;
+  if (result?.schema !== "aether.bench.authenticated-probe.v1" ||
+      result.metric !== "tcp_connect_and_signed_challenge_rtt" ||
+      !Number.isSafeInteger(result.requested) || result.requested !== samples ||
+      !Number.isSafeInteger(result.succeeded) || !Number.isSafeInteger(result.failed) ||
+      result.succeeded + result.failed !== samples) {
+    throw new Error("Unsupported local benchmark report");
+  }
+  const ms = key => Number.isSafeInteger(result[key]) && result[key] >= 0
+    ? `${(result[key] / 1000).toFixed(2)} ms` : "n/a";
+  $("peer-bench-state").textContent = result.succeeded === 0
+    ? `0/${samples} authenticated · ${result.failed} failed; no RTT percentile available`
+    : `${result.succeeded}/${samples} authenticated · ${result.failed} failed · `+
+      `P50 ${ms("p50_us")} · P95 ${ms("p95_us")} · P99 ${ms("p99_us")} · `+
+      `fresh TCP + signed challenge, NOT message latency`;
+}));
 $("peer-select").addEventListener("change", () => {
   renderConversation();
   const epoch = viewEpoch;
@@ -287,7 +320,8 @@ $("deliver").addEventListener("click", () => busy($("deliver"), async () => {
   const result=await api()("deliver_ratchet_now", { recipientId });
   if (epoch !== viewEpoch) return;
   await loadLocalData();
-  if (epoch === viewEpoch) showNotice(`${result.delivered} message(s) delivered directly; ${result.remaining_total} still queued on this device.`);
+  if (epoch === viewEpoch) showNotice(`${result.delivered} message(s) delivered directly; ${result.remaining_total} still queued on this device.` +
+      (Number.isSafeInteger(result.attempt_ms) ? ` Direct batch attempt ${result.attempt_ms} ms (not offline queue wait).` : ""));
 }));
 $("lock").addEventListener("click", async () => {
   clearError(); showLocked(); // Remove decrypted plaintext before awaiting IPC.

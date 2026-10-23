@@ -38,6 +38,9 @@ assert 'get_peer_route_status' in bridge
 assert 'authenticate_discovered_peer' in bridge and 'probe_peer' in bridge
 assert 'Duration::from_secs(5)' in bridge and 'rtt_ms' in bridge
 assert 'peer-probe-state' in js and 'probeSequence' in js
+assert 'benchmark_peer' in bridge and 'benchmark_authenticated_peer' in bridge
+assert 'peer-bench-state' in js and 'benchmarkSequence' in js
+assert 'viewEpoch' in js and 'MAX_PROBE_SAMPLES' in (root/'crates/aether-metrics/src/lib.rs').read_text()
 assert 'reachability: "not_checked"' in bridge
 assert 'packetTime' in js and 'loadPeerRoute' in js
 assert 'routeSequence' in js and 'sort(' in js
@@ -54,4 +57,4 @@ with tempfile.TemporaryDirectory() as d:
     out=db.execute('SELECT message_id,peer_id,status FROM ratchet_outbox ORDER BY rowid DESC LIMIT ?1',(50,)).fetchall()
     inc=db.execute('SELECT message_id,peer_id,plaintext FROM ratchet_inbox ORDER BY rowid DESC LIMIT ?1',(50,)).fetchall()
     assert len(out)==len(inc)==50 and out[0][0]=='119' and inc[-1][0]=='70'
-print('PASS: Aether 2.7 static Tauri bridge/privacy checks and SQLite query semantics (not a native build)')
+print('PASS: Aether 2.8 static Tauri bridge/privacy checks and SQLite query semantics (not a native build)')

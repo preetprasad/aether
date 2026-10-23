@@ -23,6 +23,7 @@ class Element {
   const savedRoutes=new Map();
   let imported=false, queued=false, delivered=false, running=false, extraIncoming=false;
   let probeResult="authenticated";
+  let delayedBenchmark; let resolveDelayedBenchmark; let allProbesFail=false;
   let pollCallback;
   let delayedInbox;
   let resolveDelayedInbox;
@@ -45,11 +46,17 @@ class Element {
       case 'import_contact': imported=true; return null;
       case 'set_direct_route': savedRoutes.set(args.recipientId,args.address); return null;
       case 'probe_peer': return delayedProbe || {schema:'aether.desktop.peer-probe.v1',result:probeResult,address:savedRoutes.get(args.recipientId)||null,rtt_ms:probeResult==='authenticated'?37:null};
+      case 'benchmark_peer': return delayedBenchmark || {
+        schema:'aether.bench.authenticated-probe.v1',metric:'tcp_connect_and_signed_challenge_rtt',
+        requested:args.samples,succeeded:allProbesFail?0:args.samples-1,failed:allProbesFail?args.samples:1,
+        min_us:allProbesFail?null:700,p50_us:allProbesFail?null:1250,
+        p95_us:allProbesFail?null:3800,p99_us:allProbesFail?null:3800,max_us:allProbesFail?null:3800
+      };
       case 'get_peer_route_status': return delayedRoute || {schema:'aether.desktop.peer-route.v1',
         configured:savedRoutes.has(args.recipientId),address:savedRoutes.get(args.recipientId)||null,
         reachability:'not_checked'};
       case 'queue_ratchet_message': queued=true; return {message_id:'m2',status:'queued'};
-      case 'deliver_ratchet_now': delivered=true; return {delivered:1,remaining_total:0};
+      case 'deliver_ratchet_now': delivered=true; return {delivered:1,remaining_total:0,attempt_ms:42};
       case 'lock_profile': running=false; return null;
       case 'p2p_status': return {running,address:running?'127.0.0.1:7878':null,auto_retry:running};
       case 'start_p2p': running=true; return {running:true,address:args.bind,auto_retry:true};
@@ -101,6 +108,42 @@ class Element {
     'challenge RTT is displayed as a measured transient probe, not delivery latency');
   assert.equal(get('peer-probe-state').textContent.includes('Authenticated just now'), true,
     'signed challenge proof, not saved address, indicates transient authenticated reachability');
+  // A user-requested live benchmark measures signed-challenge RTT ONLY;
+  // failures are visible and percentiles include successful probes only.
+  get('peer-bench-samples').value='4';
+  await get('benchmark-peer').listeners.click();
+  assert.ok(calls.some(([name,args])=>name==='benchmark_peer'&&args.recipientId===peer&&args.samples===4));
+  assert.equal(get('peer-bench-state').textContent.includes('3/4 authenticated'),true);
+  assert.equal(get('peer-bench-state').textContent.includes('1 failed'),true);
+  assert.equal(get('peer-bench-state').textContent.includes('P50 1.25 ms'),true);
+  assert.equal(get('peer-bench-state').textContent.includes('NOT message latency'),true);
+  allProbesFail=true;
+  await get('benchmark-peer').listeners.click();
+  assert.equal(get('peer-bench-state').textContent.includes('0/4 authenticated · 4 failed'),true);
+  assert.equal(get('peer-bench-state').textContent.includes('no RTT percentile'),true);
+  allProbesFail=false;
+  get('peer-bench-samples').value='21';
+  const beforeBadBench=calls.length;
+  await get('benchmark-peer').listeners.click();
+  assert.equal(calls.length,beforeBadBench,'more than 20 samples must not reach Rust');
+  get('peer-bench-samples').value='4';
+  // Do not publish a delayed benchmark for a different selected peer.
+  delayedBenchmark = new Promise(resolve => { resolveDelayedBenchmark=resolve; });
+  const pendingBench = get('benchmark-peer').listeners.click();
+  await new Promise(resolve=>setImmediate(resolve));
+  get('peer-select').value=other;
+  get('peer-select').listeners.change();
+  await new Promise(resolve=>setImmediate(resolve));
+  resolveDelayedBenchmark({schema:'aether.bench.authenticated-probe.v1',
+    metric:'tcp_connect_and_signed_challenge_rtt',requested:4,succeeded:4,failed:0,
+    p50_us:100,p95_us:100,p99_us:100});
+  await pendingBench;
+  assert.equal(get('peer-bench-state').textContent,'No local probe benchmark performed.');
+  assert.equal(get('benchmark-peer').disabled,true);
+  delayedBenchmark=null;
+  get('peer-select').value=peer;
+  get('peer-select').listeners.change();
+  await new Promise(resolve=>setImmediate(resolve));
   probeResult='not_verified';
   await get('probe-peer').listeners.click();
   assert.equal(get('peer-probe-state').textContent.includes('Could not authenticate'), true,
@@ -158,9 +201,16 @@ class Element {
   // clickable control once Lock has removed the UI and invalidated the epoch.
   delayedProbe=new Promise(resolve => { resolveDelayedProbe=resolve; });
   get('probe-peer').disabled=false; // route is configured at start of test
+  delayedBenchmark = new Promise(resolve => {resolveDelayedBenchmark=resolve;});
+  get('benchmark-peer').disabled=false;
+  const pendingLockBenchmark = get('benchmark-peer').listeners.click();
   const pendingLockProbe = get('probe-peer').listeners.click();
   await new Promise(resolve=>setImmediate(resolve));
   await get('lock').listeners.click();
+  resolveDelayedBenchmark({schema:'aether.bench.authenticated-probe.v1',
+    metric:'tcp_connect_and_signed_challenge_rtt',requested:4,succeeded:4,failed:0,
+    p50_us:1,p95_us:1,p99_us:1});
+  await pendingLockBenchmark;
   resolveDelayedProbe({schema:'aether.desktop.peer-probe.v1',result:'authenticated',address:'192.0.2.4:7878'});
   await pendingLockProbe;
   assert.equal(get('probe-peer').disabled,true,'late completion must not re-enable locked control');
@@ -173,9 +223,11 @@ class Element {
   assert.equal(get('fingerprint').textContent,'');
   assert.equal(get('peer-probe-state').textContent,'No authenticated connectivity check performed.',
     'stale reachability state must be removed on lock');
+  assert.equal(get('peer-bench-state').textContent,'No local probe benchmark performed.');
+  assert.equal(get('benchmark-peer').disabled,true);
   assert.equal(get('peer-route-state').textContent,'Unlock and select a trusted contact.',
     'late route result must never reveal old peer address after lock');
   assert.equal(calls.at(-1)[0],'lock_profile');
   assert.equal(get('conversation').children.length,0,'late local reads must never repaint on lock');
-  console.log('PASS: Aether 2.7 authenticated peer challenge, recent-message ordering, queued/delivered status, local route indication, P2P controls, safe rendering and lock race protection');
+  console.log('PASS: Aether 2.8 bounded authenticated benchmark, rejection/lock race protection, direct messaging UI and safe rendering');
 })().catch(e=>{console.error(e);process.exit(1)});

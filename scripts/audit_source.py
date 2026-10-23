@@ -10,7 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 REQUIRED_CRATES = {
     'aether-core', 'aether-storage', 'aether-peer', 'aether-cli',
     'aether-transport', 'aether-vault', 'aether-discovery',
-    'aether-session', 'aether-ratchet',
+    'aether-session', 'aether-ratchet', 'aether-metrics',
 }
 
 def fail(message: str) -> None:
@@ -36,8 +36,8 @@ def run() -> None:
                         fail(f'broken local dependency: {item}: {dep}')
     if names != REQUIRED_CRATES:
         fail(f'unexpected or missing crates: {names ^ REQUIRED_CRATES}')
-    if workspace['workspace']['package']['version'] != '2.7.0':
-        fail('workspace version was not bumped to 2.7.0')
+    if workspace['workspace']['package']['version'] != '2.8.0':
+        fail('workspace version was not bumped to 2.8.0')
     # Both local diagnostic commands are intentionally opt-in machine-readable
     # outputs for future desktop UI integrations. This is a source guard, not
     # an assertion of Rust type correctness or runtime security.

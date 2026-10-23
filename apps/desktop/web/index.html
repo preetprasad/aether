@@ -83,7 +83,13 @@
               <p id="peer-route-state" class="engine-state" role="status">Select a trusted contact to inspect its local route.</p>
               <p id="peer-probe-state" class="engine-state" role="status">No authenticated connectivity check performed.</p>
               <button class="outline" id="probe-peer" type="button" disabled>Check peer identity now</button>
-              <p class="subtle small">A successful check proves the pinned peer answered a fresh signed challenge at this address. The displayed challenge round-trip time is NOT message-delivery latency. A successful challenge does not guarantee continued connectivity or physical proximity; a forwarding attacker can relay it.</p>
+              <div class="composer-actions">
+                <label for="peer-bench-samples">Benchmark samples (1–20)</label>
+                <input id="peer-bench-samples" type="number" min="1" max="20" value="10" required />
+                <button class="outline" id="benchmark-peer" type="button" disabled>Benchmark authenticated RTT</button>
+              </div>
+              <p id="peer-bench-state" class="engine-state" role="status">No local probe benchmark performed.</p>
+              <p class="subtle small">A successful check proves the pinned peer answered a fresh signed challenge at this address. The displayed challenge and benchmark round-trip times are NOT message-delivery latency. A successful challenge does not guarantee continued connectivity or physical proximity; a forwarding attacker can relay it.</p>
               <form id="route-form" autocomplete="off">
                 <label for="peer-address">IP address and TCP port</label>
                 <input id="peer-address" type="text" placeholder="192.168.1.40:7878" spellcheck="false" required />

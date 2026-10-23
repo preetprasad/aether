@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aether-metrics.workspace = true
 aether-core = { path = "../aether-core" }
 aether-ratchet = { path = "../aether-ratchet" }
 aether-discovery = { path = "../aether-discovery" }

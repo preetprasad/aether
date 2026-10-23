@@ -1,13 +1,14 @@
 [workspace]
-members = ["crates/aether-core", "crates/aether-storage", "crates/aether-peer", "crates/aether-cli", "crates/aether-transport", "crates/aether-vault", "crates/aether-discovery", "crates/aether-session", "crates/aether-ratchet"]
+members = ["crates/aether-core", "crates/aether-storage", "crates/aether-peer", "crates/aether-cli", "crates/aether-transport", "crates/aether-vault", "crates/aether-discovery", "crates/aether-session", "crates/aether-ratchet", "crates/aether-metrics"]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
-version = "2.7.0"
+version = "2.8.0"
 
 [workspace.dependencies]
+aether-metrics = { path = "crates/aether-metrics" }
 anyhow = "1.0"
 argon2 = "0.5"
 zeroize = { version = "1.8", features = ["zeroize_derive"] }

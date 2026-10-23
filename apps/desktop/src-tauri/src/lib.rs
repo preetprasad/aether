@@ -3,7 +3,7 @@
 //! implementation as the CLI. No hosted directory, relay, telemetry or CDN.
 use aether_core::ContactCard;
 use aether_peer::{
-    authenticate_discovered_peer, prepare_ratchet_prekeys, flush_ratchet_for,
+    authenticate_discovered_peer, benchmark_authenticated_peer, prepare_ratchet_prekeys, flush_ratchet_for,
     serve_tcp_until, ratchet_outbound_until, Profile,
 };
 use aether_ratchet::{RatchetStore, MAX_RATCHET_PLAINTEXT};
@@ -20,6 +20,8 @@ struct UnlockedSession {
     epoch: u64,
     profile: Option<Profile>,
     peer_service: Option<PeerService>,
+    /// Cancels any ongoing on-demand timing probe when the device locks.
+    benchmark_cancel: Option<watch::Sender<bool>>,
 }
 
 /// One daemon per unlocked desktop profile. No detached listeners: the
@@ -53,6 +55,7 @@ async fn terminate_session(state: &SessionState) -> Result<u64, String> {
     let (epoch, peer_service) = {
         let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
         guard.epoch = guard.epoch.wrapping_add(1);
+        if let Some(cancel) = guard.benchmark_cancel.take() { let _ = cancel.send(true); }
         guard.profile = None;
         (guard.epoch, guard.peer_service.take())
     };
@@ -87,7 +90,7 @@ struct OutboxEntry { message_id: String, recipient_id: String, status: String, s
 #[derive(Debug, Serialize)]
 struct QueuedMessage { message_id: String, status: &'static str }
 #[derive(Debug, Serialize)]
-struct DeliveryResult { delivered: usize, remaining_total: usize }
+struct DeliveryResult { delivered: usize, remaining_total: usize, attempt_ms: u64 }
 #[derive(Debug, Serialize)]
 struct PeerRouteStatus {
     schema: &'static str,
@@ -153,6 +156,8 @@ async fn unlock_profile(state: State<'_, SessionState>, profile_path: String, pa
     let snapshot = overview_for(&profile)?;
     let mut guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
     if guard.epoch != epoch { return Err("Unlock was cancelled".into()); }
+    let (cancel, _) = watch::channel(false);
+    guard.benchmark_cancel = Some(cancel);
     guard.profile = Some(profile);
     Ok(snapshot)
 }
@@ -388,6 +393,49 @@ async fn probe_peer(
     Ok(result)
 }
 
+/// Opt-in local measurement. Does not transmit message bodies or expose keys.
+/// Samples use fresh signed challenges; never label these timings "delivery".
+#[tauri::command]
+async fn benchmark_peer(
+    state: State<'_, SessionState>, recipient_id: String, samples: u8,
+) -> Result<aether_metrics::ProbeBenchmarkReport, String> {
+    if samples == 0 || samples > 20 { return Err("Use 1–20 probe samples".into()); }
+    let (profile, epoch) = current_profile(&state)?;
+    let lookup = profile.clone();
+    let (pinned, socket) = tauri::async_runtime::spawn_blocking(move || {
+        let pinned = lookup.contact(&recipient_id)
+            .map_err(|_| "Contact not independently verified".to_string())?;
+        let address = lookup.store().and_then(|db| db.routes_for(&recipient_id))
+            .map_err(|_| "Cannot read local routes".to_string())?
+            .into_iter().find(|r| r.scheme == "tcp")
+            .map(|r| r.address).ok_or("No direct TCP route configured")?;
+        let socket: SocketAddr = address.parse()
+            .map_err(|_| "Direct route must be a numeric IP:port".to_string())?;
+        Ok::<_, String>((pinned, socket))
+    }).await.map_err(|_| "Local contact lookup task failed".to_string())??;
+    // A profile lock actively cancels the benchmark future and drops its copy
+    // of the unlocked identity instead of merely hiding an eventual UI result.
+    let mut cancel = {
+        let guard = state.inner.lock().map_err(|_| "Session lock unavailable".to_string())?;
+        if guard.epoch != epoch { return Err("Profile switched before benchmark".into()); }
+        guard.benchmark_cancel.as_ref()
+            .ok_or("Benchmark cancellation unavailable")?.subscribe()
+    };
+    let report = tokio::select! {
+        result = benchmark_authenticated_peer(&profile, &pinned, socket, samples) => {
+            result.map_err(|_| "Authenticated probe benchmark failed".to_string())?
+        },
+        _ = async {
+            loop {
+                if *cancel.borrow() { break; }
+                if cancel.changed().await.is_err() { break; }
+            }
+        } => return Err("Profile locked; probe benchmark cancelled".into()),
+    };
+    require_epoch(&state, epoch)?; // Lock/profile swap cancels publishing stale results.
+    Ok(report)
+}
+
 #[tauri::command]
 async fn queue_ratchet_message(
     state: State<'_, SessionState>, recipient_id: String, plaintext: String,
@@ -417,10 +465,11 @@ async fn deliver_ratchet_now(
 ) -> Result<DeliveryResult, String> {
     let (profile, epoch) = current_profile(&state)?;
     let pinned = profile.contact(&recipient_id).map_err(|_| "Contact is not verified".to_string())?;
+    let started = Instant::now();
     let (delivered, remaining_total) = flush_ratchet_for(&profile, &pinned, None).await
         .map_err(|_| "Direct delivery failed; message remains queued locally".to_string())?;
     require_epoch(&state, epoch)?;
-    Ok(DeliveryResult { delivered, remaining_total })
+    Ok(DeliveryResult { delivered, remaining_total, attempt_ms: started.elapsed().as_millis() as u64 })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -431,7 +480,7 @@ pub fn run() {
             unlock_profile, lock_profile, get_overview, get_recent_inbox,
             get_recent_outbox, get_contacts, import_contact, set_direct_route,
             queue_ratchet_message, deliver_ratchet_now,
-            start_p2p, stop_p2p, p2p_status, get_peer_route_status, probe_peer,
+            start_p2p, stop_p2p, p2p_status, get_peer_route_status, probe_peer, benchmark_peer,
         ])
         .run(tauri::generate_context!())
         .expect("Aether desktop window failed to start");

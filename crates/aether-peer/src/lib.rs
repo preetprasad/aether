@@ -984,6 +984,31 @@ pub async fn authenticate_discovered_peer(
     verify_discovery_proof(&proof, &request, profile.identity(), recipient, unix_time_ms()?)
 }
 
+/// Run a bounded, opt-in benchmark against an *already pinned* direct peer.
+/// Every sample creates a fresh TCP connection and a fresh signed challenge;
+/// no message is transmitted. A failed authentication counts as a failed
+/// sample, never as a successful RTT. No results are uploaded or persisted.
+pub async fn benchmark_authenticated_peer(
+    profile: &Profile, recipient: &ContactCard, address: SocketAddr, samples: u8,
+) -> Result<aether_metrics::ProbeBenchmarkReport> {
+    if samples == 0 || usize::from(samples) > aether_metrics::MAX_PROBE_SAMPLES {
+        bail!("benchmark sample count must be 1..=20");
+    }
+    if profile.contact(&recipient.id)? != *recipient {
+        bail!("benchmark peer must be independently pinned");
+    }
+    let mut observations = Vec::with_capacity(usize::from(samples));
+    for _ in 0..samples {
+        let started = std::time::Instant::now();
+        let success = matches!(
+            timeout(Duration::from_secs(5), authenticate_discovered_peer(profile, recipient, address)).await,
+            Ok(Ok(()))
+        );
+        observations.push(if success { Some(started.elapsed()) } else { None });
+    }
+    aether_metrics::summarize_probes(&observations).map_err(|e| anyhow::anyhow!(e))
+}
+
 /// Replay cache for recently accepted discovery packets, bounded to 4096.
 /// A daemon restart discards this in-memory cache, but a recorded packet still
 /// cannot create a route unless the remote endpoint passes the live challenge.
@@ -1230,6 +1255,35 @@ mod tests {
     use aether_core::{encrypt_message, sign_receipt, verify_receipt};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn benchmark_uses_real_pinned_signed_challenges_and_counts_failures() -> Result<()> {
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let alice = Profile::init(alice_dir.path(), "bench alice passphrase")?;
+        let bob = Profile::init(bob_dir.path(), "bench bob passphrase")?;
+        let alice_card = alice.card()?;
+        let bob_card = bob.card()?;
+        alice.add_contact(&bob_card)?;
+        bob.add_contact(&alice_card)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve_tcp_until(bob, listener, stopped));
+        let report = benchmark_authenticated_peer(&alice, &bob_card, address, 3).await?;
+        assert_eq!(report.schema, "aether.bench.authenticated-probe.v1");
+        assert_eq!((report.requested, report.succeeded, report.failed), (3, 3, 0));
+        assert!(report.min_us.is_some() && report.p95_us.is_some());
+        assert!(benchmark_authenticated_peer(&alice, &bob_card, address, 0).await.is_err());
+        assert!(benchmark_authenticated_peer(&alice, &bob_card, address, 21).await.is_err());
+        // The genuine listener is stopped; failed connections cannot appear
+        // as successful low-latency probes.
+        stop.send(true)?;
+        tokio::time::timeout(Duration::from_secs(3), server).await???;
+        let missing = benchmark_authenticated_peer(&alice, &bob_card, address, 1).await?;
+        assert_eq!((missing.succeeded, missing.failed), (0, 1));
+        Ok(())
+    }
 
     /// The desktop listener must stop accepting AND terminate active peer
     /// handlers when the local profile locks; the port must be reusable.

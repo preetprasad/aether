@@ -1,0 +1,89 @@
+{
+  "environment": {
+    "schema": "aether.environment.v1",
+    "version": "3.2.0",
+    "host_os": "linux",
+    "host_arch": "x86_64",
+    "cargo": {
+      "available": false,
+      "version": null
+    },
+    "rustc": {
+      "available": false,
+      "version": null
+    },
+    "rustfmt": {
+      "available": false
+    },
+    "node": {
+      "available": true
+    },
+    "python": "3.13.5",
+    "lockfiles": {
+      "core": false,
+      "desktop": false
+    },
+    "native_build_possible_here": false,
+    "blockers": [
+      "cargo_missing",
+      "rustc_missing"
+    ]
+  },
+  "schema": "aether.release-verification.v1",
+  "version": "3.2.0",
+  "platform": "linux",
+  "storage_policy": "device_only_no_central_server",
+  "stages": [
+    {
+      "name": "source_audit",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.766
+    },
+    {
+      "name": "desktop_privacy_audit",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.715
+    },
+    {
+      "name": "desktop_preview_check",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.723
+    },
+    {
+      "name": "trace_summary_unit_tests",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 3.021
+    },
+    {
+      "name": "desktop_frontend_tests",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.047
+    },
+    {
+      "name": "desktop_preview_tests",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.114
+    }
+  ],
+  "rust_compilation_verified": false,
+  "desktop_compilation_verified": false,
+  "real_p2p_delivery_verified": false,
+  "lockfiles": {
+    "files": {
+      "Cargo.lock": false,
+      "apps/desktop/src-tauri/Cargo.lock": false
+    },
+    "both_present": false,
+    "both_committed_unchanged": false,
+    "reason": "lockfiles_missing"
+  },
+  "reproducible_lockfile_present": false,
+  "release_ready": false,
+  "native_status": "not_run_source_only"
+}

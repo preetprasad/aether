@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Aether 3.1 development setup: macOS only. No installation happens by default.
+# Aether 3.2 development setup: macOS only. No installation happens by default.
 #   bash scripts/bootstrap_macos.sh                  # inspect prerequisites
 #   bash scripts/bootstrap_macos.sh --install-rust   # explicitly opt in to rustup
 #   bash scripts/bootstrap_macos.sh --verify         # compile, test, real P2P smoke
@@ -48,7 +48,8 @@ if [[ "$verify" -eq 1 ]]; then
   cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml
   cargo generate-lockfile
   cargo generate-lockfile --manifest-path apps/desktop/src-tauri/Cargo.toml
-  python3 scripts/release_gate.py --native --smoke --json target/release-report.json
+  python3 scripts/release_gate.py --native --smoke --validation-only --json target/release-report.json
+  echo "Successful validation does NOT imply release readiness. Commit generated Cargo.lock files and rerun without --validation-only."
 else
   echo 'Prerequisites available. To compile and run two-peer tests:'
   echo '  bash scripts/bootstrap_macos.sh --verify'

@@ -1,0 +1,81 @@
+name: Aether 3.2 — Native Build Evidence
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: aether-32-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  source:
+    name: Source checks (not a native build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Execute source-only verification
+        run: python3 scripts/release_gate.py --source-only --json target/source-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aether-32-source-report
+          path: target/source-report.json
+          if-no-files-found: ignore
+  native:
+    name: Native engine and P2P (${{ matrix.os }})
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake clang libclang-dev libssl-dev perl
+      - name: Rust and crate source availability
+        run: |
+          cargo --version
+          rustc --version
+          cargo generate-lockfile
+          cargo generate-lockfile --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Compile, test, check desktop on macOS, and run actual P2P smoke tests
+        run: python3 scripts/release_gate.py --native --smoke --validation-only --json target/native-report.json
+      - name: Explain reproducibility state
+        if: always()
+        run: |
+          echo 'CI-generated Cargo.lock files must be committed to the Aether repository before a release can be called reproducible.'
+          echo 'A passing --validation-only run confirms tests, NOT release_ready=true.'
+      - name: Preserve local diagnostic evidence without user profiles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-32-native-${{ matrix.os }}
+          path: |
+            target/native-report.json
+            target/native-logs/*.log
+            Cargo.lock
+            apps/desktop/src-tauri/Cargo.lock
+          if-no-files-found: ignore
+          retention-days: 7

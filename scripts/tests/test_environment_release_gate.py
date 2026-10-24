@@ -18,7 +18,7 @@ import release_gate  # noqa: E402
 class EnvironmentDoctorTests(unittest.TestCase):
     def test_source_manifest_version(self):
         result = environment_doctor.diagnose()
-        self.assertEqual('3.1.0', result['version'])
+        self.assertEqual('3.2.0', result['version'])
         self.assertEqual('aether.environment.v1', result['schema'])
         self.assertNotIn('dns', result)  # opt-in only
 

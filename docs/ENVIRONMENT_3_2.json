@@ -1,0 +1,35 @@
+{
+  "schema": "aether.environment.v1",
+  "version": "3.2.0",
+  "host_os": "linux",
+  "host_arch": "x86_64",
+  "cargo": {
+    "available": false,
+    "version": null
+  },
+  "rustc": {
+    "available": false,
+    "version": null
+  },
+  "rustfmt": {
+    "available": false
+  },
+  "node": {
+    "available": true
+  },
+  "python": "3.13.5",
+  "lockfiles": {
+    "core": false,
+    "desktop": false
+  },
+  "native_build_possible_here": false,
+  "blockers": [
+    "cargo_missing",
+    "rustc_missing",
+    "rust_dependency_hosts_unresolvable"
+  ],
+  "dns": {
+    "static.rust-lang.org": "failed:gaierror",
+    "index.crates.io": "failed:gaierror"
+  }
+}

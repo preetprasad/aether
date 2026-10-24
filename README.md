@@ -1,53 +1,60 @@
-# Aether MVP 3.0 — Verification Candidate
+# Aether MVP 3.1 — Build-Recovery Candidate
 
-**Status: NOT BUILD-VERIFIED.** This is a Rust source release candidate, not an operationally verified or security-audited messenger. Neither `cargo` nor `rustc` is installed in the current release-authoring container and external dependency hosts cannot be resolved. All claims about authenticated delivery, ratchet security or native Tauri startup remain conditional on running the native tests successfully.
+**Status: source checks verified; native compilation and real P2P operation blocked by this authoring environment.** This archive is **not** a tested executable or a production-secure messaging release. The container has no `cargo`/`rustc`, and DNS lookups for `static.rust-lang.org` and `index.crates.io` fail. Never infer Rust type correctness, end-to-end message delivery, cryptographic security or performance numbers from passing source checks.
 
-**Hard architectural invariant:** P2P communication only. No central server, message mailbox, hosted directory, account service, telemetry endpoint, or central persistent message storage. Contacts, identities, message queues, ratchet state, and local encrypted history belong to participating devices.
+**Core rule:** No central server, hosted mailbox, third-party key directory, message archive or analytics/telemetry service. Identities, contacts, offline ciphertext queues and ratchet sessions stay on participating devices; direct P2P remains the intended communication model.
 
-## What changed since 2.9
+## New in 3.1
 
-1. **Strict executable release gate:** `scripts/release_gate.py` runs the complete available source/UI suite and (when requested) real Cargo format, compile, test, Clippy, macOS Tauri checks and device-to-device integration scripts. It produces a *local*, machine-readable JSON report; missing tools and failed tests are never reported as passed.
-2. **Measurement correctness:** Rust `aether-metrics::DeliveryTiming::validate()` and the Python trace summarizer reject contradictory outcomes, timings assigned to skipped/failed deliveries, missing measurement phases, and successful delivery totals shorter than their constituent phases. Additional Rust/Python tests protect these invariants.
-3. **CI release gate:** a macOS GitHub Actions job runs the native 3.0 gate (including real loopback two-peer delivery and failover) and exports only its validation status. The existing Linux/Windows/macOS build matrix and demos remain.
-4. **Dependency reproducibility:** real generated, committed core and desktop `Cargo.lock` files are release requirements. We do **not** fabricate a lockfile without resolving dependencies. Thus the current archive is blocked from a verified 3.0 release even if source-only tests pass.
+- **Environment doctor:** `scripts/environment_doctor.py` reports the actual host OS, Rust and Cargo availability, lockfile state, and optionally DNS resolution. It does not install anything, and DNS is opt-in.
+- **macOS bootstrap:** `scripts/bootstrap_macos.sh` diagnoses prerequisites. It only downloads/installs official Rust tooling with the explicit `--install-rust` flag. `--verify` formats existing sources, generates two real dependency lockfiles, and runs native builds, tests and live two-peer smoke scenarios.
+- **Corrected release gate:** `scripts/release_gate.py` now attempts *compilation before formatting*, records dependency lockfile status again **after** compilation, and fails closed if the native toolchain is absent. Five regression tests exercise those rules and the environment report.
+- **GitHub CI:** `.github/workflows/mvp31-build.yml` provides an Ubuntu/macOS build pipeline using hosted runners with Rust and dependency access. To execute it, the workspace must be placed in a GitHub repository with Actions enabled; creating this ZIP did **not** execute CI.
+- **Version consistency:** Workspace, desktop Cargo package, and Tauri app metadata use `3.1.0`. Core messaging/cryptography source is carried over unchanged from 3.0 pending an actual compile-and-test pass.
 
-The 10 Rust crates, direct Noise IK transport, Olm-based ratcheted messaging, SQLCipher storage, Tauri desktop source, and latency probes are carried forward from 2.9; **this milestone does not replace or re-audit those cryptographic implementations.**
+## What was actually executed here
 
-## Run on macOS
+The existing six executable non-Rust checks passed: workspace source audit, desktop privacy audit, offline preview check, Python trace summary tests, Node desktop interaction tests, and Node preview tests. The full Python unit-test discovery has **19 passing tests**, including the five new build-gate and environment tests. Shell syntax and TOML/JSON/YAML checks passed. The native command fails with a **blocked** status because Cargo and Rustc are missing; it did not run the Rust application. See `docs/VERIFICATION_3_1.md`, `docs/VERIFICATION_3_1.json`, and `docs/ENVIRONMENT_3_1.json`.
 
-Install Xcode Command Line Tools (`xcode-select --install`), a current Rust toolchain from [rustup](https://rustup.rs/), Python 3.11+, Node.js 22, and [Tauri 2 prerequisites](https://tauri.app/start/prerequisites/).
+## Run on your MacBook
+
+Requirements: macOS with Xcode Command Line Tools, Rust/Cargo via [rustup.rs](https://rustup.rs), Python 3.11+, Node.js (22 recommended), and the official [Tauri 2 prerequisites](https://tauri.app/start/prerequisites/). Dependencies require an internet connection for the first Cargo build.
 
 ```bash
-cd aether-mvp-3.0
+cd aether-mvp-3.1
 
-# Available without any Rust toolchain; does NOT prove a native release:
-python3 scripts/release_gate.py --source-only --json target/source-report.json
+# Readiness check (no installation):
+bash scripts/bootstrap_macos.sh
 
-# On your Mac, use the real toolchain to format and resolve dependencies:
-cargo fmt --all
-cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml
-cargo generate-lockfile
-cargo generate-lockfile --manifest-path apps/desktop/src-tauri/Cargo.toml
+# Only if Rust is missing, opt in to installing it:
+bash scripts/bootstrap_macos.sh --install-rust
 
-# Actual release verification, including two real loopback device profiles:
-python3 scripts/release_gate.py --native --smoke --json target/release-report.json
+# Real compiling, tests and two-peer loopback scenarios:
+bash scripts/bootstrap_macos.sh --verify
 
-# Launch the desktop app only after the gate succeeds:
-cd apps/desktop
-cargo tauri dev
+# Review local evidence:
+cat target/release-report.json
 ```
 
-**Commit both `Cargo.lock` files after generating them successfully (root workspace and separate Tauri workspace).** The gate checks whether a lockfile is present; it does not certify the absence of dependency risk or all vulnerabilities. Work from a clean checkout and inspect build outputs before handling any real secrets.
+For manual inspection and troubleshooting, run:
 
-If native verification fails, fix the reported compiler or integration error and rerun the gate; do not treat source audits as substitutes for executable tests. The Tauri shell and engine intentionally reside in separate Cargo workspaces and both are checked on macOS.
+```bash
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+```
 
-## Release acceptance criteria
+When Cargo resolves the complete dependency graph, **commit both real Cargo.lock files** (root and separate Tauri workspace) to the eventual project repository; do not fabricate them. If compilation fails, resolve the reported Rust compiler errors before enabling further features.
 
-- All workspace crates compile and all Rust tests pass (macOS, Linux and Windows CI).
-- Rust Clippy passes with warnings treated as errors, and committed code passes `cargo fmt --check`.
-- Native macOS Tauri code compiles and its tests run.
-- Real Alice/Bob loopback tests pass for signed-contact pinning, direct Noise-authenticated first-contact prekey exchange, offline outbox, verified receipt, restart/retry, and TCP/UDP legacy failover without a central relay.
-- The signed-receipt delivery benchmark reports no fabricated successful times after a disconnect. No long-term message/identity state is stored in a centralized service.
-- Both Rust `Cargo.lock` files are committed and threat-model/security limitations remain accurately documented. **Passing these criteria still is not a formal cryptographic audit.**
+The Tauri desktop frontend has not been successfully launched in the current environment. The `aether-cli` integration and Noise/Olm/SQLCipher implementations have not received an independent cryptographic audit. Do not use Aether to transmit sensitive information until compilation, integration tests, and a security review have been completed.
 
-See [verification report](docs/VERIFICATION_3_0.md), [machine-readable evidence](docs/VERIFICATION_3_0.json), and `docs/` for previous milestones.
+## Directory map
+
+- `crates/`: shared Rust protocol, vault, storage, ratchet, sessions, P2P transports, discovery, peer engine, metrics and CLI.
+- `apps/desktop/`: separate Tauri 2 Rust workspace and native frontend.
+- `examples/`: existing two-peer and security smoke scenarios.
+- `scripts/environment_doctor.py`: inspect this machine's build capabilities.
+- `scripts/release_gate.py`: fail-closed source/native release verification.
+- `.github/workflows/mvp31-build.yml`: CI intended to surface real compiler and runtime failures.
+- `docs/`: evidence, security notes and historical release reports.

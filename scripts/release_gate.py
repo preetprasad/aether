@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aether 3.0 build-verification gate. Standard library only.
+"""Aether 3.1 build-verification gate. Standard library only.
 
 Source-only mode NEVER claims a native build. Native mode fails closed when
 Cargo, rustc, or the required lockfile is missing. No network/telemetry service
@@ -51,9 +51,11 @@ def command_status(name: str, argv: list[str], timeout_seconds: int = 900) -> di
 
 
 def gate(native: bool, smoke: bool) -> tuple[dict, int]:
+    from environment_doctor import diagnose
     result = {
+        'environment': diagnose(check_dns=False),
         'schema': 'aether.release-verification.v1',
-        'version': '3.0.0',
+        'version': '3.1.0',
         'platform': platform.system().lower(),
         'storage_policy': 'device_only_no_central_server',
         'stages': [],
@@ -87,16 +89,19 @@ def gate(native: bool, smoke: bool) -> tuple[dict, int]:
         result['native_status'] = 'not_run_source_only'
         return result, 0
 
-    if not (shutil.which('cargo') and shutil.which('rustc')):
+    if not result['environment']['native_build_possible_here']:
         result['native_status'] = 'blocked_missing_cargo_or_rustc'
+        result['release_blockers'] = result['environment']['blockers']
         print('BLOCKED: native tests cannot run: Cargo/Rustc missing.', file=sys.stderr)
         return result, 2
 
+    # Compile FIRST, so genuine compiler errors remain visible even when the
+    # previously unformatted source would fail a formatting-only lint.
     native_commands = [
-        ('rust_format', ['cargo', 'fmt', '--all', '--', '--check']),
         ('rust_compile', ['cargo', 'check', '--workspace', '--all-targets']),
         ('rust_tests', ['cargo', 'test', '--workspace', '--all-targets']),
         ('rust_clippy', ['cargo', 'clippy', '--workspace', '--all-targets', '--', '-D', 'warnings']),
+        ('rust_format', ['cargo', 'fmt', '--all', '--', '--check']),
     ]
     if platform.system() == 'Darwin':
         native_commands.extend([
@@ -130,6 +135,10 @@ def gate(native: bool, smoke: bool) -> tuple[dict, int]:
 
     # Cargo.lock cannot be created without dependency resolution. A verified
     # release requires committing the resolved lockfile (not a fabricated one).
+    # Cargo creates lockfiles during dependency resolution; checking only at
+    # startup incorrectly marked a genuinely completed build unreproducible.
+    result['reproducible_lockfile_present'] = (ROOT / 'Cargo.lock').is_file() and \
+        (ROOT / 'apps/desktop/src-tauri/Cargo.lock').is_file()
     result['release_ready'] = (result['rust_compilation_verified'] and
                                result['real_p2p_delivery_verified'] and
                                result['reproducible_lockfile_present'])
@@ -146,7 +155,7 @@ def gate(native: bool, smoke: bool) -> tuple[dict, int]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description='Fail-closed Aether MVP 3.0 validation gate')
+    parser = argparse.ArgumentParser(description='Fail-closed Aether MVP 3.1 validation gate')
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument('--source-only', action='store_true', help='never assert native success')
     modes.add_argument('--native', action='store_true', help='require Rust build/tests')

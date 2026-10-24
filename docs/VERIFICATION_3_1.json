@@ -1,0 +1,79 @@
+{
+  "environment": {
+    "schema": "aether.environment.v1",
+    "version": "3.1.0",
+    "host_os": "linux",
+    "host_arch": "x86_64",
+    "cargo": {
+      "available": false,
+      "version": null
+    },
+    "rustc": {
+      "available": false,
+      "version": null
+    },
+    "rustfmt": {
+      "available": false
+    },
+    "node": {
+      "available": true
+    },
+    "python": "3.13.5",
+    "lockfiles": {
+      "core": false,
+      "desktop": false
+    },
+    "native_build_possible_here": false,
+    "blockers": [
+      "cargo_missing",
+      "rustc_missing"
+    ]
+  },
+  "schema": "aether.release-verification.v1",
+  "version": "3.1.0",
+  "platform": "linux",
+  "storage_policy": "device_only_no_central_server",
+  "stages": [
+    {
+      "name": "source_audit",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.777
+    },
+    {
+      "name": "desktop_privacy_audit",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.78
+    },
+    {
+      "name": "desktop_preview_check",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.683
+    },
+    {
+      "name": "trace_summary_unit_tests",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 2.22
+    },
+    {
+      "name": "desktop_frontend_tests",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.078
+    },
+    {
+      "name": "desktop_preview_tests",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.113
+    }
+  ],
+  "rust_compilation_verified": false,
+  "real_p2p_delivery_verified": false,
+  "reproducible_lockfile_present": false,
+  "release_ready": false,
+  "native_status": "not_run_source_only"
+}

@@ -80,3 +80,74 @@ mod tests {
         assert!(summarize_probes(&[Some(Duration::ZERO)]).is_ok());
     }
 }
+
+/// Privacy-minimized timing report for ONE real message being encrypted and
+/// atomically queued in a local SQLCipher database. This is not a synthetic
+/// benchmark: calling the measured operation creates a durable queued packet.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct QueueTiming {
+    pub schema: &'static str,
+    pub metric: &'static str,
+    pub preparation_us: u64,
+    pub olm_encrypt_us: u64,
+    pub local_commit_us: u64,
+    pub total_us: u64,
+}
+
+/// Timing of a single, opt-in attempt to transmit an ALREADY STORED v2 Olm
+/// packet directly to its previously pinned recipient. Never includes message
+/// content, packet hashes, identities, addresses or queue waiting time.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DeliveryTiming {
+    pub schema: &'static str,
+    pub metric: &'static str,
+    /// delivered, failed, no_route, no_pending, or busy.
+    pub outcome: &'static str,
+    pub tcp_connect_us: Option<u64>,
+    pub noise_handshake_us: Option<u64>,
+    pub send_and_receipt_wait_us: Option<u64>,
+    pub receipt_verification_us: Option<u64>,
+    pub local_receipt_commit_us: Option<u64>,
+    /// Monotonic process time, excluding any earlier time in an offline queue.
+    pub total_active_us: Option<u64>,
+}
+
+impl DeliveryTiming {
+    pub fn empty(outcome: &'static str) -> Self {
+        Self {
+            schema: "aether.bench.delivery.v1",
+            metric: "one_stored_ratchet_packet_direct_noise_tcp",
+            outcome,
+            tcp_connect_us: None, noise_handshake_us: None,
+            send_and_receipt_wait_us: None, receipt_verification_us: None,
+            local_receipt_commit_us: None, total_active_us: None,
+        }
+    }
+}
+
+/// Saturate instead of truncating `Duration::as_micros()` on an extremely long
+/// runtime. Only monotonic clocks are used for latency measurements.
+pub fn as_microseconds(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[test]
+    fn undelivered_never_implies_successful_latency() {
+        let report = DeliveryTiming::empty("no_route");
+        assert!(report.total_active_us.is_none());
+        assert!(report.receipt_verification_us.is_none());
+        let json = serde_json::to_string(&report).unwrap();
+        for key in ["private_key", "message_id", "fingerprint", "ip_address", "plaintext"] {
+            assert!(!json.contains(key));
+        }
+        assert!(json.contains("\"outcome\":\"no_route\""));
+    }
+    #[test]
+    fn monotonic_durations_have_unambiguous_units() {
+        assert_eq!(as_microseconds(Duration::from_millis(2)), 2000);
+        assert_eq!(as_microseconds(Duration::ZERO), 0);
+    }
+}

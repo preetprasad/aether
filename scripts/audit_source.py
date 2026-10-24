@@ -36,12 +36,18 @@ def run() -> None:
                         fail(f'broken local dependency: {item}: {dep}')
     if names != REQUIRED_CRATES:
         fail(f'unexpected or missing crates: {names ^ REQUIRED_CRATES}')
-    if workspace['workspace']['package']['version'] != '2.8.0':
-        fail('workspace version was not bumped to 2.8.0')
+    if workspace['workspace']['package']['version'] != '2.9.0':
+        fail('workspace version was not bumped to 2.9.0')
     # Both local diagnostic commands are intentionally opt-in machine-readable
     # outputs for future desktop UI integrations. This is a source guard, not
     # an assertion of Rust type correctness or runtime security.
     cli_source = (ROOT / 'crates/aether-cli/src/main.rs').read_text()
+    # 2.9 source contract: real queue and signed-receipt delivery timing.
+    for token in ('Command::BenchQueue', 'Command::BenchDelivery'):
+        if token not in cli_source:
+            fail(f'missing opt-in benchmark command: {token}')
+    if 'benchmark_one_ratchet_delivery' not in (ROOT / 'crates/aether-peer/src/lib.rs').read_text():
+        fail('missing real signed-receipt delivery profiler')
     required_tokens = (
         '"aether.local-diagnostics.v1"',
         '"aether.local-ratchet-status.v1"',

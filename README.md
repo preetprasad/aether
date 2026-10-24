@@ -1,3 +1,56 @@
+# Aether MVP 2.9 — Measured encrypted message delivery (source milestone)
+
+> **Release verification:** Source, JavaScript/desktop preview and Python timing-summary checks can run locally. **Rust/Cargo and registry access are unavailable in this environment**, so the new native code and real two-device benchmark are **not yet build- or runtime-verified**. Aether is experimental and must not be used for sensitive communications.
+
+**Architecture invariant:** direct peer-to-peer communication between participating devices. No central message server, mailbox, directory, account database, analytics or telemetry service. Persistent messages, queues, ratchet state and identity vaults remain on devices.
+
+## New in 2.9
+
+- **`aether-cli bench-queue`**: reads one real message from stdin, encrypts it with the existing Olm session, and atomically persists its ciphertext and advanced session state in the local SQLCipher database. Reports `preparation_us`, `olm_encrypt_us`, `local_commit_us`, and `total_us`. No network I/O. **This command creates a real queued message**, not a synthetic mock measurement.
+- **`aether-cli bench-delivery`**: attempts **one already queued ratchet packet** to a previously pinned contact via authenticated Noise TCP. Records TCP connect, Noise handshake, transmission + verified receipt wait, sender-side receipt verification and local delivered-status commit. Reuses original ciphertext and does not downgrade to UDP or contact a relay. Failures preserve the queued message and have **no invented success latency fields**.
+- **`aether-metrics` delivery report schema**: versioned, privacy-minimized JSON with explicit `delivered`, `failed`, `busy`, `no_pending`, and `no_route` outcomes. Neither private identities nor message text are included.
+- **Opt-in local report summaries**: `scripts/summarize_delivery_traces.py` produces min/P50/P95/P99/max from successfully acknowledged delivery reports, *with all failures counted separately*. Source-only Python unit tests can run even without Cargo.
+- **Two-real-profile loopback demonstration**: `examples/mvp-2.9-delivery-trace-smoke.sh` exercises queueing, signed-acknowledged delivery, empty outbox, disconnected peer and preserved queued ciphertext on failure.
+
+### Run on a Mac with Rust installed
+
+```bash
+cd aether-mvp-2.9
+python3 scripts/audit_source.py
+python3 -m unittest discover -s scripts/tests -v
+python3 scripts/audit_desktop.py
+node scripts/test_desktop_ui.cjs
+cargo fmt --all
+cargo check --workspace --all-targets
+cargo test --workspace --all-targets
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+bash examples/mvp-2.9-delivery-trace-smoke.sh
+```
+
+### Manual profiling with already verified contacts and prekeys
+
+In one terminal, Bob's device listens:
+
+```bash
+cargo run -p aether-cli -- listen --dir ./bob --bind 127.0.0.1:7878
+```
+
+On Alice's device, after independently verifying Bob's contact card and obtaining a usable prekey:
+
+```bash
+printf 'An actual encrypted message' | cargo run -p aether-cli -- \
+  bench-queue --dir ./alice --to <PINNED_BOB_FINGERPRINT>
+
+cargo run -p aether-cli -- bench-delivery \
+  --dir ./alice --to <PINNED_BOB_FINGERPRINT> --peer 127.0.0.1:7878
+```
+
+The commands produce **locally visible JSON only**; they do not upload results. `bench-queue` creates an actual pending message, and `bench-delivery` can deliver it. Both operations have real side effects. Full setup and cleanup are automated by the dedicated loopback smoke script.
+
+Read `docs/MVP_2_9_DELIVERY_PROFILING.md` and `docs/VERIFICATION_2_9.md` for precise metric boundaries, privacy guarantees, test status and limitations. `total_active_us` deliberately **excludes the time a queued message spent offline**, and the receipt-wait segment includes recipient processing, recipient local persistence and network latency together; it is not a separate remote-side measurement. Samples must not be presented as validated production or radio-network performance until the executable passes real-world tests.
+
+---
+
 # Aether MVP 2.8 — Local P2P performance lab
 
 > **Release status:** Rust and native Tauri compilation have **not** been executed in the authoring environment (no Cargo/Rustc and no working Rust registry/toolchain download). Unit/integration tests are included for execution on a Rust-capable machine. **This is experimental source, not a verified binary or security-audited messenger.**

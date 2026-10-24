@@ -7,6 +7,8 @@
 //!
 //! Explicit `send-ratchet` is v2-only; legacy `send` remains distinct.
 //! No automatic downgrade and no claim of a production security review.
+use aether_metrics::{QueueTiming, as_microseconds};
+use std::time::Instant;
 use aether_core::{verify_olm_prekey, verify_ratchet_receipt, ContactCard, Identity, RatchetReceipt};
 use aether_storage::{open_ratchet_connection, retry_delay_ms};
 use anyhow::{bail, Context, Result};
@@ -532,10 +534,20 @@ impl RatchetStore {
         &mut self, sender: &Identity, pinned_recipient: &ContactCard,
         plaintext: &str, now_ms: u64,
     ) -> Result<RatchetPacket> {
+        self.queue_with_cached_prekey_timed(sender, pinned_recipient, plaintext, now_ms)
+            .map(|(packet, _)| packet)
+    }
+
+    /// Opt-in timings; creates a REAL queued message and advances the sender
+    /// ratchet once, inside the same SQLCipher transaction as the ciphertext.
+    pub fn queue_with_cached_prekey_timed(
+        &mut self, sender: &Identity, pinned_recipient: &ContactCard,
+        plaintext: &str, now_ms: u64,
+    ) -> Result<(RatchetPacket, QueueTiming)> {
         let own = sender.contact_card()?;
         self.cached_signed_prekey(&own)?;
         let recipient_bundle = self.cached_signed_prekey(pinned_recipient)?;
-        self.queue_outgoing(sender, pinned_recipient, &recipient_bundle, plaintext, now_ms)
+        self.queue_outgoing_timed(sender, pinned_recipient, &recipient_bundle, plaintext, now_ms)
     }
 
     /// Encrypt ONCE and persist both advanced ratchet state and ciphertext in
@@ -545,6 +557,19 @@ impl RatchetStore {
         &mut self, sender: &Identity, pinned_recipient: &ContactCard,
         recipient_bundle: &SignedPrekeyBundle, plaintext: &str, now_ms: u64,
     ) -> Result<RatchetPacket> {
+        self.queue_outgoing_timed(sender, pinned_recipient, recipient_bundle, plaintext, now_ms)
+            .map(|(packet, _)| packet)
+    }
+
+    /// Same atomic operation as `queue_outgoing`, with opt-in phase timings.
+    /// The preparation span includes profile checks, SQLCipher transaction
+    /// acquisition, reading the old ratchet and any first-session bootstrap.
+    /// Timings never include or export keys, peer IDs, ciphertext, or plaintext.
+    pub fn queue_outgoing_timed(
+        &mut self, sender: &Identity, pinned_recipient: &ContactCard,
+        recipient_bundle: &SignedPrekeyBundle, plaintext: &str, now_ms: u64,
+    ) -> Result<(RatchetPacket, QueueTiming)> {
+        let started = Instant::now();
         if plaintext.is_empty() || plaintext.len() > MAX_RATCHET_PLAINTEXT {
             bail!("message must be 1..=2048 UTF-8 bytes");
         }
@@ -573,19 +598,31 @@ impl RatchetStore {
             message_id: Uuid::new_v4().to_string(), from: from.clone(), to: to.clone(),
             sent_at_ms: now_ms, text: plaintext.into(),
         };
-        let olm_message = session.encrypt(serde_json::to_vec(&inner)?)?;
+        let encoded_inner = serde_json::to_vec(&inner)?;
+        let prepared_at = Instant::now();
+        let olm_message = session.encrypt(encoded_inner)?;
+        let encrypted_at = Instant::now();
         let packet = RatchetPacket {
             version: RATCHET_VERSION, message_id: inner.message_id,
             from: from.clone(), to: to.clone(), sent_at_ms: now_ms, olm_message,
         };
         packet.check()?;
+        let commit_started = Instant::now();
         save_session(&tx, &from, &to, &session)?;
         tx.execute(
             "INSERT INTO ratchet_outbox(message_id,peer_id,packet_json) VALUES (?1,?2,?3)",
             params![packet.message_id, to, serde_json::to_string(&packet)?],
         )?;
         tx.commit()?;
-        Ok(packet)
+        let finished = Instant::now();
+        Ok((packet, QueueTiming {
+            schema: "aether.bench.queue.v1",
+            metric: "olm_encrypt_and_local_sqlcipher_queue",
+            preparation_us: as_microseconds(prepared_at.duration_since(started)),
+            olm_encrypt_us: as_microseconds(encrypted_at.duration_since(prepared_at)),
+            local_commit_us: as_microseconds(finished.duration_since(commit_started)),
+            total_us: as_microseconds(finished.duration_since(started)),
+        }))
     }
 
     /// Repeated receipt/lost-ACK deliveries are idempotent and do not advance

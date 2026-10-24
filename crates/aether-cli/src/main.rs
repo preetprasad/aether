@@ -1,5 +1,5 @@
 use aether_core::{decrypt_message, encrypt_message};
-use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, flush_ratchet_for, fetch_prekey_direct, benchmark_authenticated_peer, LanConfig, Profile};
+use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, flush_ratchet_for, fetch_prekey_direct, benchmark_authenticated_peer, benchmark_one_ratchet_delivery, LanConfig, Profile};
 use aether_discovery::{DEFAULT_DISCOVERY_PORT, GROUP};
 use aether_storage::PeerRoute;
 use aether_ratchet::{RatchetStore, SignedPrekeyBundle};
@@ -129,6 +129,19 @@ enum Command {
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(1..=20))]
         samples: u8,
         #[arg(long)] json: bool,
+    },
+    /// Encrypt one REAL message from stdin and atomically queue it locally;
+    /// report Olm encryption and SQLCipher persistence times (no network).
+    BenchQueue {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] to: String,
+    },
+    /// Deliver at most one ALREADY QUEUED ratcheted message and measure the
+    /// actual Noise TCP + verified receipt path. This changes delivery state.
+    BenchDelivery {
+        #[arg(long)] dir: PathBuf,
+        #[arg(long)] to: String,
+        #[arg(long)] peer: Option<String>,
     },
     /// Show ordered routes pinned locally for a contact.
     Routes { #[arg(long)] dir: PathBuf, #[arg(long)] to: String },
@@ -299,6 +312,29 @@ async fn main() -> Result<()> {
                     result.min_us, result.p50_us, result.p95_us, result.p99_us, result.max_us);
                 println!("NOT full message-delivery latency; 1-20 sequential fresh connections; no telemetry.");
             }
+        }
+        Command::BenchQueue { dir, to } => {
+            let mut plaintext = String::new();
+            std::io::stdin().take(2049).read_to_string(&mut plaintext)?;
+            let plaintext = Zeroizing::new(plaintext);
+            if plaintext.is_empty() || plaintext.len() > 2048 {
+                bail!("benchmark input must be 1..=2048 UTF-8 bytes");
+            }
+            let profile = load_profile(&dir, password_file)?;
+            let pinned = profile.contact(&to)?;
+            // No network prekey bootstrap inside the queue measurement. The
+            // public prekey must already be cached, or an Olm session exists.
+            let (_, timings) = RatchetStore::open(&dir, profile.identity())?
+                .queue_with_cached_prekey_timed(
+                    profile.identity(), &pinned, &plaintext, aether_peer::unix_time_ms()?,
+                )?;
+            println!("{}", serde_json::to_string_pretty(&timings)?);
+        }
+        Command::BenchDelivery { dir, to, peer } => {
+            let profile = load_profile(&dir, password_file)?;
+            let pinned = profile.contact(&to)?;
+            let timings = benchmark_one_ratchet_delivery(&profile, &pinned, peer.as_deref()).await?;
+            println!("{}", serde_json::to_string_pretty(&timings)?);
         }
         Command::Card { dir, output } => {
             let card = load_profile(&dir, password_file)?.card()?;

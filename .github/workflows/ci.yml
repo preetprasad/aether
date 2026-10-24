@@ -1,4 +1,4 @@
-name: Aether MVP 2.8 Rust + Local Peer Benchmarks
+name: Aether MVP 2.9 Rust + Local Delivery Profiling
 on: [push, pull_request]
 jobs:
   source-audit:
@@ -17,6 +17,8 @@ jobs:
         run: |
           python3 scripts/check_desktop_preview.py
           node --test apps/desktop-preview/tests/*.test.mjs
+      - name: Test 2.9 local latency summarizer (no Rust needed)
+        run: python3 -m unittest discover -s scripts/tests -v
       - name: Validate 2.8 authenticated benchmark, conversation and route bridge
         run: |
           python3 scripts/audit_desktop.py
@@ -50,6 +52,8 @@ jobs:
         run: cargo fmt --all
       - name: Build workspace and tests once for smoke runs
         run: cargo build --workspace --all-targets
+      - name: MVP 2.9 two-peer encrypted queue and recipient-signed delivery profiling
+        run: timeout 180s bash examples/mvp-2.9-delivery-trace-smoke.sh
       - name: MVP 2.8 local authenticated RTT benchmark (no intermediary)
         run: timeout 120s bash examples/mvp-2.8-local-benchmark-smoke.sh
       - name: MVP 2.3 local JSON snapshot for read-only preview

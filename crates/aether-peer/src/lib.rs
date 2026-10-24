@@ -8,6 +8,7 @@ use aether_core::{
     ContactCard, DeliveryReceipt, Envelope, Identity, LanBeacon, PrivateLanBeacon, PeerFrame,
 };
 use aether_storage::PeerRoute;
+use aether_metrics::{DeliveryTiming, as_microseconds};
 use aether_discovery::{decode_private_beacon, is_local_source, LanSocket, MAX_BEACON_BYTES};
 use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
 use aether_session::EncryptedSession;
@@ -519,20 +520,47 @@ pub async fn send_ratchet_direct(
     address: &str, sender: &Identity, packet: &RatchetPacket,
     sender_bundle: &SignedPrekeyBundle, pinned_recipient: &ContactCard,
 ) -> Result<RatchetReceipt> {
+    send_ratchet_direct_timed(address, sender, packet, sender_bundle, pinned_recipient)
+        .await.map(|(receipt, _)| receipt)
+}
+
+/// Only successful, recipient-verified delivery attempts yield complete phase
+/// timings. A failed connection is never counted as a successful latency sample.
+/// This is sender-observed elapsed time; recipient SQLCipher commit happens
+/// INSIDE `send_and_receipt_wait_us` and is not individually distinguishable.
+#[derive(Debug, Clone, Copy)]
+struct NetworkTiming {
+    tcp_connect_us: u64,
+    noise_handshake_us: u64,
+    send_and_receipt_wait_us: u64,
+    receipt_verification_us: u64,
+}
+
+async fn send_ratchet_direct_timed(
+    address: &str, sender: &Identity, packet: &RatchetPacket,
+    sender_bundle: &SignedPrekeyBundle, pinned_recipient: &ContactCard,
+) -> Result<(RatchetReceipt, NetworkTiming)> {
     if packet.from != sender.contact_card()?.id || packet.to != pinned_recipient.id
         || sender_bundle.peer_id != packet.from {
         bail!("ratchet route, sender bundle and pinned identities disagree");
     }
     sender_bundle.verify(&sender.contact_card()?, sender_bundle.issued_at_ms)?;
     let address: SocketAddr = address.parse().context("v2 needs a numeric direct TCP address")?;
+    let connected_at = Instant::now();
     let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address)).await
         .context("direct v2 TCP connection timed out")??;
+    let tcp_connect_us = as_microseconds(connected_at.elapsed());
+    let handshake_started = Instant::now();
     let mut session = EncryptedSession::initiate(tcp, sender, pinned_recipient).await?;
+    let noise_handshake_us = as_microseconds(handshake_started.elapsed());
+    let exchange_started = Instant::now();
     session.send(&PeerFrame::RatchetMessage {
         packet_json: serde_json::to_string(packet)?,
         sender_bundle_json: serde_json::to_string(sender_bundle)?,
     }).await?;
     let response = session.recv().await?.context("recipient closed without v2 receipt")?;
+    let send_and_receipt_wait_us = as_microseconds(exchange_started.elapsed());
+    let verification_started = Instant::now();
     let receipt = match response {
         PeerFrame::RatchetReceipt { receipt } => receipt,
         _ => bail!("recipient did not acknowledge v2 (no legacy downgrade)")
@@ -540,7 +568,10 @@ pub async fn send_ratchet_direct(
     aether_core::verify_ratchet_receipt(
         &receipt, &packet.message_id, &packet.from, pinned_recipient, &packet.sha256()?,
     )?;
-    Ok(receipt)
+    Ok((receipt, NetworkTiming {
+        tcp_connect_us, noise_handshake_us, send_and_receipt_wait_us,
+        receipt_verification_us: as_microseconds(verification_started.elapsed()),
+    }))
 }
 
 /// Cross-process, device-local v2 outbound lease. Drop releases after both
@@ -616,6 +647,67 @@ pub async fn flush_ratchet_for(
     }
     let (remaining, _, _) = RatchetStore::open(profile.dir(), profile.identity())?.counts()?;
     Ok((delivered, remaining as usize))
+}
+
+/// Opt-in ONE-message direct delivery benchmark; like manual flush, this
+/// actually attempts delivery and verifies/commits the signed receipt. It does
+/// not encrypt again, does not contact a relay and does not auto-downgrade.
+/// Only the earliest queued packet for the pinned peer is eligible.
+/// A concurrent worker may own the local lease; that is reported as "busy".
+pub async fn benchmark_one_ratchet_delivery(
+    profile: &Profile, recipient: &ContactCard, override_tcp: Option<&str>,
+) -> Result<DeliveryTiming> {
+    // Fail before I/O if the requested identity is not the exact pinned card.
+    let pinned = profile.contact(&recipient.id)?;
+    if pinned != *recipient { bail!("recipient does not match locally pinned contact"); }
+    let started = Instant::now();
+    let Some(_lease) = RatchetOutboundLease::acquire(profile, &recipient.id, unix_time_ms()?)?
+    else { return Ok(DeliveryTiming::empty("busy")); };
+    let Some(packet) = RatchetStore::open(profile.dir(), profile.identity())?
+        .pending_packets(&recipient.id, 1)?.into_iter().next()
+    else { return Ok(DeliveryTiming::empty("no_pending")); };
+    let addresses: Vec<String> = match override_tcp {
+        Some(ip) => vec![ip.to_owned()],
+        None => profile.store()?.routes_for(&recipient.id)?.into_iter()
+            .filter(|r| r.scheme == "tcp")
+            .take(MAX_RATCHET_ROUTES_PER_ATTEMPT)
+            .map(|r| r.address).collect(),
+    };
+    if addresses.is_empty() { return Ok(DeliveryTiming::empty("no_route")); }
+    let own_card = profile.card()?;
+    let sender_bundle = RatchetStore::open(profile.dir(), profile.identity())?
+        .cached_signed_prekey(&own_card)?;
+    let network = tokio::time::timeout(MAX_RATCHET_NETWORK_ATTEMPT, async {
+        for address in addresses {
+            if let Ok(outcome) = send_ratchet_direct_timed(
+                &address, profile.identity(), &packet, &sender_bundle, recipient,
+            ).await { return Some(outcome); }
+        }
+        None
+    }).await.ok().flatten();
+    let Some((receipt, timing)) = network else {
+        // Unlike background retry, the benchmark does not alter retry
+        // deadlines. Existing queued ciphertext remains available to the
+        // ordinary delivery worker. Never report success-only percentiles.
+        let mut report = DeliveryTiming::empty("failed");
+        report.total_active_us = Some(as_microseconds(started.elapsed()));
+        return Ok(report);
+    };
+    let commit_started = Instant::now();
+    RatchetStore::open(profile.dir(), profile.identity())?
+        .accept_delivery_receipt(&packet.message_id, recipient, &receipt)?;
+    let local_receipt_commit_us = as_microseconds(commit_started.elapsed());
+    Ok(DeliveryTiming {
+        schema: "aether.bench.delivery.v1",
+        metric: "one_stored_ratchet_packet_direct_noise_tcp",
+        outcome: "delivered",
+        tcp_connect_us: Some(timing.tcp_connect_us),
+        noise_handshake_us: Some(timing.noise_handshake_us),
+        send_and_receipt_wait_us: Some(timing.send_and_receipt_wait_us),
+        receipt_verification_us: Some(timing.receipt_verification_us),
+        local_receipt_commit_us: Some(local_receipt_commit_us),
+        total_active_us: Some(as_microseconds(started.elapsed())),
+    })
 }
 
 /// Result of one automatic v2 delivery pass. A v2 NoRoute is not an

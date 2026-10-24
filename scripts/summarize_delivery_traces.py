@@ -19,6 +19,39 @@ def nearest_rank(values: list[int], pct: int) -> int | None:
     ordered = sorted(values)
     return ordered[(pct * len(ordered) + 99) // 100 - 1]
 
+def validate_trace(report: dict) -> None:
+    """Reject malformed or internally impossible measurements, including failures
+    falsely carrying successful phases. No private message fields are copied.
+    """
+    if not isinstance(report, dict):
+        raise ValueError('delivery trace must be an object')
+    if report.get('schema') != SCHEMA:
+        raise ValueError('unrecognized delivery trace schema')
+    if report.get('metric') != 'one_stored_ratchet_packet_direct_noise_tcp':
+        raise ValueError('unexpected delivery benchmark metric')
+    outcome = report.get('outcome')
+    if outcome not in ('delivered', 'failed', 'no_route', 'no_pending', 'busy'):
+        raise ValueError('unrecognized delivery outcome')
+    phase_names = ('tcp_connect_us', 'noise_handshake_us',
+                   'send_and_receipt_wait_us', 'receipt_verification_us',
+                   'local_receipt_commit_us')
+    total = report.get('total_active_us')
+    if outcome == 'delivered':
+        values = [report.get(name) for name in phase_names]
+        if any(type(value) is not int or value < 0 for value in values):
+            raise ValueError('delivered trace missing a valid phase')
+        if type(total) is not int or total < sum(values):
+            raise ValueError('delivered trace total shorter than its constituent phases')
+    else:
+        if any(report.get(name) is not None for name in phase_names):
+            raise ValueError('non-delivered outcome cannot claim successful phase timing')
+        if outcome == 'failed':
+            if total is not None and (type(total) is not int or total < 0):
+                raise ValueError('invalid failed-attempt duration')
+        elif total is not None:
+            raise ValueError('skipped attempt cannot claim active delivery time')
+
+
 def summarize(reports: list[dict]) -> dict:
     outcomes = {name: 0 for name in ('delivered','failed','no_route','no_pending','busy')}
     components = ('total_active_us','tcp_connect_us','noise_handshake_us',
@@ -28,17 +61,13 @@ def summarize(reports: list[dict]) -> dict:
     if len(reports) > MAX_FILES:
         raise ValueError('maximum 1000 traces')
     for report in reports:
-        if report.get('schema') != SCHEMA or report.get('outcome') not in outcomes:
-            raise ValueError('unrecognized delivery trace schema or outcome')
+        validate_trace(report)
         outcome = report['outcome']
         outcomes[outcome] += 1
         if outcome != 'delivered':
             continue
         for field in components:
-            value = report.get(field)
-            if type(value) is not int or value < 0:
-                raise ValueError(f'delivered trace has missing/invalid {field}')
-            collected[field].append(value)
+            collected[field].append(report[field])
     return {
         'schema': 'aether.bench.delivery-summary.v1',
         'sample_count': len(reports),

@@ -1,0 +1,49 @@
+{
+  "schema": "aether.release-verification.v1",
+  "version": "3.0.0",
+  "platform": "linux",
+  "storage_policy": "device_only_no_central_server",
+  "stages": [
+    {
+      "name": "source_audit",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.685
+    },
+    {
+      "name": "desktop_privacy_audit",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.881
+    },
+    {
+      "name": "desktop_preview_check",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.632
+    },
+    {
+      "name": "trace_summary_unit_tests",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 2.017
+    },
+    {
+      "name": "desktop_frontend_tests",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.041
+    },
+    {
+      "name": "desktop_preview_tests",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_seconds": 0.098
+    }
+  ],
+  "rust_compilation_verified": false,
+  "real_p2p_delivery_verified": false,
+  "reproducible_lockfile_present": false,
+  "release_ready": false,
+  "native_status": "blocked_missing_cargo_or_rustc"
+}

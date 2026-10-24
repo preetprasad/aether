@@ -1,4 +1,4 @@
-name: Aether MVP 2.9 Rust + Local Delivery Profiling
+name: Aether MVP 3.0 Verification Candidate — No-Central-Storage
 on: [push, pull_request]
 jobs:
   source-audit:
@@ -24,6 +24,31 @@ jobs:
           python3 scripts/audit_desktop.py
           node --check apps/desktop/web/app.js
           node scripts/test_desktop_ui.cjs
+  mvp3-release-verification:
+    name: 3.0 strict release gate (must pass for verified claim)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Compile, test, and execute actual peer-to-peer smoke scenarios
+        run: python3 scripts/release_gate.py --native --smoke --json target/release-gate.json
+      - name: Preserve only release-verification status (no user profiles)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-3.0-release-gate
+          path: target/release-gate.json
+          if-no-files-found: ignore
+
   verify:
     strategy:
       fail-fast: false

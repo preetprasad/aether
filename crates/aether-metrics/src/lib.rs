@@ -123,6 +123,43 @@ impl DeliveryTiming {
             local_receipt_commit_us: None, total_active_us: None,
         }
     }
+
+    /// Reject self-contradictory timing reports before exposing them to a
+    /// local benchmark consumer. This checks measurement integrity, NOT peer
+    /// authenticity; successful delivery still requires a verified receipt.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.schema != "aether.bench.delivery.v1"
+            || self.metric != "one_stored_ratchet_packet_direct_noise_tcp" {
+            return Err("unknown delivery report schema or metric");
+        }
+        let phases = [self.tcp_connect_us, self.noise_handshake_us,
+            self.send_and_receipt_wait_us, self.receipt_verification_us,
+            self.local_receipt_commit_us];
+        match self.outcome {
+            "delivered" => {
+                let total = self.total_active_us.ok_or("delivered report missing total")?;
+                let mut required: u128 = 0;
+                for phase in phases {
+                    required += u128::from(phase.ok_or("delivered report missing a phase")?);
+                }
+                if u128::from(total) < required {
+                    return Err("delivery total shorter than constituent phases");
+                }
+            }
+            "failed" => {
+                if phases.iter().any(Option::is_some) {
+                    return Err("failed report cannot include successful phase timings");
+                }
+            }
+            "no_route" | "no_pending" | "busy" => {
+                if self.total_active_us.is_some() || phases.iter().any(Option::is_some) {
+                    return Err("skipped delivery cannot claim successful timings");
+                }
+            }
+            _ => return Err("unknown delivery outcome"),
+        }
+        Ok(())
+    }
 }
 
 /// Saturate instead of truncating `Duration::as_micros()` on an extremely long
@@ -144,6 +181,38 @@ mod delivery_tests {
             assert!(!json.contains(key));
         }
         assert!(json.contains("\"outcome\":\"no_route\""));
+    }
+    #[test]
+    fn delivery_metrics_reject_impossible_totals() {
+        let mut report = DeliveryTiming::empty("delivered");
+        report.tcp_connect_us = Some(10);
+        report.noise_handshake_us = Some(20);
+        report.send_and_receipt_wait_us = Some(30);
+        report.receipt_verification_us = Some(40);
+        report.local_receipt_commit_us = Some(50);
+        report.total_active_us = Some(100);
+        assert!(report.validate().is_err());
+        report.total_active_us = Some(200);
+        assert!(report.validate().is_ok());
+    }
+    #[test]
+    fn failure_cannot_claim_success_phases() {
+        let mut report = DeliveryTiming::empty("failed");
+        report.total_active_us = Some(500);
+        assert!(report.validate().is_ok());
+        report.noise_handshake_us = Some(0);
+        assert!(report.validate().is_err());
+    }
+    #[test]
+    fn skipped_delivery_cannot_claim_total() {
+        let mut report = DeliveryTiming::empty("no_route");
+        assert!(report.validate().is_ok());
+        report.total_active_us = Some(0);
+        assert!(report.validate().is_err());
+    }
+    #[test]
+    fn unknown_outcome_is_rejected() {
+        assert!(DeliveryTiming::empty("mystery").validate().is_err());
     }
     #[test]
     fn monotonic_durations_have_unambiguous_units() {

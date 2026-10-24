@@ -697,7 +697,7 @@ pub async fn benchmark_one_ratchet_delivery(
     RatchetStore::open(profile.dir(), profile.identity())?
         .accept_delivery_receipt(&packet.message_id, recipient, &receipt)?;
     let local_receipt_commit_us = as_microseconds(commit_started.elapsed());
-    Ok(DeliveryTiming {
+    let report = DeliveryTiming {
         schema: "aether.bench.delivery.v1",
         metric: "one_stored_ratchet_packet_direct_noise_tcp",
         outcome: "delivered",
@@ -707,7 +707,9 @@ pub async fn benchmark_one_ratchet_delivery(
         receipt_verification_us: Some(timing.receipt_verification_us),
         local_receipt_commit_us: Some(local_receipt_commit_us),
         total_active_us: Some(as_microseconds(started.elapsed())),
-    })
+    };
+    report.validate().map_err(|reason| anyhow::anyhow!("invalid local latency report: {reason}"))?;
+    Ok(report)
 }
 
 /// Result of one automatic v2 delivery pass. A v2 NoRoute is not an

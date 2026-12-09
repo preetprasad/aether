@@ -3,7 +3,13 @@
 use aether_core::Identity;
 use anyhow::{bail, Context, Result};
 use rusqlite::{Connection, OptionalExtension};
-use std::{fs, fs::OpenOptions, io::{Read, Write}, path::{Path, PathBuf}, time::Duration};
+use std::{
+    fs,
+    fs::OpenOptions,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use zeroize::Zeroizing;
 
 const DATABASE: &str = "messages.sqlite3";
@@ -17,7 +23,9 @@ fn database_key(identity: &Identity) -> Result<Zeroizing<[u8; 32]>> {
 }
 
 fn is_plaintext_file(path: &Path) -> Result<bool> {
-    if !path.exists() { return Ok(false); }
+    if !path.exists() {
+        return Ok(false);
+    }
     let mut bytes = [0u8; 16];
     let mut file = fs::File::open(path)?;
     let read = file.read(&mut bytes)?;
@@ -26,11 +34,17 @@ fn is_plaintext_file(path: &Path) -> Result<bool> {
 
 fn check_private_db(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() { bail!("database must be a regular file, not a symlink"); }
-    #[cfg(unix)] {
+    if !metadata.file_type().is_file() {
+        bail!("database must be a regular file, not a symlink");
+    }
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
         if metadata.permissions().mode() & 0o077 != 0 {
-            bail!("database permissions too broad; chmod 600 {}", path.display());
+            bail!(
+                "database permissions too broad; chmod 600 {}",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -39,19 +53,26 @@ fn check_private_db(path: &Path) -> Result<()> {
 fn make_private_file(path: &Path) -> Result<()> {
     let mut builder = OpenOptions::new();
     builder.create_new(true).write(true);
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::OpenOptionsExt;
         builder.mode(0o600);
     }
     match builder.open(path) {
-        Ok(mut f) => { f.flush()?; f.sync_all()?; Ok(()) },
+        Ok(mut f) => {
+            f.flush()?;
+            f.sync_all()?;
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => check_private_db(path),
         Err(e) => Err(e.into()),
     }
 }
 
 fn verify_cipher_provider(db: &Connection) -> Result<()> {
-    let version: Option<String> = db.query_row("PRAGMA cipher_version", [], |r| r.get(0)).optional()?;
+    let version: Option<String> = db
+        .query_row("PRAGMA cipher_version", [], |r| r.get(0))
+        .optional()?;
     if version.as_deref().map_or(true, str::is_empty) {
         bail!("SQLite linked without SQLCipher; refusing to store private metadata unencrypted");
     }
@@ -65,8 +86,10 @@ fn unlock(db: &Connection, key: &[u8; 32]) -> Result<()> {
     let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex::encode(key)));
     db.execute_batch(pragma.as_str())?;
     // Wrong keys fail here before ANY schema creation or writes.
-    db.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
-        .context("cannot unlock encrypted local database (wrong identity/key or corrupt file)")?;
+    db.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .context("cannot unlock encrypted local database (wrong identity/key or corrupt file)")?;
     Ok(())
 }
 
@@ -97,12 +120,20 @@ pub(crate) fn open_encrypted(profile_dir: &Path, identity: &Identity) -> Result<
 
 fn old_connection(path: &Path) -> Result<Connection> {
     check_private_db(path)?;
-    if !is_plaintext_file(path)? { bail!("legacy database is not a plaintext SQLite file"); }
+    if !is_plaintext_file(path)? {
+        bail!("legacy database is not a plaintext SQLite file");
+    }
     let db = Connection::open(path)?;
     db.busy_timeout(Duration::from_secs(5))?;
     verify_cipher_provider(&db)?;
     db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-        .and_then(|status| if status == "ok" { Ok(status) } else { Err(rusqlite::Error::InvalidQuery) })
+        .and_then(|status| {
+            if status == "ok" {
+                Ok(status)
+            } else {
+                Err(rusqlite::Error::InvalidQuery)
+            }
+        })
         .context("legacy SQLite database failed integrity check")?;
     Ok(db)
 }
@@ -116,9 +147,12 @@ fn count_rows(db: &Connection, table: &str) -> Result<i64> {
     };
     let exists: i64 = db.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-        [table], |r| r.get(0),
+        [table],
+        |r| r.get(0),
     )?;
-    if exists == 0 { return Ok(0); }
+    if exists == 0 {
+        return Ok(0);
+    }
     Ok(db.query_row(sql, [], |r| r.get(0))?)
 }
 
@@ -129,24 +163,37 @@ fn check_export(plaintext: &Connection, encrypted: &Connection) -> Result<()> {
         }
     }
     let integrity: String = encrypted.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    if integrity != "ok" { bail!("exported database failed integrity check"); }
+    if integrity != "ok" {
+        bail!("exported database failed integrity check");
+    }
     Ok(())
 }
 
 fn sync_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)] { fs::File::open(dir)?.sync_all()?; }
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
-struct MigrationGuard { path: PathBuf }
+struct MigrationGuard {
+    path: PathBuf,
+}
 impl Drop for MigrationGuard {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.path); }
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 fn lock_migration(dir: &Path) -> Result<MigrationGuard> {
     let path = dir.join(MIGRATION_LOCK);
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
-    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
     let mut file = opts.open(&path).context("another migration lock exists; stop other Aether processes and investigate before removing it")?;
     file.write_all(b"Aether migration in progress; do not run previous versions.\n")?;
     file.sync_all()?;
@@ -158,7 +205,9 @@ fn lock_migration(dir: &Path) -> Result<MigrationGuard> {
 /// A successfully verified encrypted copy is committed using renames.
 /// We cannot guarantee erasure from APFS snapshots, SSD wear-leveling or backups.
 pub fn migrate_storage(profile_dir: &Path, identity: &Identity) -> Result<()> {
-    if !profile_dir.is_dir() { bail!("profile directory does not exist"); }
+    if !profile_dir.is_dir() {
+        bail!("profile directory does not exist");
+    }
     let _guard = lock_migration(profile_dir)?;
     let main = profile_dir.join(DATABASE);
     let candidate = profile_dir.join(CANDIDATE);
@@ -170,11 +219,14 @@ pub fn migrate_storage(profile_dir: &Path, identity: &Identity) -> Result<()> {
         if !candidate.exists() && main.exists() {
             // Already finished replacement, but plaintext deletion failed/crashed.
             check_private_db(&main)?;
-            if is_plaintext_file(&main)? { bail!("cannot recover: main database is still plaintext"); }
+            if is_plaintext_file(&main)? {
+                bail!("cannot recover: main database is still plaintext");
+            }
             let verified = Connection::open(&main)?;
             unlock(&verified, &key)?;
             drop(verified);
-            fs::remove_file(&backup).context("encrypted DB works, but cannot remove plaintext legacy backup")?;
+            fs::remove_file(&backup)
+                .context("encrypted DB works, but cannot remove plaintext legacy backup")?;
             sync_dir(profile_dir)?;
             return Ok(());
         }
@@ -193,7 +245,9 @@ pub fn migrate_storage(profile_dir: &Path, identity: &Identity) -> Result<()> {
         }
         bail!("unrecognized interrupted migration state; preserve files and restore from a trusted backup");
     }
-    if !main.exists() { bail!("database does not exist; initialize a new profile instead"); }
+    if !main.exists() {
+        bail!("database does not exist; initialize a new profile instead");
+    }
     if !is_plaintext_file(&main)? {
         // Idempotent: correctly encrypted database is already migrated.
         check_private_db(&main)?;
@@ -201,7 +255,9 @@ pub fn migrate_storage(profile_dir: &Path, identity: &Identity) -> Result<()> {
         unlock(&existing, &key)?;
         return Ok(());
     }
-    if candidate.exists() { bail!("stale migration candidate exists; do not overwrite it; investigate first"); }
+    if candidate.exists() {
+        bail!("stale migration candidate exists; do not overwrite it; investigate first");
+    }
     for suffix in ["-wal", "-shm", "-journal"] {
         if profile_dir.join(format!("{DATABASE}{suffix}")).exists() {
             bail!("legacy SQLite sidecar exists ({suffix}); close all Aether processes and checkpoint/backup before migration");
@@ -215,7 +271,8 @@ pub fn migrate_storage(profile_dir: &Path, identity: &Identity) -> Result<()> {
     let export_sql = Zeroizing::new(format!(
         "ATTACH DATABASE '{quoted_path}' AS secured KEY \"x'{}'\";\n\
          SELECT sqlcipher_export('secured');\n\
-         DETACH DATABASE secured;", hex::encode(&key[..])
+         DETACH DATABASE secured;",
+        hex::encode(&key[..])
     ));
     let export = old.execute_batch(export_sql.as_str());
     if let Err(err) = export {
@@ -234,7 +291,8 @@ pub fn migrate_storage(profile_dir: &Path, identity: &Identity) -> Result<()> {
     sync_dir(profile_dir)?;
     if let Err(err) = fs::rename(&candidate, &main) {
         let _ = fs::rename(&backup, &main);
-        return Err(err).context("could not activate encrypted DB; tried to restore original database");
+        return Err(err)
+            .context("could not activate encrypted DB; tried to restore original database");
     }
     sync_dir(profile_dir)?;
     // This cannot securely erase snapshots/backups; see docs/SECURITY.md.

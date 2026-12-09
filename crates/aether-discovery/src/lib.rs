@@ -23,8 +23,12 @@ pub struct LanSocket {
 
 impl LanSocket {
     pub async fn bind(listen_port: u16, target: SocketAddr) -> Result<Self> {
-        if listen_port == 0 || target.port() == 0 { bail!("discovery port must be nonzero"); }
-        if !target.is_ipv4() { bail!("LAN discovery currently supports IPv4 only"); }
+        if listen_port == 0 || target.port() == 0 {
+            bail!("discovery port must be nonzero");
+        }
+        if !target.is_ipv4() {
+            bail!("LAN discovery currently supports IPv4 only");
+        }
         let raw = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
         raw.set_reuse_address(true)?;
         raw.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, listen_port).into())
@@ -38,19 +42,27 @@ impl LanSocket {
         let sender = UdpSocket::bind("0.0.0.0:0").await?;
         sender.set_multicast_ttl_v4(1)?;
         sender.set_multicast_loop_v4(true)?;
-        Ok(Self { receiver, sender, target })
+        Ok(Self {
+            receiver,
+            sender,
+            target,
+        })
     }
 
     pub async fn announce(&self, beacon: &LanBeacon) -> Result<()> {
         let bytes = serde_json::to_vec(beacon)?;
-        if bytes.len() > MAX_BEACON_BYTES { bail!("LAN beacon exceeds packet size limit"); }
+        if bytes.len() > MAX_BEACON_BYTES {
+            bail!("LAN beacon exceeds packet size limit");
+        }
         self.sender.send_to(&bytes, self.target).await?;
         Ok(())
     }
 
     pub async fn announce_private(&self, beacon: &PrivateLanBeacon) -> Result<()> {
         let bytes = serde_json::to_vec(beacon)?;
-        if bytes.len() > MAX_BEACON_BYTES { bail!("private LAN beacon exceeds packet size limit"); }
+        if bytes.len() > MAX_BEACON_BYTES {
+            bail!("private LAN beacon exceeds packet size limit");
+        }
         self.sender.send_to(&bytes, self.target).await?;
         Ok(())
     }
@@ -111,7 +123,14 @@ mod tests {
         let alice = Identity::generate();
         let bob = Identity::generate();
         let now = 1_800_000_005_000u64;
-        let v2 = aether_core::sign_private_lan_beacon(&alice, &bob.contact_card().unwrap(), 7878, None, now).unwrap();
+        let v2 = aether_core::sign_private_lan_beacon(
+            &alice,
+            &bob.contact_card().unwrap(),
+            7878,
+            None,
+            now,
+        )
+        .unwrap();
         let wire = serde_json::to_vec(&v2).unwrap();
         assert_eq!(decode_private_beacon(&wire).unwrap(), v2);
         let old = sign_lan_beacon(&alice, 7878, None, now).unwrap();

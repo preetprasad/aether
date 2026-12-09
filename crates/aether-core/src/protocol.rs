@@ -56,7 +56,9 @@ pub struct RatchetReceipt {
 }
 
 pub(crate) fn ratchet_receipt_bytes(r: &RatchetReceipt) -> Result<Vec<u8>> {
-    if r.version != 2 { bail!("unsupported v2 receipt version"); }
+    if r.version != 2 {
+        bail!("unsupported v2 receipt version");
+    }
     let id = Uuid::parse_str(&r.message_id)?;
     let from: [u8; 32] = decode_array(&r.from)?;
     let to: [u8; 32] = decode_array(&r.to)?;
@@ -127,7 +129,9 @@ pub struct DiscoveryProof {
 }
 
 fn private_header(prefix: &[u8], version: u8, tag: &str, issued_at_ms: u64) -> Result<Vec<u8>> {
-    if version != PRIVATE_DISCOVERY_VERSION { bail!("unsupported private discovery version"); }
+    if version != PRIVATE_DISCOVERY_VERSION {
+        bail!("unsupported private discovery version");
+    }
     let tag: [u8; 16] = decode_array(tag)?;
     let mut bytes = prefix.to_vec();
     bytes.push(version);
@@ -137,8 +141,15 @@ fn private_header(prefix: &[u8], version: u8, tag: &str, issued_at_ms: u64) -> R
 }
 
 pub(crate) fn private_beacon_bytes(beacon: &PrivateLanBeacon) -> Result<Vec<u8>> {
-    if beacon.tcp_port == 0 || beacon.udp_port == Some(0) { bail!("invalid private discovery ports"); }
-    let mut bytes = private_header(b"AETHER_PRIVATE_LAN_BEACON_V2", beacon.version, &beacon.tag, beacon.issued_at_ms)?;
+    if beacon.tcp_port == 0 || beacon.udp_port == Some(0) {
+        bail!("invalid private discovery ports");
+    }
+    let mut bytes = private_header(
+        b"AETHER_PRIVATE_LAN_BEACON_V2",
+        beacon.version,
+        &beacon.tag,
+        beacon.issued_at_ms,
+    )?;
     bytes.extend_from_slice(&beacon.tcp_port.to_be_bytes());
     bytes.extend_from_slice(&beacon.udp_port.unwrap_or(0).to_be_bytes());
     bytes.extend_from_slice(&decode_array::<16>(&beacon.nonce)?);
@@ -146,13 +157,23 @@ pub(crate) fn private_beacon_bytes(beacon: &PrivateLanBeacon) -> Result<Vec<u8>>
 }
 
 pub(crate) fn discovery_challenge_bytes(challenge: &DiscoveryChallenge) -> Result<Vec<u8>> {
-    let mut bytes = private_header(b"AETHER_DISCOVERY_CHALLENGE_V2", challenge.version, &challenge.tag, challenge.issued_at_ms)?;
+    let mut bytes = private_header(
+        b"AETHER_DISCOVERY_CHALLENGE_V2",
+        challenge.version,
+        &challenge.tag,
+        challenge.issued_at_ms,
+    )?;
     bytes.extend_from_slice(&decode_array::<32>(&challenge.challenge)?);
     Ok(bytes)
 }
 
 pub(crate) fn discovery_proof_bytes(proof: &DiscoveryProof) -> Result<Vec<u8>> {
-    let mut bytes = private_header(b"AETHER_DISCOVERY_PROOF_V2", proof.version, &proof.tag, proof.issued_at_ms)?;
+    let mut bytes = private_header(
+        b"AETHER_DISCOVERY_PROOF_V2",
+        proof.version,
+        &proof.tag,
+        proof.issued_at_ms,
+    )?;
     bytes.extend_from_slice(&decode_array::<32>(&proof.challenge)?);
     bytes.extend_from_slice(&decode_array::<16>(&proof.responder_nonce)?);
     Ok(bytes)
@@ -160,8 +181,12 @@ pub(crate) fn discovery_proof_bytes(proof: &DiscoveryProof) -> Result<Vec<u8>> {
 
 /// Canonical domain-separated encoding prevents ambiguous signed JSON formats.
 pub(crate) fn lan_beacon_bytes(b: &LanBeacon) -> Result<Vec<u8>> {
-    if b.version != PROTOCOL_VERSION { bail!("unsupported LAN beacon version"); }
-    if b.tcp_port == 0 || b.udp_port == Some(0) { bail!("LAN beacon ports must be non-zero"); }
+    if b.version != PROTOCOL_VERSION {
+        bail!("unsupported LAN beacon version");
+    }
+    if b.tcp_port == 0 || b.udp_port == Some(0) {
+        bail!("LAN beacon ports must be non-zero");
+    }
     let peer: [u8; 32] = decode_array(&b.peer_id)?;
     let nonce: [u8; 16] = decode_array(&b.nonce)?;
     let mut bytes = b"AETHER_SIGNED_LAN_BEACON_V1".to_vec();
@@ -179,17 +204,35 @@ pub(crate) fn lan_beacon_bytes(b: &LanBeacon) -> Result<Vec<u8>> {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum PeerFrame {
-    Envelope { envelope: Envelope },
-    Receipt { receipt: DeliveryReceipt },
+    Envelope {
+        envelope: Envelope,
+    },
+    Receipt {
+        receipt: DeliveryReceipt,
+    },
     /// Experimental v2 packet: only valid INSIDE a pinned-key Noise TCP session.
-    RatchetMessage { packet_json: String, sender_bundle_json: String },
-    RatchetReceipt { receipt: RatchetReceipt },
+    RatchetMessage {
+        packet_json: String,
+        sender_bundle_json: String,
+    },
+    RatchetReceipt {
+        receipt: RatchetReceipt,
+    },
     /// Contact-pinned public prekey refresh, ONLY inside a mutually authenticated
     /// Noise IK session. Unauthenticated plaintext use is rejected by the listener.
-    PrekeyRequest { version: u8 },
-    PrekeyResponse { version: u8, bundle_json: String },
-    DiscoveryChallenge { challenge: DiscoveryChallenge },
-    DiscoveryProof { proof: DiscoveryProof },
+    PrekeyRequest {
+        version: u8,
+    },
+    PrekeyResponse {
+        version: u8,
+        bundle_json: String,
+    },
+    DiscoveryChallenge {
+        challenge: DiscoveryChallenge,
+    },
+    DiscoveryProof {
+        proof: DiscoveryProof,
+    },
 }
 
 pub fn codec() -> LengthDelimitedCodec {
@@ -200,7 +243,9 @@ pub fn codec() -> LengthDelimitedCodec {
 
 pub(crate) fn decode_array<const N: usize>(hex_string: &str) -> Result<[u8; N]> {
     let decoded = hex::decode(hex_string)?;
-    decoded.try_into().map_err(|_| anyhow::anyhow!("expected exactly {N} bytes"))
+    decoded
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected exactly {N} bytes"))
 }
 
 pub fn validate_envelope(e: &Envelope) -> Result<()> {
@@ -236,7 +281,9 @@ pub(crate) fn header_bytes(e: &Envelope) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn receipt_bytes(r: &DeliveryReceipt) -> Result<Vec<u8>> {
-    if r.version != PROTOCOL_VERSION { bail!("unsupported receipt version"); }
+    if r.version != PROTOCOL_VERSION {
+        bail!("unsupported receipt version");
+    }
     let id = Uuid::parse_str(&r.message_id)?;
     let from: [u8; 32] = decode_array(&r.from)?;
     let to: [u8; 32] = decode_array(&r.to)?;

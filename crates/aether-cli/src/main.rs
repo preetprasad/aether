@@ -1,16 +1,29 @@
 use aether_core::{decrypt_message, encrypt_message};
-use aether_peer::{listen, listen_udp, read_json, run_device_with_discovery, send_direct, send_over_routes, flush_ratchet_for, fetch_prekey_direct, benchmark_authenticated_peer, benchmark_one_ratchet_delivery, LanConfig, Profile};
 use aether_discovery::{DEFAULT_DISCOVERY_PORT, GROUP};
-use aether_storage::PeerRoute;
+use aether_peer::{
+    benchmark_authenticated_peer, benchmark_one_ratchet_delivery, fetch_prekey_direct,
+    flush_ratchet_for, listen, listen_udp, read_json, run_device_with_discovery, send_direct,
+    send_over_routes, LanConfig, Profile,
+};
 use aether_ratchet::{RatchetStore, SignedPrekeyBundle};
+use aether_storage::PeerRoute;
 use aether_transport::TransportRegistry;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use std::{fs, io::Read, net::{SocketAddr, SocketAddrV4}, path::{Path, PathBuf}, time::Duration};
+use std::{
+    fs,
+    io::Read,
+    net::{SocketAddr, SocketAddrV4},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use zeroize::Zeroizing;
 
 #[derive(Parser)]
-#[command(name = "aether-cli", about = "Aether: local-first encrypted direct-peer messenger MVP")]
+#[command(
+    name = "aether-cli",
+    about = "Aether: local-first encrypted direct-peer messenger MVP"
+)]
 struct Args {
     /// Read the device passphrase from a private file (mode 0600).
     /// For unattended demos/tests only; prefer a hidden interactive prompt.
@@ -23,169 +36,274 @@ struct Args {
 #[derive(Subcommand)]
 enum Command {
     /// Create an encrypted identity and a SQLCipher-protected local database.
-    Init { #[arg(long)] dir: PathBuf },
+    Init {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Explicit, one-time conversion of an old unencrypted v0.4 identity.json.
-    MigrateIdentity { #[arg(long)] dir: PathBuf },
+    MigrateIdentity {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Upgrade a plaintext v0.5 SQLite database to whole-file encrypted SQLCipher.
     /// All other processes using the profile must be stopped first.
-    MigrateStorage { #[arg(long)] dir: PathBuf },
+    MigrateStorage {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Display a shareable PUBLIC contact card, or write a JSON file.
-    Card { #[arg(long)] dir: PathBuf, #[arg(long)] output: Option<PathBuf> },
+    Card {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Import contact only after verifying its fingerprint through a separate trusted channel.
     AddContact {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] file: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
         /// Required, independently verified 64-character lowercase hex fingerprint.
         #[arg(long, value_name = "FINGERPRINT")]
         expect_fingerprint: String,
     },
     /// Encrypt and persist locally. Optional --peer attempts immediate P2P delivery.
     Send {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
-        #[arg(long, conflicts_with = "stdin")] text: Option<String>,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long, conflicts_with = "stdin")]
+        text: Option<String>,
         /// Read the message from stdin instead of leaking plaintext into process arguments.
-        #[arg(long)] stdin: bool,
-        #[arg(long)] peer: Option<String>,
+        #[arg(long)]
+        stdin: bool,
+        #[arg(long)]
+        peer: Option<String>,
     },
     /// Generate and export a signed, expiring Olm prekey (PUBLIC). Share only
     /// with already pinned peers using a direct or trusted out-of-band channel.
     PrekeyExport {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] output: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
         /// Force a new signed one-time key even when a valid key exists.
         /// Does not revoke any already-shared bundle.
-        #[arg(long)] rotate: bool,
+        #[arg(long)]
+        rotate: bool,
     },
     /// Inspect only this device's Olm one-time-key status and capacity.
-    PrekeyStatus { #[arg(long)] dir: PathBuf },
+    PrekeyStatus {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Import a peer's signed prekey; its contact card must already be pinned.
-    PrekeyImport { #[arg(long)] dir: PathBuf, #[arg(long)] file: PathBuf },
+    PrekeyImport {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Fetch and validate a pinned peer's public prekey over authenticated
     /// direct Noise TCP. Never contacts a hosted directory or key service.
     PrekeyFetch {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
         /// Optional numeric direct TCP address; otherwise use local TCP routes.
-        #[arg(long)] peer: Option<String>,
+        #[arg(long)]
+        peer: Option<String>,
     },
     /// Explicit v2-only message. Read plaintext from stdin, queue ciphertext
     /// in local SQLCipher, optionally attempt immediate direct Noise TCP.
     SendRatchet {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
-        #[arg(long)] peer: Option<String>,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        peer: Option<String>,
         /// Require already-cached prekeys; never try a direct prekey refresh.
-        #[arg(long)] no_auto_prekey: bool,
+        #[arg(long)]
+        no_auto_prekey: bool,
     },
     /// Manually retry previously encrypted v2 packets over pinned TCP routes.
     /// Never downgrades to v1 or switches to experimental UDP.
     FlushRatchet {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
-        #[arg(long)] peer: Option<String>,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        peer: Option<String>,
     },
     /// Show locally decrypted ratcheted history from encrypted storage.
-    InboxRatchet { #[arg(long)] dir: PathBuf },
+    InboxRatchet {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Show ratchet v2 queued/delivered/received counts on this device.
     StatusRatchet {
-        #[arg(long)] dir: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
         /// Machine-readable queued/delivered/received totals; no plaintext.
-        #[arg(long)] json: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Offline integrity diagnostics: local encrypted DB and ratchet records.
     Doctor {
-        #[arg(long)] dir: PathBuf,
+        #[arg(long)]
+        dir: PathBuf,
         /// Machine-readable local diagnostics; exposes only aggregate counts.
-        #[arg(long)] json: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Read-only privacy-minimized snapshot for the separate offline HTML preview.
     /// No network communication or sensitive contact/message data is exported.
-    Snapshot { #[arg(long)] dir: PathBuf },
+    Snapshot {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Pin an explicit direct IP:port route on THIS device (no directory server).
     SetPeer {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
-        #[arg(long)] address: String,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        address: String,
     },
     /// Upsert a named direct route. Lower priority is tried first.
     AddRoute {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
-        #[arg(long)] name: String,
-        #[arg(long)] transport: String,
-        #[arg(long)] address: String,
-        #[arg(long, default_value_t = 100)] priority: u32,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        transport: String,
+        #[arg(long)]
+        address: String,
+        #[arg(long, default_value_t = 100)]
+        priority: u32,
     },
     /// Remove one named route without deleting queued messages.
-    RemoveRoute { #[arg(long)] dir: PathBuf, #[arg(long)] to: String, #[arg(long)] name: String },
+    RemoveRoute {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        name: String,
+    },
     /// Measure real direct TCP + signed-challenge RTT (NOT message delivery).
     /// Opt-in only, no telemetry, no message payload or hosted server.
     BenchPeer {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
         /// Numeric IP:port override; otherwise use the first pinned TCP route.
-        #[arg(long)] peer: Option<String>,
+        #[arg(long)]
+        peer: Option<String>,
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(1..=20))]
         samples: u8,
-        #[arg(long)] json: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Encrypt one REAL message from stdin and atomically queue it locally;
     /// report Olm encryption and SQLCipher persistence times (no network).
     BenchQueue {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
     },
     /// Deliver at most one ALREADY QUEUED ratcheted message and measure the
     /// actual Noise TCP + verified receipt path. This changes delivery state.
     BenchDelivery {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
-        #[arg(long)] peer: Option<String>,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        peer: Option<String>,
     },
     /// Show ordered routes pinned locally for a contact.
-    Routes { #[arg(long)] dir: PathBuf, #[arg(long)] to: String },
+    Routes {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
+    },
     /// Show the original named TCP route (legacy v0.3 command).
     Peer {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
     },
     /// Manually retry queued ciphertext; uses saved route unless --peer overrides.
     Flush {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long)] to: String,
-        #[arg(long)] peer: Option<String>,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        peer: Option<String>,
     },
     /// Start both the recipient listener and automatic outgoing retry worker.
     Run {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:7878")] bind: String,
-        #[arg(long, default_value_t = 500)] poll_ms: u64,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        bind: String,
+        #[arg(long, default_value_t = 500)]
+        poll_ms: u64,
         /// Also listen for UDP datagrams at this direct address.
-        #[arg(long)] udp_bind: Option<String>,
+        #[arg(long)]
+        udp_bind: Option<String>,
         /// Enable private, rotating pairwise LAN discovery for existing pinned contacts.
-        #[arg(long)] lan_discovery: bool,
+        #[arg(long)]
+        lan_discovery: bool,
         /// Local discovery UDP listening port (default 49577).
-        #[arg(long, default_value_t = DEFAULT_DISCOVERY_PORT)] discovery_port: u16,
+        #[arg(long, default_value_t = DEFAULT_DISCOVERY_PORT)]
+        discovery_port: u16,
         /// Override multicast target (IPv4:port) for unicast demos or testing.
-        #[arg(long)] discovery_target: Option<SocketAddr>,
+        #[arg(long)]
+        discovery_target: Option<SocketAddr>,
         /// Announce this device's signed endpoint periodically (milliseconds).
-        #[arg(long, default_value_t = 5000)] announce_ms: u64,
+        #[arg(long, default_value_t = 5000)]
+        announce_ms: u64,
     },
     /// Accept and persist direct P2P messages, without a centralized relay.
     Listen {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:7878")] bind: String,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        bind: String,
     },
     /// Accept direct UDP datagrams as an alternative to TCP.
     ListenUdp {
-        #[arg(long)] dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:7879")] bind: String,
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:7879")]
+        bind: String,
     },
     /// Decrypt only for display; SQLCipher encrypts entire local database pages.
-    Inbox { #[arg(long)] dir: PathBuf },
+    Inbox {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Count messages persisted on THIS device.
-    Status { #[arg(long)] dir: PathBuf },
+    Status {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 /// Avoid leaking a private key-unlock passphrase through argv or shell history.
@@ -193,17 +311,27 @@ fn ask_passphrase(path: Option<&Path>, new_identity: bool) -> Result<Zeroizing<S
     if let Some(path) = path {
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("cannot read passphrase file {}", path.display()))?;
-        if !meta.file_type().is_file() { bail!("passphrase file must be a regular file"); }
-        #[cfg(unix)] {
+        if !meta.file_type().is_file() {
+            bail!("passphrase file must be a regular file");
+        }
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
             if meta.permissions().mode() & 0o077 != 0 {
-                bail!("passphrase file is accessible to others; run chmod 600 {}", path.display());
+                bail!(
+                    "passphrase file is accessible to others; run chmod 600 {}",
+                    path.display()
+                );
             }
         }
-        if meta.len() > 1026 { bail!("passphrase file too large"); }
+        if meta.len() > 1026 {
+            bail!("passphrase file too large");
+        }
         let mut text = Zeroizing::new(fs::read_to_string(path)?);
         // A trailing line break is a file convention, not part of the passphrase.
-        while text.ends_with('\n') || text.ends_with('\r') { text.pop(); }
+        while text.ends_with('\n') || text.ends_with('\r') {
+            text.pop();
+        }
         return Ok(text);
     }
     let pass = Zeroizing::new(rpassword::prompt_password(if new_identity {
@@ -212,8 +340,11 @@ fn ask_passphrase(path: Option<&Path>, new_identity: bool) -> Result<Zeroizing<S
         "Unlock device passphrase: "
     })?);
     if new_identity {
-        let confirmation = Zeroizing::new(rpassword::prompt_password("Confirm device passphrase: ")?);
-        if *pass != *confirmation { bail!("passphrases did not match"); }
+        let confirmation =
+            Zeroizing::new(rpassword::prompt_password("Confirm device passphrase: ")?);
+        if *pass != *confirmation {
+            bail!("passphrases did not match");
+        }
     }
     Ok(pass)
 }
@@ -266,22 +397,36 @@ fn load_profile(dir: &Path, passphrase_file: Option<&Path>) -> Result<Profile> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let Args { passphrase_file, command } = Args::parse();
+    let Args {
+        passphrase_file,
+        command,
+    } = Args::parse();
     let password_file = passphrase_file.as_deref();
     match command {
         Command::Init { dir } => {
             let pass = ask_passphrase(password_file, true)?;
             let profile = Profile::init(&dir, pass.as_str())?;
             println!("Created identity {}", profile.card()?.id);
-            println!("Encrypted local database: {}", dir.join("messages.sqlite3").display());
-            println!("Private identity sealed in {}", dir.join("identity.vault").display());
+            println!(
+                "Encrypted local database: {}",
+                dir.join("messages.sqlite3").display()
+            );
+            println!(
+                "Private identity sealed in {}",
+                dir.join("identity.vault").display()
+            );
             println!("Keep your passphrase safe: this MVP has no account recovery service.");
         }
         Command::MigrateIdentity { dir } => {
             let pass = ask_passphrase(password_file, true)?;
             let profile = Profile::migrate_legacy_identity(&dir, pass.as_str())?;
-            println!("Migrated identity {} to encrypted local vault", profile.card()?.id);
-            println!("IMPORTANT: Remove older copies/backups of unencrypted identity.json yourself.");
+            println!(
+                "Migrated identity {} to encrypted local vault",
+                profile.card()?.id
+            );
+            println!(
+                "IMPORTANT: Remove older copies/backups of unencrypted identity.json yourself."
+            );
         }
         Command::MigrateStorage { dir } => {
             let profile = load_profile(&dir, password_file)?;
@@ -289,27 +434,41 @@ async fn main() -> Result<()> {
             println!("Device-local SQLite migrated and verified with SQLCipher encryption.");
             println!("NOTE: Pre-migration copies may remain in OS backups/snapshots; handle them separately.");
         }
-        Command::BenchPeer { dir, to, peer, samples, json } => {
+        Command::BenchPeer {
+            dir,
+            to,
+            peer,
+            samples,
+            json,
+        } => {
             let profile = load_profile(&dir, password_file)?;
             let pinned = profile.contact(&to)?;
             let endpoint = match peer {
                 Some(address) => address,
-                None => profile.store()?.routes_for(&to)?.into_iter()
+                None => profile
+                    .store()?
+                    .routes_for(&to)?
+                    .into_iter()
                     .find(|r| r.scheme == "tcp")
                     .map(|r| r.address)
                     .context("no pinned TCP route; supply --peer IP:port")?,
             };
-            let address: SocketAddr = endpoint.parse()
+            let address: SocketAddr = endpoint
+                .parse()
                 .context("bench-peer requires a numeric direct TCP IP:port")?;
             let result = benchmark_authenticated_peer(&profile, &pinned, address, samples).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
-                println!("Authenticated peer benchmark: {} success / {} attempts; {} failures",
-                    result.succeeded, result.requested, result.failed);
+                println!(
+                    "Authenticated peer benchmark: {} success / {} attempts; {} failures",
+                    result.succeeded, result.requested, result.failed
+                );
                 println!("TCP connect + signed challenge RTT (microseconds):");
-                println!("min={:?} p50={:?} p95={:?} p99={:?} max={:?}",
-                    result.min_us, result.p50_us, result.p95_us, result.p99_us, result.max_us);
+                println!(
+                    "min={:?} p50={:?} p95={:?} p99={:?} max={:?}",
+                    result.min_us, result.p50_us, result.p95_us, result.p99_us, result.max_us
+                );
                 println!("NOT full message-delivery latency; 1-20 sequential fresh connections; no telemetry.");
             }
         }
@@ -326,14 +485,18 @@ async fn main() -> Result<()> {
             // public prekey must already be cached, or an Olm session exists.
             let (_, timings) = RatchetStore::open(&dir, profile.identity())?
                 .queue_with_cached_prekey_timed(
-                    profile.identity(), &pinned, &plaintext, aether_peer::unix_time_ms()?,
+                    profile.identity(),
+                    &pinned,
+                    &plaintext,
+                    aether_peer::unix_time_ms()?,
                 )?;
             println!("{}", serde_json::to_string_pretty(&timings)?);
         }
         Command::BenchDelivery { dir, to, peer } => {
             let profile = load_profile(&dir, password_file)?;
             let pinned = profile.contact(&to)?;
-            let timings = benchmark_one_ratchet_delivery(&profile, &pinned, peer.as_deref()).await?;
+            let timings =
+                benchmark_one_ratchet_delivery(&profile, &pinned, peer.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&timings)?);
         }
         Command::Card { dir, output } => {
@@ -346,9 +509,15 @@ async fn main() -> Result<()> {
                 let mut file = opts.open(&path)?;
                 file.write_all(json.as_bytes())?;
                 println!("Exported public card to {}", path.display());
-            } else { println!("{json}"); }
+            } else {
+                println!("{json}");
+            }
         }
-        Command::AddContact { dir, file, expect_fingerprint } => {
+        Command::AddContact {
+            dir,
+            file,
+            expect_fingerprint,
+        } => {
             let profile = load_profile(&dir, password_file)?;
             let card = read_json(&file)?;
             // Fail closed: never store a newly encountered identity without an
@@ -356,7 +525,13 @@ async fn main() -> Result<()> {
             profile.add_verified_contact(&card, &expect_fingerprint)?;
             println!("Verified and pinned contact {}", card.id);
         }
-        Command::Send { dir, to, text, stdin, peer } => {
+        Command::Send {
+            dir,
+            to,
+            text,
+            stdin,
+            peer,
+        } => {
             let plaintext = if stdin {
                 let mut input = String::new();
                 std::io::stdin().take(2049).read_to_string(&mut input)?;
@@ -365,8 +540,12 @@ async fn main() -> Result<()> {
                 text.context("send requires --stdin or --text (prefer --stdin for privacy)")?
             };
             let plaintext = Zeroizing::new(plaintext);
-            if plaintext.len() > 2048 { bail!("message is too long (maximum 2048 UTF-8 bytes)"); }
-            if !stdin { eprintln!("WARNING: --text exposes plaintext to shell history/process arguments; use --stdin."); }
+            if plaintext.len() > 2048 {
+                bail!("message is too long (maximum 2048 UTF-8 bytes)");
+            }
+            if !stdin {
+                eprintln!("WARNING: --text exposes plaintext to shell history/process arguments; use --stdin.");
+            }
             let profile = load_profile(&dir, password_file)?;
             let card = profile.contact(&to)?;
             let encrypted = encrypt_message(profile.identity(), &card, &plaintext)?;
@@ -386,53 +565,92 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Command::PrekeyExport { dir, output, rotate } => {
+        Command::PrekeyExport {
+            dir,
+            output,
+            rotate,
+        } => {
             // Open output first: a mistaken existing pathname must not rotate
             // the cryptographic account before failing with AlreadyExists.
             use std::{fs::OpenOptions, io::Write};
             let profile = load_profile(&dir, password_file)?;
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&output)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&output)?;
             let mut ratchet = RatchetStore::open(&dir, profile.identity())?;
             ratchet.init_account(profile.identity())?;
             let (bundle, generated) = ratchet.export_prekey_bundle(
-                profile.identity(), aether_peer::unix_time_ms()?, rotate)?;
+                profile.identity(),
+                aether_peer::unix_time_ms()?,
+                rotate,
+            )?;
             file.write_all(&serde_json::to_vec_pretty(&bundle)?)?;
-            println!("Exported public v2 signed prekey to {} ({}; expires at {} ms UTC)",
-                output.display(), if generated { "new key" } else { "reused key" }, bundle.expires_at_ms);
-            println!("Directly share with a pinned contact; previous published keys are not revoked.");
+            println!(
+                "Exported public v2 signed prekey to {} ({}; expires at {} ms UTC)",
+                output.display(),
+                if generated { "new key" } else { "reused key" },
+                bundle.expires_at_ms
+            );
+            println!(
+                "Directly share with a pinned contact; previous published keys are not revoked."
+            );
         }
         Command::PrekeyStatus { dir } => {
             let profile = load_profile(&dir, password_file)?;
             let mut store = RatchetStore::open(&dir, profile.identity())?;
             store.init_account(profile.identity())?;
-            let state = store.local_prekey_status(
-                profile.identity(), aether_peer::unix_time_ms()?)?;
-            println!("Local Olm prekey ready for re-export: {}", state.suitable_for_export);
-            println!("Current bundle issued: {:?}; expires: {:?} (Unix ms)",
-                state.issued_at_ms, state.expires_at_ms);
-            println!("Current bundle possibly consumed: {}", state.likely_consumed);
-            println!("Retained one-time keys: {} / {}", state.stored_one_time_keys, state.key_capacity);
+            let state =
+                store.local_prekey_status(profile.identity(), aether_peer::unix_time_ms()?)?;
+            println!(
+                "Local Olm prekey ready for re-export: {}",
+                state.suitable_for_export
+            );
+            println!(
+                "Current bundle issued: {:?}; expires: {:?} (Unix ms)",
+                state.issued_at_ms, state.expires_at_ms
+            );
+            println!(
+                "Current bundle possibly consumed: {}",
+                state.likely_consumed
+            );
+            println!(
+                "Retained one-time keys: {} / {}",
+                state.stored_one_time_keys, state.key_capacity
+            );
             println!("Device-local diagnostics only; no remote key service queried.");
         }
         Command::PrekeyImport { dir, file } => {
             let metadata = fs::metadata(&file)?;
-            if metadata.len() > 4096 { bail!("prekey file exceeds 4096-byte limit"); }
+            if metadata.len() > 4096 {
+                bail!("prekey file exceeds 4096-byte limit");
+            }
             let bundle: SignedPrekeyBundle = serde_json::from_slice(&fs::read(&file)?)?;
             let profile = load_profile(&dir, password_file)?;
             let pinned = profile.contact(&bundle.peer_id)?;
             RatchetStore::open(&dir, profile.identity())?.import_prekey(
-                &pinned, &bundle, aether_peer::unix_time_ms()?,
+                &pinned,
+                &bundle,
+                aether_peer::unix_time_ms()?,
             )?;
-            println!("Imported signed prekey for previously pinned contact {}", pinned.id);
+            println!(
+                "Imported signed prekey for previously pinned contact {}",
+                pinned.id
+            );
         }
         Command::PrekeyFetch { dir, to, peer } => {
             let profile = load_profile(&dir, password_file)?;
             let pinned = profile.contact(&to)?;
             let addresses: Vec<String> = match peer {
                 Some(address) => vec![address],
-                None => profile.store()?.routes_for(&to)?.into_iter()
-                    .filter(|r| r.scheme == "tcp").take(4)
-                    .map(|r| r.address).collect(),
+                None => profile
+                    .store()?
+                    .routes_for(&to)?
+                    .into_iter()
+                    .filter(|r| r.scheme == "tcp")
+                    .take(4)
+                    .map(|r| r.address)
+                    .collect(),
             };
             if addresses.is_empty() {
                 bail!("no direct TCP route for pinned peer; add-route or supply --peer");
@@ -441,17 +659,34 @@ async fn main() -> Result<()> {
             let mut refreshed = None;
             for address in addresses {
                 match fetch_prekey_direct(&profile, &pinned, &address).await {
-                    Ok(bundle) => { refreshed = Some(bundle); break; }
+                    Ok(bundle) => {
+                        refreshed = Some(bundle);
+                        break;
+                    }
                     Err(error) => failures.push(format!("{address}: {error:#}")),
                 }
             }
-            let bundle = refreshed.ok_or_else(|| anyhow::anyhow!(
-                "all authenticated direct prekey fetches failed: {}", failures.join("; ")
-            ))?;
-            println!("Directly refreshed authenticated prekey for pinned peer {}", pinned.id);
-            println!("Signed prekey expires at {} Unix ms; persisted on this device only", bundle.expires_at_ms);
+            let bundle = refreshed.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "all authenticated direct prekey fetches failed: {}",
+                    failures.join("; ")
+                )
+            })?;
+            println!(
+                "Directly refreshed authenticated prekey for pinned peer {}",
+                pinned.id
+            );
+            println!(
+                "Signed prekey expires at {} Unix ms; persisted on this device only",
+                bundle.expires_at_ms
+            );
         }
-        Command::SendRatchet { dir, to, peer, no_auto_prekey } => {
+        Command::SendRatchet {
+            dir,
+            to,
+            peer,
+            no_auto_prekey,
+        } => {
             let mut plaintext = String::new();
             std::io::stdin().take(2049).read_to_string(&mut plaintext)?;
             let plaintext = Zeroizing::new(plaintext);
@@ -461,17 +696,24 @@ async fn main() -> Result<()> {
             let profile = load_profile(&dir, password_file)?;
             let pinned = profile.contact(&to)?;
             if !no_auto_prekey {
-                let outcome = aether_peer::prepare_ratchet_prekeys(
-                    &profile, &pinned, peer.as_deref(),
-                ).await?;
+                let outcome =
+                    aether_peer::prepare_ratchet_prekeys(&profile, &pinned, peer.as_deref())
+                        .await?;
                 eprintln!("Aether v2 prekey bootstrap: {outcome:?}");
             }
-            let packet = RatchetStore::open(&dir, profile.identity())?
-                .queue_with_cached_prekey(profile.identity(), &pinned, &plaintext,
-                    aether_peer::unix_time_ms()?)?;
-            println!("Queued v2 ratchet ciphertext locally: {}", packet.message_id);
+            let packet = RatchetStore::open(&dir, profile.identity())?.queue_with_cached_prekey(
+                profile.identity(),
+                &pinned,
+                &plaintext,
+                aether_peer::unix_time_ms()?,
+            )?;
+            println!(
+                "Queued v2 ratchet ciphertext locally: {}",
+                packet.message_id
+            );
             if let Some(address) = peer {
-                let (sent, remaining) = flush_ratchet_for(&profile, &pinned, Some(&address)).await?;
+                let (sent, remaining) =
+                    flush_ratchet_for(&profile, &pinned, Some(&address)).await?;
                 println!("v2 TCP: {sent} delivered; {remaining} queued after failed attempt(s)");
             }
         }
@@ -484,7 +726,9 @@ async fn main() -> Result<()> {
         Command::InboxRatchet { dir } => {
             let profile = load_profile(&dir, password_file)?;
             let messages = RatchetStore::open(&dir, profile.identity())?.inbox_messages()?;
-            if messages.is_empty() { println!("No ratcheted v2 messages on this device"); }
+            if messages.is_empty() {
+                println!("No ratcheted v2 messages on this device");
+            }
             for (id, from, text) in messages {
                 println!("v2 FROM {from} [{id}]\n{text}\n");
             }
@@ -500,22 +744,33 @@ async fn main() -> Result<()> {
             } else {
                 println!("Aether 2.2 local diagnostics: PASS");
                 println!("SQLCipher: unlocked; SQLite quick_check: ok");
-                println!("v2 outbox: {}, inbox: {}, accounts: {}, sessions: {}, cached prekeys: {}",
-                    report.outbox_packets, report.inbox_packets, report.accounts,
-                    report.sessions, report.cached_prekeys);
-                println!("This does not detect restored database snapshots or certify E2EE security.");
+                println!(
+                    "v2 outbox: {}, inbox: {}, accounts: {}, sessions: {}, cached prekeys: {}",
+                    report.outbox_packets,
+                    report.inbox_packets,
+                    report.accounts,
+                    report.sessions,
+                    report.cached_prekeys
+                );
+                println!(
+                    "This does not detect restored database snapshots or certify E2EE security."
+                );
             }
         }
         Command::StatusRatchet { dir, json } => {
             let profile = load_profile(&dir, password_file)?;
-            let (queued, delivered, received) = RatchetStore::open(&dir, profile.identity())?.counts()?;
+            let (queued, delivered, received) =
+                RatchetStore::open(&dir, profile.identity())?.counts()?;
             if json {
-                println!("{}", serde_json::json!({
-                    "schema": "aether.local-ratchet-status.v1",
-                    "queued": queued,
-                    "delivered": delivered,
-                    "received": received,
-                }));
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "schema": "aether.local-ratchet-status.v1",
+                        "queued": queued,
+                        "delivered": delivered,
+                        "received": received,
+                    })
+                );
             } else {
                 println!("Device-local ratchet v2: {queued} queued, {delivered} delivered, {received} received");
             }
@@ -525,22 +780,36 @@ async fn main() -> Result<()> {
             let store = RatchetStore::open(&dir, profile.identity())?;
             let audit = store.audit()?;
             let counts = store.counts()?;
-            println!("{}", serde_json::to_string(&ui_snapshot_json(&audit, counts))?);
+            println!(
+                "{}",
+                serde_json::to_string(&ui_snapshot_json(&audit, counts))?
+            );
         }
         Command::SetPeer { dir, to, address } => {
             let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?; // only persist routes for a pinned identity
             profile.store()?.set_peer_endpoint(&to, &address)?;
-            RatchetStore::open(&dir, profile.identity())?.wake_peer(&to, aether_peer::unix_time_ms()?)?;
+            RatchetStore::open(&dir, profile.identity())?
+                .wake_peer(&to, aether_peer::unix_time_ms()?)?;
             println!("Saved direct route to {to}: {address} on this device only.");
             println!("Note: the route is not cryptographic identity verification.");
         }
-        Command::AddRoute { dir, to, name, transport, address, priority } => {
+        Command::AddRoute {
+            dir,
+            to,
+            name,
+            transport,
+            address,
+            priority,
+        } => {
             let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?;
-            profile.store()?.upsert_route(&to, &name, &transport, &address, priority)?;
+            profile
+                .store()?
+                .upsert_route(&to, &name, &transport, &address, priority)?;
             if transport == "tcp" {
-                RatchetStore::open(&dir, profile.identity())?.wake_peer(&to, aether_peer::unix_time_ms()?)?;
+                RatchetStore::open(&dir, profile.identity())?
+                    .wake_peer(&to, aether_peer::unix_time_ms()?)?;
             }
             println!("Local route {name}: {transport}://{address} (priority {priority}) for {to}");
         }
@@ -554,9 +823,14 @@ async fn main() -> Result<()> {
             let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?;
             let routes = profile.store()?.routes_for(&to)?;
-            if routes.is_empty() { println!("No direct routes configured for {to}"); }
+            if routes.is_empty() {
+                println!("No direct routes configured for {to}");
+            }
             for route in routes {
-                println!("{}: {}://{} [priority {}]", route.name, route.scheme, route.address, route.priority);
+                println!(
+                    "{}: {}://{} [priority {}]",
+                    route.name, route.scheme, route.address, route.priority
+                );
             }
         }
         Command::Peer { dir, to } => {
@@ -567,7 +841,16 @@ async fn main() -> Result<()> {
                 None => println!("No direct route stored for {to}. Use set-peer."),
             }
         }
-        Command::Run { dir, bind, poll_ms, udp_bind, lan_discovery, discovery_port, discovery_target, announce_ms } => {
+        Command::Run {
+            dir,
+            bind,
+            poll_ms,
+            udp_bind,
+            lan_discovery,
+            discovery_port,
+            discovery_target,
+            announce_ms,
+        } => {
             if !lan_discovery && discovery_target.is_some() {
                 bail!("--discovery-target requires --lan-discovery");
             }
@@ -575,34 +858,61 @@ async fn main() -> Result<()> {
             let discovery = if lan_discovery {
                 let default_target = SocketAddr::V4(SocketAddrV4::new(GROUP, discovery_port));
                 let target = discovery_target.unwrap_or(default_target);
-                if !target.is_ipv4() { bail!("MVP 0.8 supports IPv4 discovery only"); }
+                if !target.is_ipv4() {
+                    bail!("MVP 0.8 supports IPv4 discovery only");
+                }
                 println!("Private LAN discovery enabled: fingerprints are not broadcast; source IP and traffic remain visible.");
                 Some(LanConfig {
                     listen_port: discovery_port,
                     target,
                     announce_every: Duration::from_millis(announce_ms),
                 })
-            } else { None };
+            } else {
+                None
+            };
             println!("Local-first daemon: no central connection or central message storage.");
             println!("Polling both local v1 and ratcheted v2 outboxes every {poll_ms} ms. Press Ctrl+C to stop.");
-            run_device_with_discovery(profile, &bind, udp_bind.as_deref(), Duration::from_millis(poll_ms), discovery).await?;
+            run_device_with_discovery(
+                profile,
+                &bind,
+                udp_bind.as_deref(),
+                Duration::from_millis(poll_ms),
+                discovery,
+            )
+            .await?;
         }
         Command::Flush { dir, to, peer } => {
             let profile = load_profile(&dir, password_file)?;
             let recipient = profile.contact(&to)?;
             let routes = match peer {
                 Some(address) => vec![PeerRoute {
-                    name: "manual-tcp".into(), scheme: "tcp".into(), address, priority: 0,
+                    name: "manual-tcp".into(),
+                    scheme: "tcp".into(),
+                    address,
+                    priority: 0,
                 }],
                 None => profile.store()?.routes_for(&to)?,
             };
-            if routes.is_empty() { anyhow::bail!("no direct routes; use add-route"); }
+            if routes.is_empty() {
+                anyhow::bail!("no direct routes; use add-route");
+            }
             let pending = profile.store()?.queued_for(&to)?;
-            if pending.is_empty() { println!("No locally queued messages for this peer."); return Ok(()); }
+            if pending.is_empty() {
+                println!("No locally queued messages for this peer.");
+                return Ok(());
+            }
             let transports = TransportRegistry::defaults();
             let mut delivered = 0;
             for envelope in &pending {
-                match send_over_routes(profile.identity(), envelope, &recipient, &routes, &transports).await {
+                match send_over_routes(
+                    profile.identity(),
+                    envelope,
+                    &recipient,
+                    &routes,
+                    &transports,
+                )
+                .await
+                {
                     Ok(route) => {
                         profile.store()?.mark_delivered(envelope)?;
                         delivered += 1;
@@ -611,7 +921,10 @@ async fn main() -> Result<()> {
                     Err(error) => eprintln!("Could not deliver {}: {error:#}", envelope.message_id),
                 }
             }
-            println!("Delivered {delivered}/{}; remaining ciphertext stays local.", pending.len());
+            println!(
+                "Delivered {delivered}/{}; remaining ciphertext stays local.",
+                pending.len()
+            );
         }
         Command::Listen { dir, bind } => {
             let profile = load_profile(&dir, password_file)?;
@@ -624,21 +937,34 @@ async fn main() -> Result<()> {
         Command::Inbox { dir } => {
             let profile = load_profile(&dir, password_file)?;
             let messages = profile.store()?.inbox()?;
-            if messages.is_empty() { println!("No received messages on this device."); }
+            if messages.is_empty() {
+                println!("No received messages on this device.");
+            }
             for message in messages {
                 let contact = match profile.contact(&message.from) {
                     Ok(c) => c,
-                    Err(_) => { eprintln!("Skipped message from missing contact {}", message.from); continue; }
+                    Err(_) => {
+                        eprintln!("Skipped message from missing contact {}", message.from);
+                        continue;
+                    }
                 };
                 match decrypt_message(profile.identity(), &contact, &message) {
-                    Ok(plaintext) => println!("FROM {} [{}]\n{}\n", message.from, message.message_id, plaintext),
-                    Err(error) => eprintln!("Rejected local packet {}: {error:#}", message.message_id),
+                    Ok(plaintext) => println!(
+                        "FROM {} [{}]\n{}\n",
+                        message.from, message.message_id, plaintext
+                    ),
+                    Err(error) => {
+                        eprintln!("Rejected local packet {}: {error:#}", message.message_id)
+                    }
                 }
             }
         }
         Command::Status { dir } => {
             let count = load_profile(&dir, password_file)?.store()?.counts()?;
-            println!("On this device: {} queued, {} delivered, {} received", count.queued, count.delivered, count.received);
+            println!(
+                "On this device: {} queued, {} delivered, {} received",
+                count.queued, count.delivered, count.received
+            );
         }
     }
     Ok(())
@@ -651,8 +977,11 @@ mod diagnostics_tests {
     #[test]
     fn ui_snapshot_exports_aggregates_only() {
         let audit = aether_ratchet::RatchetAudit {
-            outbox_packets: 7, inbox_packets: 3, accounts: 1,
-            sessions: 2, cached_prekeys: 4,
+            outbox_packets: 7,
+            inbox_packets: 3,
+            accounts: 1,
+            sessions: 2,
+            cached_prekeys: 4,
         };
         let obj = ui_snapshot_json(&audit, (2, 5, 3));
         assert_eq!(obj["schema"], "aether.local-ui-snapshot.v1");
@@ -661,17 +990,32 @@ mod diagnostics_tests {
         assert_eq!(obj["ratchet"]["sessions"], 2);
         assert_eq!(obj.as_object().unwrap().len(), 7);
         let encoded = obj.to_string();
-        for forbidden in ["private_key", "identity", "message_id", "plaintext",
-                          "contact", "peer_id", "profile_dir", "ip_address", "route"] {
-            assert!(!encoded.contains(forbidden), "unexpected field: {forbidden}");
+        for forbidden in [
+            "private_key",
+            "identity",
+            "message_id",
+            "plaintext",
+            "contact",
+            "peer_id",
+            "profile_dir",
+            "ip_address",
+            "route",
+        ] {
+            assert!(
+                !encoded.contains(forbidden),
+                "unexpected field: {forbidden}"
+            );
         }
     }
 
     #[test]
     fn json_diagnostics_emit_only_known_aggregate_fields() {
         let audit = aether_ratchet::RatchetAudit {
-            outbox_packets: 4, inbox_packets: 2, accounts: 1,
-            sessions: 3, cached_prekeys: 5,
+            outbox_packets: 4,
+            inbox_packets: 2,
+            accounts: 1,
+            sessions: 3,
+            cached_prekeys: 5,
         };
         let value = doctor_json(&audit);
         assert_eq!(value["schema"], "aether.local-diagnostics.v1");
@@ -679,8 +1023,18 @@ mod diagnostics_tests {
         assert_eq!(value["database"]["quick_check"], "ok");
         assert_eq!(value["status"], "ok");
         let encoded = serde_json::to_string(&value).unwrap();
-        for forbidden in ["private_key", "message_plaintext", "contacts", "peer_ids", "profile_dir", "ip_address"] {
-            assert!(!encoded.contains(forbidden), "unexpected diagnostic field: {forbidden}");
+        for forbidden in [
+            "private_key",
+            "message_plaintext",
+            "contacts",
+            "peer_ids",
+            "profile_dir",
+            "ip_address",
+        ] {
+            assert!(
+                !encoded.contains(forbidden),
+                "unexpected diagnostic field: {forbidden}"
+            );
         }
         assert_eq!(value.as_object().unwrap().len(), 6);
     }

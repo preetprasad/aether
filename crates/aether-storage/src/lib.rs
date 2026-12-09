@@ -1,11 +1,15 @@
 //! Per-device SQLite persistence. NO central service or server database.
 //! Only encrypted envelopes enter message rows; keys remain in the local profile.
 mod cipher;
-pub use cipher::migrate_storage;
 use aether_core::{Envelope, Identity};
 use anyhow::{bail, Context, Result};
+pub use cipher::migrate_storage;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::{net::SocketAddr, path::Path, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 pub struct LocalStore {
     db: Connection,
@@ -42,14 +46,18 @@ const MAX_BACKOFF_MS: u64 = 60_000;
 const INITIAL_BACKOFF_MS: u64 = 1_000;
 
 fn current_time_ms() -> Result<u64> {
-    Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)
+    Ok(u64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+    )?)
 }
 
 /// 1s, 2s, 4s, ..., capped at 60s with up to 20% deterministic jitter.
 /// The same message gets consistent jitter across device restarts.
 pub fn retry_delay_ms(failed_attempts: u32, message_id: &str) -> u64 {
     let exponent = failed_attempts.saturating_sub(1).min(16);
-    let base = INITIAL_BACKOFF_MS.saturating_mul(1u64 << exponent).min(MAX_BACKOFF_MS);
+    let base = INITIAL_BACKOFF_MS
+        .saturating_mul(1u64 << exponent)
+        .min(MAX_BACKOFF_MS);
     // Deterministic, non-cryptographic desynchronization; not used in security decisions.
     let hash = message_id.bytes().fold(0xcbf29ce484222325u64, |n, b| {
         (n ^ u64::from(b)).wrapping_mul(0x100000001b3)
@@ -89,7 +97,7 @@ impl LocalStore {
              CREATE INDEX IF NOT EXISTS peer_route_order
                 ON peer_routes(peer_id, priority, name);
              CREATE INDEX IF NOT EXISTS outgoing_queue
-               ON envelopes(direction, status, peer_id, sent_at_ms);"
+               ON envelopes(direction, status, peer_id, sent_at_ms);",
         )?;
         // Idempotent migrations for existing MVP 0.2 device databases.
         // Never delete/rewrite previous messages during migration.
@@ -103,7 +111,9 @@ impl LocalStore {
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             if !names.iter().any(|name| name == column) {
-                db.execute_batch(&format!("ALTER TABLE envelopes ADD COLUMN {column} {definition}"))?;
+                db.execute_batch(&format!(
+                    "ALTER TABLE envelopes ADD COLUMN {column} {definition}"
+                ))?;
             }
         }
         // v0.7: manually pinned routes never expire; discovered routes expire.
@@ -114,7 +124,9 @@ impl LocalStore {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         if !route_columns.iter().any(|column| column == "expires_at_ms") {
-            db.execute_batch("ALTER TABLE peer_routes ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0")?;
+            db.execute_batch(
+                "ALTER TABLE peer_routes ADD COLUMN expires_at_ms INTEGER NOT NULL DEFAULT 0",
+            )?;
         }
         // v0.3 stored one TCP endpoint per peer. Retain the original table
         // for older CLI callers and migrate that address without deletion.
@@ -122,7 +134,7 @@ impl LocalStore {
             "INSERT OR IGNORE INTO peer_routes(peer_id,name,scheme,address,priority)
              SELECT peer_id,'legacy-tcp','tcp',address,100 FROM peer_endpoints;
              CREATE INDEX IF NOT EXISTS due_outgoing
-              ON envelopes(direction, status, next_attempt_ms, sent_at_ms);"
+              ON envelopes(direction, status, next_attempt_ms, sent_at_ms);",
         )?;
         Ok(Self { db })
     }
@@ -133,7 +145,12 @@ impl LocalStore {
         self.db.execute(
             "INSERT INTO envelopes(message_id,direction,peer_id,envelope_json,status,sent_at_ms)
              VALUES (?1,'out',?2,?3,'queued',?4)",
-            params![envelope.message_id, envelope.to, serde_json::to_string(envelope)?, envelope.sent_at_ms],
+            params![
+                envelope.message_id,
+                envelope.to,
+                serde_json::to_string(envelope)?,
+                envelope.sent_at_ms
+            ],
         )?;
         Ok(())
     }
@@ -147,11 +164,17 @@ impl LocalStore {
              VALUES (?1,'in',?2,?3,'received',?4)",
             params![envelope.message_id, envelope.from, serialized, envelope.sent_at_ms],
         )?;
-        if inserted == 1 { return Ok(true); }
-        let existing: Option<String> = self.db.query_row(
-            "SELECT envelope_json FROM envelopes WHERE message_id=?1",
-            params![envelope.message_id], |row| row.get(0),
-        ).optional()?;
+        if inserted == 1 {
+            return Ok(true);
+        }
+        let existing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT envelope_json FROM envelopes WHERE message_id=?1",
+                params![envelope.message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         match existing {
             Some(previous) if previous == serialized => Ok(false),
             _ => bail!("message ID collision or altered retransmission"),
@@ -162,18 +185,35 @@ impl LocalStore {
         let mut stmt = self.db.prepare(
             "SELECT envelope_json FROM envelopes
              WHERE direction='out' AND status='queued' AND peer_id=?1
-             ORDER BY sent_at_ms, message_id"
+             ORDER BY sent_at_ms, message_id",
         )?;
         let rows = stmt.query_map(params![recipient_id], |r| r.get::<_, String>(0))?;
         let mut result = Vec::new();
-        for row in rows { result.push(serde_json::from_str(&row?)?); }
+        for row in rows {
+            result.push(serde_json::from_str(&row?)?);
+        }
         Ok(result)
     }
 
     /// A caller names each route so priorities/addresses can be changed
     /// without touching identity keys or any queued encrypted envelopes.
-    pub fn upsert_route(&self, peer_id: &str, name: &str, scheme: &str, address: &str, priority: u32) -> Result<()> {
-        self.store_route(peer_id, name, scheme, address, priority, 0, current_time_ms()?)?;
+    pub fn upsert_route(
+        &self,
+        peer_id: &str,
+        name: &str,
+        scheme: &str,
+        address: &str,
+        priority: u32,
+    ) -> Result<()> {
+        self.store_route(
+            peer_id,
+            name,
+            scheme,
+            address,
+            priority,
+            0,
+            current_time_ms()?,
+        )?;
         Ok(())
     }
 
@@ -181,24 +221,56 @@ impl LocalStore {
     /// No peer identity, ciphertext or key is written to a central service.
     /// Returns true only if a route is new, different or previously expired.
     pub fn upsert_discovered_route(
-        &self, peer_id: &str, name: &str, scheme: &str, address: &str,
-        priority: u32, now_ms: u64, ttl_ms: u64,
+        &self,
+        peer_id: &str,
+        name: &str,
+        scheme: &str,
+        address: &str,
+        priority: u32,
+        now_ms: u64,
+        ttl_ms: u64,
     ) -> Result<bool> {
-        if !(5_000..=120_000).contains(&ttl_ms) { bail!("invalid discovered-route TTL"); }
-        let expiry = now_ms.checked_add(ttl_ms).context("route expiry overflow")?;
-        self.store_route(peer_id, name, scheme, address, priority, i64::try_from(expiry)?, now_ms)
+        if !(5_000..=120_000).contains(&ttl_ms) {
+            bail!("invalid discovered-route TTL");
+        }
+        let expiry = now_ms
+            .checked_add(ttl_ms)
+            .context("route expiry overflow")?;
+        self.store_route(
+            peer_id,
+            name,
+            scheme,
+            address,
+            priority,
+            i64::try_from(expiry)?,
+            now_ms,
+        )
     }
 
     fn store_route(
-        &self, peer_id: &str, name: &str, scheme: &str, address: &str,
-        priority: u32, expiry: i64, now_ms: u64,
+        &self,
+        peer_id: &str,
+        name: &str,
+        scheme: &str,
+        address: &str,
+        priority: u32,
+        expiry: i64,
+        now_ms: u64,
     ) -> Result<bool> {
         validate_peer_id(peer_id)?;
         validate_route_name(name)?;
-        if !matches!(scheme, "tcp" | "udp") { bail!("unsupported transport: {scheme}"); }
-        if priority > 100_000 { bail!("priority must be 0..=100000"); }
-        let socket: SocketAddr = address.parse().context("route must be numeric IP:port (or [IPv6]:port)")?;
-        if socket.port() == 0 { bail!("route port cannot be zero"); }
+        if !matches!(scheme, "tcp" | "udp") {
+            bail!("unsupported transport: {scheme}");
+        }
+        if priority > 100_000 {
+            bail!("priority must be 0..=100000");
+        }
+        let socket: SocketAddr = address
+            .parse()
+            .context("route must be numeric IP:port (or [IPv6]:port)")?;
+        if socket.port() == 0 {
+            bail!("route port cannot be zero");
+        }
         let address = socket.to_string();
         let previous: Option<(String, String, u32, i64)> = self.db.query_row(
             "SELECT scheme,address,priority,expires_at_ms FROM peer_routes WHERE peer_id=?1 AND name=?2",
@@ -207,8 +279,10 @@ impl LocalStore {
         let updated_path = match previous {
             None => true,
             Some((old_scheme, old_address, old_priority, old_expiry)) => {
-                old_scheme != scheme || old_address != address || old_priority != priority ||
-                    (old_expiry != 0 && old_expiry <= i64::try_from(now_ms)?)
+                old_scheme != scheme
+                    || old_address != address
+                    || old_priority != priority
+                    || (old_expiry != 0 && old_expiry <= i64::try_from(now_ms)?)
             }
         };
         self.db.execute(
@@ -232,10 +306,16 @@ impl LocalStore {
     pub fn remove_route(&self, peer_id: &str, name: &str) -> Result<()> {
         validate_peer_id(peer_id)?;
         validate_route_name(name)?;
-        self.db.execute("DELETE FROM peer_routes WHERE peer_id=?1 AND name=?2", params![peer_id, name])?;
+        self.db.execute(
+            "DELETE FROM peer_routes WHERE peer_id=?1 AND name=?2",
+            params![peer_id, name],
+        )?;
         // Old endpoint table is legacy only; don't resurrect deleted routes after restart.
         if name == "legacy-tcp" {
-            self.db.execute("DELETE FROM peer_endpoints WHERE peer_id=?1", params![peer_id])?;
+            self.db.execute(
+                "DELETE FROM peer_endpoints WHERE peer_id=?1",
+                params![peer_id],
+            )?;
         }
         Ok(())
     }
@@ -245,14 +325,19 @@ impl LocalStore {
         let mut stmt = self.db.prepare(
             "SELECT name,scheme,address,priority FROM peer_routes
              WHERE peer_id=?1 AND (expires_at_ms=0 OR expires_at_ms>?2)
-             ORDER BY priority,name"
+             ORDER BY priority,name",
         )?;
-        let rows = stmt.query_map(params![peer_id, i64::try_from(current_time_ms()?)?], |row| {
-            Ok(PeerRoute {
-                name: row.get(0)?, scheme: row.get(1)?,
-                address: row.get(2)?, priority: row.get(3)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![peer_id, i64::try_from(current_time_ms()?)?],
+            |row| {
+                Ok(PeerRoute {
+                    name: row.get(0)?,
+                    scheme: row.get(1)?,
+                    address: row.get(2)?,
+                    priority: row.get(3)?,
+                })
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -269,10 +354,14 @@ impl LocalStore {
 
     pub fn peer_endpoint(&self, peer_id: &str) -> Result<Option<String>> {
         validate_peer_id(peer_id)?;
-        self.db.query_row(
-            "SELECT address FROM peer_routes WHERE peer_id=?1 AND name='legacy-tcp'",
-            params![peer_id], |row| row.get(0),
-        ).optional().map_err(Into::into)
+        self.db
+            .query_row(
+                "SELECT address FROM peer_routes WHERE peer_id=?1 AND name='legacy-tcp'",
+                params![peer_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// List up to `limit` queued envelopes with a configured address whose
@@ -284,7 +373,7 @@ impl LocalStore {
              WHERE e.direction='out' AND e.status='queued' AND e.next_attempt_ms <= ?1
                AND EXISTS (SELECT 1 FROM peer_routes p WHERE p.peer_id=e.peer_id
                            AND (p.expires_at_ms=0 OR p.expires_at_ms>?1))
-             ORDER BY e.next_attempt_ms, e.sent_at_ms, e.message_id LIMIT ?2"
+             ORDER BY e.next_attempt_ms, e.sent_at_ms, e.message_id LIMIT ?2",
         )?;
         let limit = i64::try_from(limit.min(256))?;
         let now = i64::try_from(now_ms)?;
@@ -298,10 +387,13 @@ impl LocalStore {
             let (json, attempts) = row?;
             let envelope: Envelope = serde_json::from_str(&json)?;
             let routes = self.routes_for(&envelope.to)?;
-            let Some(first) = routes.first() else { continue; };
+            let Some(first) = routes.first() else {
+                continue;
+            };
             items.push(DueDelivery {
                 address: first.address.clone(),
-                envelope, routes,
+                envelope,
+                routes,
                 previous_attempts: u32::try_from(attempts)?,
             });
         }
@@ -312,12 +404,18 @@ impl LocalStore {
     /// was already delivered, don't bring it back into the retry queue.
     /// Compare-and-swap attempt count avoids clobbering a concurrent worker.
     pub fn record_failed_attempt(&self, e: &Envelope, now_ms: u64) -> Result<Option<u64>> {
-        let previous: Option<i64> = self.db.query_row(
-            "SELECT attempt_count FROM envelopes
+        let previous: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT attempt_count FROM envelopes
              WHERE message_id=?1 AND peer_id=?2 AND direction='out' AND status='queued'",
-            params![e.message_id, e.to], |row| row.get(0),
-        ).optional()?;
-        let Some(previous) = previous else { return Ok(None); };
+                params![e.message_id, e.to],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(previous) = previous else {
+            return Ok(None);
+        };
         let attempts = previous.saturating_add(1).min(1_000_000);
         let next = now_ms.saturating_add(retry_delay_ms(u32::try_from(attempts)?, &e.message_id));
         let changed = self.db.execute(
@@ -337,13 +435,19 @@ impl LocalStore {
                AND status='queued' AND envelope_json=?3",
             params![e.message_id, e.to, serde_json::to_string(e)?],
         )?;
-        if n == 1 { return Ok(()); }
+        if n == 1 {
+            return Ok(());
+        }
         // Multiple concurrent authenticated retries may receive valid receipts.
-        let state: Option<String> = self.db.query_row(
-            "SELECT status FROM envelopes
+        let state: Option<String> = self
+            .db
+            .query_row(
+                "SELECT status FROM envelopes
              WHERE message_id=?1 AND peer_id=?2 AND direction='out' AND envelope_json=?3",
-            params![e.message_id, e.to, serde_json::to_string(e)?], |row| row.get(0),
-        ).optional()?;
+                params![e.message_id, e.to, serde_json::to_string(e)?],
+                |row| row.get(0),
+            )
+            .optional()?;
         if state.as_deref() != Some("delivered") {
             bail!("outgoing message missing or not queued; cannot mark delivered");
         }
@@ -353,11 +457,13 @@ impl LocalStore {
     pub fn inbox(&self) -> Result<Vec<Envelope>> {
         let mut stmt = self.db.prepare(
             "SELECT envelope_json FROM envelopes WHERE direction='in'
-             ORDER BY sent_at_ms, message_id"
+             ORDER BY sent_at_ms, message_id",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut result = Vec::new();
-        for row in rows { result.push(serde_json::from_str(&row?)?); }
+        for row in rows {
+            result.push(serde_json::from_str(&row?)?);
+        }
         Ok(result)
     }
 
@@ -365,7 +471,8 @@ impl LocalStore {
         let count = |direction: &str, status: &str| -> Result<u64> {
             Ok(self.db.query_row(
                 "SELECT COUNT(*) FROM envelopes WHERE direction=?1 AND status=?2",
-                params![direction, status], |r| r.get(0),
+                params![direction, status],
+                |r| r.get(0),
             )?)
         };
         Ok(Counts {
@@ -377,7 +484,12 @@ impl LocalStore {
 }
 
 fn validate_route_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > 40 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
+    if name.is_empty()
+        || name.len() > 40
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
         bail!("route name must have 1..=40 ASCII letters, digits, - or _");
     }
     Ok(())
@@ -394,8 +506,8 @@ fn validate_peer_id(id: &str) -> Result<()> {
 mod tests {
     use super::*;
     use aether_core::{encrypt_message, Identity};
-    use tempfile::tempdir;
     use std::fs;
+    use tempfile::tempdir;
 
     #[test]
     fn local_outbox_survives_reopen_and_only_stores_ciphertext() {
@@ -409,9 +521,14 @@ mod tests {
             assert_eq!(store.counts().unwrap().queued, 1);
         }
         let store = LocalStore::open(temp.path(), &alice).unwrap();
-        assert_eq!(store.queued_for(&bob.contact_card().unwrap().id).unwrap(), vec![e.clone()]);
+        assert_eq!(
+            store.queued_for(&bob.contact_card().unwrap().id).unwrap(),
+            vec![e.clone()]
+        );
         let bytes = fs::read(temp.path().join("messages.sqlite3")).unwrap();
-        assert!(!bytes.windows(b"private hello".len()).any(|slice| slice == b"private hello"));
+        assert!(!bytes
+            .windows(b"private hello".len())
+            .any(|slice| slice == b"private hello"));
         store.mark_delivered(&e).unwrap();
         assert_eq!(store.counts().unwrap().delivered, 1);
         assert_eq!(store.counts().unwrap().queued, 0);
@@ -451,7 +568,10 @@ mod tests {
             assert!(store.due_outgoing(10_000, 16).unwrap().is_empty());
         }
         let store = LocalStore::open(temp.path(), &alice).unwrap();
-        assert_eq!(store.peer_endpoint(&peer_id).unwrap(), Some("127.0.0.1:7878".into()));
+        assert_eq!(
+            store.peer_endpoint(&peer_id).unwrap(),
+            Some("127.0.0.1:7878".into())
+        );
         assert!(store.due_outgoing(10_999, 16).unwrap().is_empty());
         assert_eq!(store.due_outgoing(11_201, 16).unwrap().len(), 1);
         store.mark_delivered(&e).unwrap();
@@ -488,9 +608,14 @@ mod tests {
             let store = LocalStore::open(temp.path(), &alice).unwrap();
             store.queue_outgoing(&e).unwrap();
             store.set_peer_endpoint(&peer, "127.0.0.1:4441").unwrap();
-            store.upsert_route(&peer, "fast-udp", "udp", "127.0.0.1:4442", 10).unwrap();
+            store
+                .upsert_route(&peer, "fast-udp", "udp", "127.0.0.1:4442", 10)
+                .unwrap();
             let routes = store.routes_for(&peer).unwrap();
-            assert_eq!(routes.iter().map(|r| r.scheme.as_str()).collect::<Vec<_>>(), vec!["udp", "tcp"]);
+            assert_eq!(
+                routes.iter().map(|r| r.scheme.as_str()).collect::<Vec<_>>(),
+                vec!["udp", "tcp"]
+            );
         }
         let store = LocalStore::open(temp.path(), &alice).unwrap();
         let pending = store.due_outgoing(1_000_000, 10).unwrap();
@@ -508,15 +633,41 @@ mod tests {
         let bob = Identity::generate();
         let peer = bob.contact_card().unwrap().id;
         let store = LocalStore::open(root.path(), &alice).unwrap();
-        let envelope = aether_core::encrypt_message(&alice, &bob.contact_card().unwrap(), "later").unwrap();
+        let envelope =
+            aether_core::encrypt_message(&alice, &bob.contact_card().unwrap(), "later").unwrap();
         store.queue_outgoing(&envelope).unwrap();
         let now = current_time_ms().unwrap();
-        assert!(store.upsert_discovered_route(&peer,"lan-tcp","tcp","127.0.0.1:17878",30,now,45_000).unwrap());
-        assert!(store.record_failed_attempt(&envelope, now).unwrap().is_some());
-        assert!(!store.upsert_discovered_route(&peer,"lan-tcp","tcp","127.0.0.1:17878",30,now+1000,45_000).unwrap());
-        assert!(store.due_outgoing(now+100,5).unwrap().is_empty());
-        assert!(store.upsert_discovered_route(&peer,"lan-tcp","tcp","127.0.0.1:17879",30,now+1001,45_000).unwrap());
-        assert_eq!(store.due_outgoing(now+1001,5).unwrap().len(),1);
+        assert!(store
+            .upsert_discovered_route(&peer, "lan-tcp", "tcp", "127.0.0.1:17878", 30, now, 45_000)
+            .unwrap());
+        assert!(store
+            .record_failed_attempt(&envelope, now)
+            .unwrap()
+            .is_some());
+        assert!(!store
+            .upsert_discovered_route(
+                &peer,
+                "lan-tcp",
+                "tcp",
+                "127.0.0.1:17878",
+                30,
+                now + 1000,
+                45_000
+            )
+            .unwrap());
+        assert!(store.due_outgoing(now + 100, 5).unwrap().is_empty());
+        assert!(store
+            .upsert_discovered_route(
+                &peer,
+                "lan-tcp",
+                "tcp",
+                "127.0.0.1:17879",
+                30,
+                now + 1001,
+                45_000
+            )
+            .unwrap());
+        assert_eq!(store.due_outgoing(now + 1001, 5).unwrap().len(), 1);
     }
 
     #[test]
@@ -527,11 +678,13 @@ mod tests {
         let peer = bob.contact_card().unwrap().id;
         let store = LocalStore::open(root.path(), &alice).unwrap();
         let prior = current_time_ms().unwrap() - 60_000;
-        assert!(store.upsert_discovered_route(
-            &peer,"lan-tcp","tcp","127.0.0.1:7878",30,prior,5_000,
-        ).unwrap());
+        assert!(store
+            .upsert_discovered_route(&peer, "lan-tcp", "tcp", "127.0.0.1:7878", 30, prior, 5_000,)
+            .unwrap());
         assert!(store.routes_for(&peer).unwrap().is_empty());
-        store.upsert_route(&peer,"manual","tcp","127.0.0.1:7878",100).unwrap();
+        store
+            .upsert_route(&peer, "manual", "tcp", "127.0.0.1:7878", 100)
+            .unwrap();
         let routes = store.routes_for(&peer).unwrap();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].name, "manual");
@@ -547,16 +700,23 @@ mod tests {
         {
             let store = LocalStore::open(dir.path(), &alice).unwrap();
             store.queue_outgoing(&message).unwrap();
-            store.upsert_route(&peer, "backup", "tcp", "127.0.0.1:7788", 10).unwrap();
+            store
+                .upsert_route(&peer, "backup", "tcp", "127.0.0.1:7788", 10)
+                .unwrap();
         }
         let contents = fs::read(dir.path().join("messages.sqlite3")).unwrap();
         assert!(!contents.starts_with(b"SQLite format 3\0"));
-        assert!(!contents.windows(peer.len()).any(|part| part == peer.as_bytes()));
+        assert!(!contents
+            .windows(peer.len())
+            .any(|part| part == peer.as_bytes()));
         assert!(!contents.windows(14).any(|part| part == b"127.0.0.1:7788"));
         assert!(LocalStore::open(dir.path(), &bob).is_err());
         let reopened = LocalStore::open(dir.path(), &alice).unwrap();
         assert_eq!(reopened.queued_for(&peer).unwrap(), vec![message]);
-        assert_eq!(reopened.routes_for(&peer).unwrap()[0].address, "127.0.0.1:7788");
+        assert_eq!(
+            reopened.routes_for(&peer).unwrap()[0].address,
+            "127.0.0.1:7788"
+        );
     }
 
     #[test]
@@ -564,19 +724,33 @@ mod tests {
         let dir = tempdir().unwrap();
         let alice = Identity::generate();
         let legacy = Connection::open(dir.path().join("messages.sqlite3")).unwrap();
-        legacy.execute_batch("CREATE TABLE envelopes (
+        legacy
+            .execute_batch(
+                "CREATE TABLE envelopes (
             message_id TEXT PRIMARY KEY, direction TEXT, peer_id TEXT,
             envelope_json TEXT, status TEXT, sent_at_ms INTEGER
-        );").unwrap();
+        );",
+            )
+            .unwrap();
         drop(legacy);
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir.path().join("messages.sqlite3"), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(
+                dir.path().join("messages.sqlite3"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
         }
         assert!(LocalStore::open(dir.path(), &alice).is_err());
         migrate_storage(dir.path(), &alice).unwrap();
-        assert!(!fs::read(dir.path().join("messages.sqlite3")).unwrap().starts_with(b"SQLite format 3\0"));
-        assert!(!dir.path().join("messages.sqlite3.legacy-plaintext").exists());
+        assert!(!fs::read(dir.path().join("messages.sqlite3"))
+            .unwrap()
+            .starts_with(b"SQLite format 3\0"));
+        assert!(!dir
+            .path()
+            .join("messages.sqlite3.legacy-plaintext")
+            .exists());
         assert!(LocalStore::open(dir.path(), &alice).is_ok());
         // Idempotent command is safe when the database is already encrypted.
         migrate_storage(dir.path(), &alice).unwrap();
@@ -590,16 +764,32 @@ mod tests {
         let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "keep me").unwrap();
         {
             let db = Connection::open(temp.path().join("messages.sqlite3")).unwrap();
-            db.execute_batch("CREATE TABLE envelopes (
+            db.execute_batch(
+                "CREATE TABLE envelopes (
                 message_id TEXT PRIMARY KEY, direction TEXT NOT NULL, peer_id TEXT NOT NULL,
                 envelope_json TEXT NOT NULL, status TEXT NOT NULL, sent_at_ms INTEGER NOT NULL
-            );").unwrap();
-            db.execute("INSERT INTO envelopes VALUES (?1, 'out', ?2, ?3, 'queued', ?4)",
-                params![e.message_id, e.to, serde_json::to_string(&e).unwrap(), e.sent_at_ms]).unwrap();
+            );",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO envelopes VALUES (?1, 'out', ?2, ?3, 'queued', ?4)",
+                params![
+                    e.message_id,
+                    e.to,
+                    serde_json::to_string(&e).unwrap(),
+                    e.sent_at_ms
+                ],
+            )
+            .unwrap();
         }
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(temp.path().join("messages.sqlite3"), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(
+                temp.path().join("messages.sqlite3"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
         }
         assert!(LocalStore::open(temp.path(), &alice).is_err());
         migrate_storage(temp.path(), &alice).unwrap();

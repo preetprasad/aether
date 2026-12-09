@@ -22,17 +22,23 @@ pub struct ProbeBenchmarkReport {
 /// Nearest-rank percentiles, including successful samples only. Failures must
 /// always be reported separately; never report a fast percentile while hiding
 /// many timeouts. No keys, fingerprints, IPs or message payloads are captured.
-pub fn summarize_probes(samples: &[Option<Duration>]) -> Result<ProbeBenchmarkReport, &'static str> {
+pub fn summarize_probes(
+    samples: &[Option<Duration>],
+) -> Result<ProbeBenchmarkReport, &'static str> {
     if samples.is_empty() || samples.len() > MAX_PROBE_SAMPLES {
         return Err("probe benchmark requires 1..=20 samples");
     }
-    let mut elapsed: Vec<u64> = samples.iter().flatten().map(|d| {
-        u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
-    }).collect();
+    let mut elapsed: Vec<u64> = samples
+        .iter()
+        .flatten()
+        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+        .collect();
     elapsed.sort_unstable();
     let n = elapsed.len();
     let rank = |pct: usize| -> Option<u64> {
-        if n == 0 { return None; }
+        if n == 0 {
+            return None;
+        }
         let index = (pct * n).div_ceil(100).saturating_sub(1);
         elapsed.get(index).copied()
     };
@@ -43,7 +49,9 @@ pub fn summarize_probes(samples: &[Option<Duration>]) -> Result<ProbeBenchmarkRe
         succeeded: n,
         failed: samples.len() - n,
         min_us: elapsed.first().copied(),
-        p50_us: rank(50), p95_us: rank(95), p99_us: rank(99),
+        p50_us: rank(50),
+        p95_us: rank(95),
+        p99_us: rank(99),
         max_us: elapsed.last().copied(),
     })
 }
@@ -53,23 +61,41 @@ mod tests {
     use super::*;
     #[test]
     fn nearest_rank_is_deterministic() {
-        let samples: Vec<_> = (1..=20).rev().map(|i| Some(Duration::from_micros(i))).collect();
+        let samples: Vec<_> = (1..=20)
+            .rev()
+            .map(|i| Some(Duration::from_micros(i)))
+            .collect();
         let report = summarize_probes(&samples).unwrap();
-        assert_eq!((report.p50_us, report.p95_us, report.p99_us), (Some(10), Some(19), Some(20)));
+        assert_eq!(
+            (report.p50_us, report.p95_us, report.p99_us),
+            (Some(10), Some(19), Some(20))
+        );
         assert_eq!((report.min_us, report.max_us), (Some(1), Some(20)));
     }
     #[test]
     fn failure_only_has_no_misleading_latency() {
         let report = summarize_probes(&[None, None]).unwrap();
-        assert_eq!((report.requested, report.succeeded, report.failed), (2, 0, 2));
-        assert_eq!((report.min_us, report.p50_us, report.p95_us, report.p99_us), (None,None,None,None));
+        assert_eq!(
+            (report.requested, report.succeeded, report.failed),
+            (2, 0, 2)
+        );
+        assert_eq!(
+            (report.min_us, report.p50_us, report.p95_us, report.p99_us),
+            (None, None, None, None)
+        );
     }
     #[test]
     fn partial_success_reports_all_failures() {
         let report = summarize_probes(&[
-            Some(Duration::from_millis(4)), None, Some(Duration::from_millis(10))
-        ]).unwrap();
-        assert_eq!((report.requested, report.succeeded, report.failed), (3,2,1));
+            Some(Duration::from_millis(4)),
+            None,
+            Some(Duration::from_millis(10)),
+        ])
+        .unwrap();
+        assert_eq!(
+            (report.requested, report.succeeded, report.failed),
+            (3, 2, 1)
+        );
         assert_eq!(report.p50_us, Some(4000));
         assert_eq!(report.p99_us, Some(10000));
     }
@@ -118,9 +144,12 @@ impl DeliveryTiming {
             schema: "aether.bench.delivery.v1",
             metric: "one_stored_ratchet_packet_direct_noise_tcp",
             outcome,
-            tcp_connect_us: None, noise_handshake_us: None,
-            send_and_receipt_wait_us: None, receipt_verification_us: None,
-            local_receipt_commit_us: None, total_active_us: None,
+            tcp_connect_us: None,
+            noise_handshake_us: None,
+            send_and_receipt_wait_us: None,
+            receipt_verification_us: None,
+            local_receipt_commit_us: None,
+            total_active_us: None,
         }
     }
 
@@ -129,15 +158,22 @@ impl DeliveryTiming {
     /// authenticity; successful delivery still requires a verified receipt.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.schema != "aether.bench.delivery.v1"
-            || self.metric != "one_stored_ratchet_packet_direct_noise_tcp" {
+            || self.metric != "one_stored_ratchet_packet_direct_noise_tcp"
+        {
             return Err("unknown delivery report schema or metric");
         }
-        let phases = [self.tcp_connect_us, self.noise_handshake_us,
-            self.send_and_receipt_wait_us, self.receipt_verification_us,
-            self.local_receipt_commit_us];
+        let phases = [
+            self.tcp_connect_us,
+            self.noise_handshake_us,
+            self.send_and_receipt_wait_us,
+            self.receipt_verification_us,
+            self.local_receipt_commit_us,
+        ];
         match self.outcome {
             "delivered" => {
-                let total = self.total_active_us.ok_or("delivered report missing total")?;
+                let total = self
+                    .total_active_us
+                    .ok_or("delivered report missing total")?;
                 let mut required: u128 = 0;
                 for phase in phases {
                     required += u128::from(phase.ok_or("delivered report missing a phase")?);
@@ -177,7 +213,13 @@ mod delivery_tests {
         assert!(report.total_active_us.is_none());
         assert!(report.receipt_verification_us.is_none());
         let json = serde_json::to_string(&report).unwrap();
-        for key in ["private_key", "message_id", "fingerprint", "ip_address", "plaintext"] {
+        for key in [
+            "private_key",
+            "message_id",
+            "fingerprint",
+            "ip_address",
+            "plaintext",
+        ] {
             assert!(!json.contains(key));
         }
         assert!(json.contains("\"outcome\":\"no_route\""));

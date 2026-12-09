@@ -31,18 +31,21 @@ type Frames = Framed<TcpStream, LengthDelimitedCodec>;
 fn peer_static(card: &ContactCard) -> Result<[u8; 32]> {
     card.verify()?;
     Ok(hex::decode(&card.encryption_public)?
-        .try_into().map_err(|_| anyhow!("invalid contact X25519 key length"))?)
+        .try_into()
+        .map_err(|_| anyhow!("invalid contact X25519 key length"))?)
 }
 
 async fn put(frames: &mut Frames, bytes: &[u8]) -> Result<()> {
     timeout(FRAME_TIMEOUT, frames.send(bytes.to_vec().into()))
-        .await.context("encrypted frame write timed out")??;
+        .await
+        .context("encrypted frame write timed out")??;
     Ok(())
 }
 
 async fn take_with_timeout(frames: &mut Frames, wait: Duration) -> Result<Option<Vec<u8>>> {
     let packet = timeout(wait, frames.next())
-        .await.context("encrypted frame read timed out")?;
+        .await
+        .context("encrypted frame read timed out")?;
     match packet {
         None => Ok(None),
         Some(frame) => Ok(Some(frame?.to_vec())),
@@ -54,7 +57,9 @@ async fn take(frames: &mut Frames) -> Result<Option<Vec<u8>>> {
 }
 
 fn to_transport(handshake: HandshakeState) -> Result<TransportState> {
-    if !handshake.is_handshake_finished() { bail!("incomplete Noise IK handshake"); }
+    if !handshake.is_handshake_finished() {
+        bail!("incomplete Noise IK handshake");
+    }
     Ok(handshake.into_transport_mode()?)
 }
 
@@ -82,13 +87,20 @@ impl EncryptedSession {
         let mut buf = [0u8; MAX_HANDSHAKE_BYTES];
         let length = noise.write_message(&[], &mut buf)?;
         timeout(HANDSHAKE_TIMEOUT, put(&mut frames, &buf[..length]))
-            .await.context("Noise IK handshake write timeout")??;
+            .await
+            .context("Noise IK handshake write timeout")??;
         let answer = timeout(HANDSHAKE_TIMEOUT, take(&mut frames))
-            .await.context("Noise IK handshake response timeout")??
+            .await
+            .context("Noise IK handshake response timeout")??
             .context("peer disconnected during Noise IK handshake")?;
-        if answer.len() > MAX_HANDSHAKE_BYTES { bail!("Noise IK handshake response too long"); }
+        if answer.len() > MAX_HANDSHAKE_BYTES {
+            bail!("Noise IK handshake response too long");
+        }
         noise.read_message(&answer, &mut buf)?;
-        Ok(Self { frames, cipher: to_transport(noise)? })
+        Ok(Self {
+            frames,
+            cipher: to_transport(noise)?,
+        })
     }
 
     /// Complete Noise IK as the recipient. `first` is the first frame already
@@ -97,9 +109,14 @@ impl EncryptedSession {
     /// Only identities previously pinned locally can establish a session.
     /// Authentication happens BEFORE processing any application envelope.
     pub async fn respond_to_first(
-        frames: Frames, first: &[u8], identity: &Identity, contacts: &[ContactCard],
+        frames: Frames,
+        first: &[u8],
+        identity: &Identity,
+        contacts: &[ContactCard],
     ) -> Result<(Self, ContactCard)> {
-        if first.len() > MAX_HANDSHAKE_BYTES { bail!("Noise IK handshake too long"); }
+        if first.len() > MAX_HANDSHAKE_BYTES {
+            bail!("Noise IK handshake too long");
+        }
         let private = identity.noise_static_secret()?;
         let mut noise = Builder::new(PATTERN.parse()?)
             .prologue(PROLOGUE)?
@@ -107,21 +124,37 @@ impl EncryptedSession {
             .build_responder()?;
         let mut buf = [0u8; MAX_HANDSHAKE_BYTES];
         noise.read_message(first, &mut buf)?;
-        let static_key = noise.get_remote_static()
+        let static_key = noise
+            .get_remote_static()
             .context("Noise IK initiator provided no authenticated static key")?;
-        let peer = contacts.iter().find(|card| {
-            peer_static(card).map(|pubkey| pubkey.as_slice() == static_key).unwrap_or(false)
-        }).context("unknown or unpinned Noise IK initiator")?.clone();
+        let peer = contacts
+            .iter()
+            .find(|card| {
+                peer_static(card)
+                    .map(|pubkey| pubkey.as_slice() == static_key)
+                    .unwrap_or(false)
+            })
+            .context("unknown or unpinned Noise IK initiator")?
+            .clone();
         let mut frames = frames;
         let length = noise.write_message(&[], &mut buf)?;
         timeout(HANDSHAKE_TIMEOUT, put(&mut frames, &buf[..length]))
-            .await.context("Noise IK response write timeout")??;
-        Ok((Self { frames, cipher: to_transport(noise)? }, peer))
+            .await
+            .context("Noise IK response write timeout")??;
+        Ok((
+            Self {
+                frames,
+                cipher: to_transport(noise)?,
+            },
+            peer,
+        ))
     }
 
     pub async fn send(&mut self, frame: &PeerFrame) -> Result<()> {
         let payload = serde_json::to_vec(frame)?;
-        if payload.len() > MAX_PLAINTEXT_BYTES { bail!("Noise application frame too large"); }
+        if payload.len() > MAX_PLAINTEXT_BYTES {
+            bail!("Noise application frame too large");
+        }
         // Worst case is payload + a 16-byte authentication tag.
         let mut encrypted = vec![0u8; payload.len() + 16];
         let len = self.cipher.write_message(&payload, &mut encrypted)?;
@@ -141,7 +174,9 @@ impl EncryptedSession {
     }
 
     async fn recv_with_timeout(&mut self, deadline: Duration) -> Result<Option<PeerFrame>> {
-        let Some(encrypted) = take_with_timeout(&mut self.frames, deadline).await? else { return Ok(None); };
+        let Some(encrypted) = take_with_timeout(&mut self.frames, deadline).await? else {
+            return Ok(None);
+        };
         if encrypted.len() < 16 || encrypted.len() > MAX_PLAINTEXT_BYTES + 16 {
             bail!("Noise ciphertext length outside accepted range");
         }
@@ -165,30 +200,49 @@ mod tests {
         let bob_private = bob.noise_static_secret().unwrap();
         let bob_public = peer_static(&bob.contact_card().unwrap()).unwrap();
         let mut initiator = Builder::new(PATTERN.parse().unwrap())
-            .prologue(PROLOGUE).unwrap()
-            .local_private_key(&alice_private[..]).unwrap()
-            .remote_public_key(&bob_public).unwrap()
-            .build_initiator().unwrap();
+            .prologue(PROLOGUE)
+            .unwrap()
+            .local_private_key(&alice_private[..])
+            .unwrap()
+            .remote_public_key(&bob_public)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
         let mut responder = Builder::new(PATTERN.parse().unwrap())
-            .prologue(PROLOGUE).unwrap()
-            .local_private_key(&bob_private[..]).unwrap()
-            .build_responder().unwrap();
+            .prologue(PROLOGUE)
+            .unwrap()
+            .local_private_key(&bob_private[..])
+            .unwrap()
+            .build_responder()
+            .unwrap();
         let mut outgoing = [0u8; 1024];
         let mut received = [0u8; 1024];
         let n = initiator.write_message(&[], &mut outgoing).unwrap();
-        responder.read_message(&outgoing[..n], &mut received).unwrap();
+        responder
+            .read_message(&outgoing[..n], &mut received)
+            .unwrap();
         let n = responder.write_message(&[], &mut outgoing).unwrap();
-        initiator.read_message(&outgoing[..n], &mut received).unwrap();
+        initiator
+            .read_message(&outgoing[..n], &mut received)
+            .unwrap();
         let mut sender = initiator.into_transport_mode().unwrap();
         let mut receiver = responder.into_transport_mode().unwrap();
         let n = sender.write_message(b"hello", &mut outgoing).unwrap();
         let original = outgoing[..n].to_vec();
         assert_eq!(receiver.read_message(&original, &mut received).unwrap(), 5);
         assert_eq!(&received[..5], b"hello");
-        assert!(receiver.read_message(&original, &mut received).is_err(), "old Noise record must not replay");
+        assert!(
+            receiver.read_message(&original, &mut received).is_err(),
+            "old Noise record must not replay"
+        );
         let n = sender.write_message(b"another", &mut outgoing).unwrap();
         outgoing[1] ^= 0x40;
-        assert!(receiver.read_message(&outgoing[..n], &mut received).is_err(), "bit flips must not authenticate");
+        assert!(
+            receiver
+                .read_message(&outgoing[..n], &mut received)
+                .is_err(),
+            "bit flips must not authenticate"
+        );
     }
 
     #[tokio::test]
@@ -205,22 +259,37 @@ mod tests {
             let (mut frames, peer) = {
                 let mut frames = frames;
                 let first = take(&mut frames).await.unwrap().unwrap();
-                EncryptedSession::respond_to_first(frames, &first, &bob, &[alice_card]).await.unwrap()
+                EncryptedSession::respond_to_first(frames, &first, &bob, &[alice_card])
+                    .await
+                    .unwrap()
             };
             assert_eq!(peer.id.len(), 64);
             for _ in 0..2 {
                 match frames.recv().await.unwrap().unwrap() {
-                    PeerFrame::Receipt { receipt } => frames.send(&PeerFrame::Receipt { receipt }).await.unwrap(),
+                    PeerFrame::Receipt { receipt } => {
+                        frames.send(&PeerFrame::Receipt { receipt }).await.unwrap()
+                    }
                     _ => panic!("unexpected test frame"),
                 }
             }
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut sender = EncryptedSession::initiate(tcp, &alice, &bob_card).await.unwrap();
+        let mut sender = EncryptedSession::initiate(tcp, &alice, &bob_card)
+            .await
+            .unwrap();
         for i in 0..2 {
-            let receipt = aether_core::DeliveryReceipt { version: 1, message_id: i.to_string(), from: "a".into(), to: "b".into(), signature: "c".into() };
+            let receipt = aether_core::DeliveryReceipt {
+                version: 1,
+                message_id: i.to_string(),
+                from: "a".into(),
+                to: "b".into(),
+                signature: "c".into(),
+            };
             sender.send(&PeerFrame::Receipt { receipt }).await.unwrap();
-            assert!(matches!(sender.recv().await.unwrap(), Some(PeerFrame::Receipt { .. })));
+            assert!(matches!(
+                sender.recv().await.unwrap(),
+                Some(PeerFrame::Receipt { .. })
+            ));
         }
         accept.await.unwrap();
     }
@@ -236,10 +305,16 @@ mod tests {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut frames = Framed::new(tcp, codec());
             let first = take(&mut frames).await.unwrap().unwrap();
-            assert!(EncryptedSession::respond_to_first(frames, &first, &bob, &[]).await.is_err());
+            assert!(
+                EncryptedSession::respond_to_first(frames, &first, &bob, &[])
+                    .await
+                    .is_err()
+            );
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
-        assert!(EncryptedSession::initiate(tcp, &alice, &bob_card).await.is_err());
+        assert!(EncryptedSession::initiate(tcp, &alice, &bob_card)
+            .await
+            .is_err());
         accept.await.unwrap();
     }
 
@@ -256,10 +331,16 @@ mod tests {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut frames = Framed::new(tcp, codec());
             let first = take(&mut frames).await.unwrap().unwrap();
-            assert!(EncryptedSession::respond_to_first(frames, &first, &mallory, &[alice_card]).await.is_err());
+            assert!(
+                EncryptedSession::respond_to_first(frames, &first, &mallory, &[alice_card])
+                    .await
+                    .is_err()
+            );
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
-        assert!(EncryptedSession::initiate(tcp, &alice, &bob_card).await.is_err());
+        assert!(EncryptedSession::initiate(tcp, &alice, &bob_card)
+            .await
+            .is_err());
         accept.await.unwrap();
     }
 }

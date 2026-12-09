@@ -1,29 +1,46 @@
 //! Direct peer networking and per-device profiles. No relay or central server.
 //! Wire v0.4 retained; v0.6 encrypts each device's entire SQLite database.
-use aether_core::{
-    decrypt_message, sign_receipt, sign_lan_beacon, verify_lan_beacon,
-    sign_private_lan_beacon, verify_private_lan_beacon,
-    sign_discovery_challenge, verify_discovery_challenge,
-    sign_discovery_proof, verify_discovery_proof,
-    ContactCard, DeliveryReceipt, Envelope, Identity, LanBeacon, PrivateLanBeacon, PeerFrame,
-};
-use aether_storage::PeerRoute;
-use aether_metrics::{DeliveryTiming, as_microseconds};
-use aether_discovery::{decode_private_beacon, is_local_source, LanSocket, MAX_BEACON_BYTES};
-use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
-use aether_session::EncryptedSession;
-use aether_ratchet::{RatchetPacket, RatchetStore, SignedPrekeyBundle, RemotePrekeyFreshness, MAX_RATCHET_PACKET_JSON};
-use uuid::Uuid;
-use aether_core::{sign_ratchet_receipt, RatchetReceipt};
 use aether_core::protocol::codec;
+use aether_core::{
+    decrypt_message, sign_discovery_challenge, sign_discovery_proof, sign_lan_beacon,
+    sign_private_lan_beacon, sign_receipt, verify_discovery_challenge, verify_discovery_proof,
+    verify_lan_beacon, verify_private_lan_beacon, ContactCard, DeliveryReceipt, Envelope, Identity,
+    LanBeacon, PeerFrame, PrivateLanBeacon,
+};
+use aether_core::{sign_ratchet_receipt, RatchetReceipt};
+use aether_discovery::{decode_private_beacon, is_local_source, LanSocket, MAX_BEACON_BYTES};
+use aether_metrics::{as_microseconds, DeliveryTiming};
+use aether_ratchet::{
+    RatchetPacket, RatchetStore, RemotePrekeyFreshness, SignedPrekeyBundle, MAX_RATCHET_PACKET_JSON,
+};
+use aether_session::EncryptedSession;
 use aether_storage::LocalStore;
-use aether_vault::{open_identity, seal_identity, LEGACY_IDENTITY_FILENAME, MAX_VAULT_BYTES, VAULT_FILENAME};
+use aether_storage::PeerRoute;
+use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
+use aether_vault::{
+    open_identity, seal_identity, LEGACY_IDENTITY_FILENAME, MAX_VAULT_BYTES, VAULT_FILENAME,
+};
 use anyhow::{bail, Context, Result};
 use futures_util::{stream, SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
-use std::{collections::HashMap, fs, fs::OpenOptions, io::Write, net::{SocketAddr, IpAddr}, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-use tokio::{net::{TcpListener, TcpStream, UdpSocket}, sync::{watch, Semaphore}, task::JoinSet, time::timeout};
+use std::{
+    collections::HashMap,
+    fs,
+    fs::OpenOptions,
+    io::Write,
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{watch, Semaphore},
+    task::JoinSet,
+    time::timeout,
+};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
+use uuid::Uuid;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_DELIVERIES_PER_PASS: usize = 16;
@@ -62,7 +79,10 @@ impl Profile {
         let identity = Identity::generate();
         let sealed = seal_identity(&identity, passphrase)?;
         write_new(&dir.join(VAULT_FILENAME), &sealed)?;
-        let profile = Self { dir: dir.to_path_buf(), identity: Arc::new(identity) };
+        let profile = Self {
+            dir: dir.to_path_buf(),
+            identity: Arc::new(identity),
+        };
         profile.store()?;
         Ok(profile)
     }
@@ -81,9 +101,14 @@ impl Profile {
         }
         check_private_file(&dir.join(VAULT_FILENAME))?;
         let sealed = fs::read(dir.join(VAULT_FILENAME))?;
-        if sealed.len() > MAX_VAULT_BYTES { bail!("encrypted identity vault too large"); }
+        if sealed.len() > MAX_VAULT_BYTES {
+            bail!("encrypted identity vault too large");
+        }
         let identity = open_identity(&sealed, passphrase)?;
-        Ok(Self { dir: dir.to_path_buf(), identity: Arc::new(identity) })
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            identity: Arc::new(identity),
+        })
     }
 
     /// One-time migration from v0.4 plaintext key file. Creates a sealed vault
@@ -93,10 +118,14 @@ impl Profile {
         check_private_directory(dir)?;
         let legacy = dir.join(LEGACY_IDENTITY_FILENAME);
         let vault = dir.join(VAULT_FILENAME);
-        if vault.exists() { bail!("encrypted vault already exists: refusing to overwrite"); }
+        if vault.exists() {
+            bail!("encrypted vault already exists: refusing to overwrite");
+        }
         check_private_file(&legacy)?;
         let legacy_bytes = fs::read(&legacy)?;
-        if legacy_bytes.len() > MAX_VAULT_BYTES { bail!("legacy identity file too large"); }
+        if legacy_bytes.len() > MAX_VAULT_BYTES {
+            bail!("legacy identity file too large");
+        }
         let identity: Identity = serde_json::from_slice(&legacy_bytes)?;
         identity.contact_card()?;
         let sealed = seal_identity(&identity, passphrase)?;
@@ -108,10 +137,18 @@ impl Profile {
         Self::load(dir, passphrase)
     }
 
-    pub fn dir(&self) -> &Path { &self.dir }
-    pub fn identity(&self) -> &Identity { &self.identity }
-    pub fn card(&self) -> Result<ContactCard> { self.identity.contact_card() }
-    pub fn store(&self) -> Result<LocalStore> { LocalStore::open(&self.dir, self.identity.as_ref()) }
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+    pub fn card(&self) -> Result<ContactCard> {
+        self.identity.contact_card()
+    }
+    pub fn store(&self) -> Result<LocalStore> {
+        LocalStore::open(&self.dir, self.identity.as_ref())
+    }
 
     /// Explicit conversion of device-local v0.5 plaintext SQLite storage.
     /// Stop other processes and back up the profile before running.
@@ -122,10 +159,16 @@ impl Profile {
     /// Require a fingerprint obtained independently of the contact-card file.
     /// A self-signature proves key consistency, not the human's identity.
     /// Do NOT take `expected_fingerprint` from the same untrusted file or link.
-    pub fn add_verified_contact(&self, card: &ContactCard, expected_fingerprint: &str) -> Result<()> {
+    pub fn add_verified_contact(
+        &self,
+        card: &ContactCard,
+        expected_fingerprint: &str,
+    ) -> Result<()> {
         // Canonical lowercase hex prevents confusing alternate textual IDs.
         if expected_fingerprint.len() != 64
-            || !expected_fingerprint.bytes().all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+            || !expected_fingerprint
+                .bytes()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
         {
             bail!("expected fingerprint must be exactly 64 lowercase hexadecimal characters");
         }
@@ -157,23 +200,33 @@ impl Profile {
         Ok(())
     }
 
-/// Inspect only locally pinned cards. Contacts are never uploaded or queried
-/// from a service. Cap scanning to prevent a maliciously huge contacts folder.
+    /// Inspect only locally pinned cards. Contacts are never uploaded or queried
+    /// from a service. Cap scanning to prevent a maliciously huge contacts folder.
     pub fn pinned_contacts(&self) -> Result<Vec<ContactCard>> {
-    let mut cards = Vec::new();
-    let dir = self.dir.join("contacts");
-    if !dir.exists() { return Ok(cards); }
-    check_private_directory(&dir)?;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() { continue; }
-        if cards.len() >= 128 { bail!("maximum 128 contacts supported by local discovery"); }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.len() != 69 || !name.ends_with(".json") { continue; }
-        let id = &name[..64];
-        if let Ok(card) = self.contact(id) { cards.push(card); }
-    }
-    Ok(cards)
+        let mut cards = Vec::new();
+        let dir = self.dir.join("contacts");
+        if !dir.exists() {
+            return Ok(cards);
+        }
+        check_private_directory(&dir)?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            if cards.len() >= 128 {
+                bail!("maximum 128 contacts supported by local discovery");
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.len() != 69 || !name.ends_with(".json") {
+                continue;
+            }
+            let id = &name[..64];
+            if let Ok(card) = self.contact(id) {
+                cards.push(card);
+            }
+        }
+        Ok(cards)
     }
 
     pub fn contact(&self, id: &str) -> Result<ContactCard> {
@@ -183,7 +236,9 @@ impl Profile {
         }
         let card: ContactCard = read_json(&self.dir.join("contacts").join(format!("{id}.json")))?;
         card.verify()?;
-        if card.id != id { bail!("contact card filename and fingerprint mismatch"); }
+        if card.id != id {
+            bail!("contact card filename and fingerprint mismatch");
+        }
         Ok(card)
     }
 }
@@ -194,12 +249,19 @@ fn check_private_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)
         .with_context(|| format!("cannot inspect private directory {}", path.display()))?;
     if !meta.file_type().is_dir() {
-        bail!("private profile directory must be a real directory, not a symlink: {}", path.display());
+        bail!(
+            "private profile directory must be a real directory, not a symlink: {}",
+            path.display()
+        );
     }
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o077 != 0 {
-            bail!("private directory permissions too broad; run chmod 700 {}", path.display());
+            bail!(
+                "private directory permissions too broad; run chmod 700 {}",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -208,7 +270,8 @@ fn check_private_directory(path: &Path) -> Result<()> {
 fn private_directory(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
@@ -225,11 +288,17 @@ fn check_private_file(path: &Path) -> Result<()> {
     if !meta.file_type().is_file() {
         bail!("private identity file must be a regular file, not a symlink");
     }
-    if meta.len() > MAX_VAULT_BYTES as u64 { bail!("private identity file too large"); }
-    #[cfg(unix)] {
+    if meta.len() > MAX_VAULT_BYTES as u64 {
+        bail!("private identity file too large");
+    }
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o077 != 0 {
-            bail!("identity vault permissions too broad; run chmod 600 {}", path.display());
+            bail!(
+                "identity vault permissions too broad; run chmod 600 {}",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -238,11 +307,14 @@ fn check_private_file(path: &Path) -> Result<()> {
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(path).with_context(|| format!("cannot create {}", path.display()))?;
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -251,33 +323,44 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     // This helper handles PUBLIC contact-card JSON, not message bodies. Reject
     // oversized files before allocating memory for an untrusted card import.
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("cannot inspect {}", path.display()))?;
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
     if !metadata.file_type().is_file() {
-        bail!("contact card must be a regular file, not a symlink: {}", path.display());
+        bail!(
+            "contact card must be a regular file, not a symlink: {}",
+            path.display()
+        );
     }
     if metadata.len() > MAX_CONTACT_JSON_BYTES {
         bail!("contact card exceeds {} bytes", MAX_CONTACT_JSON_BYTES);
     }
-    Ok(serde_json::from_slice(&fs::read(path)
-        .with_context(|| format!("cannot read {}", path.display()))?)?)
+    Ok(serde_json::from_slice(&fs::read(path).with_context(
+        || format!("cannot read {}", path.display()),
+    )?)?)
 }
 
 async fn send_frame(stream: &mut FramedTcp, frame: &PeerFrame) -> Result<()> {
-    timeout(IO_TIMEOUT, stream.send(serde_json::to_vec(frame)?.into())).await
+    timeout(IO_TIMEOUT, stream.send(serde_json::to_vec(frame)?.into()))
+        .await
         .context("peer write timeout")??;
     Ok(())
 }
 
 async fn receive_frame(stream: &mut FramedTcp) -> Result<PeerFrame> {
-    let bytes = timeout(IO_TIMEOUT, stream.next()).await
+    let bytes = timeout(IO_TIMEOUT, stream.next())
+        .await
         .context("peer read timeout")?
         .context("peer disconnected without responding")??;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Legacy TCP-only API used by MVP 0.3 callers.
-pub async fn send_direct(address: &str, sender: &Identity, envelope: &Envelope, recipient: &ContactCard) -> Result<()> {
+pub async fn send_direct(
+    address: &str,
+    sender: &Identity,
+    envelope: &Envelope,
+    recipient: &ContactCard,
+) -> Result<()> {
     send_tcp(address, sender, envelope, recipient).await
 }
 
@@ -285,17 +368,26 @@ pub async fn send_direct(address: &str, sender: &Identity, envelope: &Envelope, 
 /// envelope and must verify Bob's signed receipt before returning success.
 /// Errors never modify the message, the recipient's pinned key, or SQLite.
 pub async fn send_over_routes(
-    sender: &Identity, envelope: &Envelope,
+    sender: &Identity,
+    envelope: &Envelope,
     recipient: &ContactCard,
     routes: &[PeerRoute],
     registry: &TransportRegistry,
 ) -> Result<String> {
-    if envelope.to != recipient.id { bail!("route points at a different pinned recipient"); }
-    if routes.is_empty() { bail!("no route configured for peer"); }
+    if envelope.to != recipient.id {
+        bail!("route points at a different pinned recipient");
+    }
+    if routes.is_empty() {
+        bail!("no route configured for peer");
+    }
     let mut errors = Vec::new();
     for route in routes {
         let result = match registry.get(&route.scheme) {
-            Some(adapter) => adapter.send(&route.address, sender, envelope, recipient).await,
+            Some(adapter) => {
+                adapter
+                    .send(&route.address, sender, envelope, recipient)
+                    .await
+            }
             None => Err(anyhow::anyhow!("no registered {} transport", route.scheme)),
         };
         match result {
@@ -303,13 +395,19 @@ pub async fn send_over_routes(
             Err(err) => errors.push(format!("{}:{} => {err:#}", route.scheme, route.name)),
         }
     }
-    bail!("all {} direct routes failed: {}", routes.len(), errors.join("; "))
+    bail!(
+        "all {} direct routes failed: {}",
+        routes.len(),
+        errors.join("; ")
+    )
 }
 
 /// Authenticate, decrypt and durably store ciphertext before signing a receipt.
 /// This shared acceptance path works identically for TCP and UDP retransmits.
 fn accept_envelope(profile: &Profile, envelope: &Envelope) -> Result<DeliveryReceipt> {
-    if envelope.to != profile.card()?.id { bail!("envelope addressed to another device"); }
+    if envelope.to != profile.card()?.id {
+        bail!("envelope addressed to another device");
+    }
     let trusted_sender = profile.contact(&envelope.from)?;
     let _plaintext = decrypt_message(profile.identity(), &trusted_sender, envelope)?;
     profile.store()?.accept_incoming(envelope)?;
@@ -323,7 +421,8 @@ fn accept_envelope(profile: &Profile, envelope: &Envelope) -> Result<DeliveryRec
 /// any message processing and the sender ID must match that key's contact.
 pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()> {
     let mut stream = Framed::new(tcp, codec());
-    let first = timeout(IO_TIMEOUT, stream.next()).await
+    let first = timeout(IO_TIMEOUT, stream.next())
+        .await
         .context("first TCP frame timed out")?
         .context("peer closed before sending a frame")??;
     if let Ok(frame) = serde_json::from_slice::<PeerFrame>(&first) {
@@ -331,8 +430,11 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
             PeerFrame::DiscoveryChallenge { challenge } => {
                 let now_ms = unix_time_ms()?;
                 for contact in profile.pinned_contacts()? {
-                    if verify_discovery_challenge(&challenge, profile.identity(), &contact, now_ms).is_ok() {
-                        let proof = sign_discovery_proof(profile.identity(), &contact, &challenge, now_ms)?;
+                    if verify_discovery_challenge(&challenge, profile.identity(), &contact, now_ms)
+                        .is_ok()
+                    {
+                        let proof =
+                            sign_discovery_proof(profile.identity(), &contact, &challenge, now_ms)?;
                         return send_frame(&mut stream, &PeerFrame::DiscoveryProof { proof }).await;
                     }
                 }
@@ -342,15 +444,14 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
         }
     }
     let pinned = profile.pinned_contacts()?;
-    let (mut session, authenticated) = EncryptedSession::respond_to_first(
-        stream, &first, profile.identity(), &pinned,
-    ).await?;
+    let (mut session, authenticated) =
+        EncryptedSession::respond_to_first(stream, &first, profile.identity(), &pinned).await?;
     let started = Instant::now();
     let mut accepted = 0usize;
-    while accepted < MAX_SESSION_ENVELOPES
-        && started.elapsed() < MAX_INBOUND_SESSION_AGE
-    {
-        let Some(frame) = session.recv_inbound().await? else { break; };
+    while accepted < MAX_SESSION_ENVELOPES && started.elapsed() < MAX_INBOUND_SESSION_AGE {
+        let Some(frame) = session.recv_inbound().await? else {
+            break;
+        };
         match frame {
             PeerFrame::Envelope { envelope } => {
                 if envelope.from != authenticated.id {
@@ -369,14 +470,21 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
                 let bundle = {
                     let mut store = RatchetStore::open(profile.dir(), profile.identity())?;
                     store.init_account(profile.identity())?;
-                    store.export_prekey_bundle(profile.identity(), unix_time_ms()?, false)?.0
+                    store
+                        .export_prekey_bundle(profile.identity(), unix_time_ms()?, false)?
+                        .0
                 };
-                session.send(&PeerFrame::PrekeyResponse {
-                    version: aether_ratchet::RATCHET_VERSION,
-                    bundle_json: serde_json::to_string(&bundle)?,
-                }).await?;
+                session
+                    .send(&PeerFrame::PrekeyResponse {
+                        version: aether_ratchet::RATCHET_VERSION,
+                        bundle_json: serde_json::to_string(&bundle)?,
+                    })
+                    .await?;
             }
-            PeerFrame::RatchetMessage { packet_json, sender_bundle_json } => {
+            PeerFrame::RatchetMessage {
+                packet_json,
+                sender_bundle_json,
+            } => {
                 if packet_json.len() > MAX_RATCHET_PACKET_JSON || sender_bundle_json.len() > 4096 {
                     bail!("ratchet frame exceeded its length limit");
                 }
@@ -390,12 +498,19 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
                 {
                     let mut store = RatchetStore::open(profile.dir(), profile.identity())?;
                     store.accept_incoming(
-                        profile.identity(), &authenticated, &bundle, &packet, unix_time_ms()?,
+                        profile.identity(),
+                        &authenticated,
+                        &bundle,
+                        &packet,
+                        unix_time_ms()?,
                     )?;
                 }
                 // Signed ACK only AFTER ratchet, ciphertext and inbox are committed.
                 let receipt = sign_ratchet_receipt(
-                    profile.identity(), &packet.message_id, &packet.from, &packet.sha256()?,
+                    profile.identity(),
+                    &packet.message_id,
+                    &packet.from,
+                    &packet.sha256()?,
                 )?;
                 session.send(&PeerFrame::RatchetReceipt { receipt }).await?;
             }
@@ -428,10 +543,14 @@ pub enum PrekeyBootstrap {
 /// It does NOT enqueue user plaintext: the caller must queue only after
 /// successful bootstrap, committing ciphertext and Olm state atomically.
 pub async fn prepare_ratchet_prekeys(
-    profile: &Profile, pinned: &ContactCard, override_tcp: Option<&str>,
+    profile: &Profile,
+    pinned: &ContactCard,
+    override_tcp: Option<&str>,
 ) -> Result<PrekeyBootstrap> {
     let verified = profile.contact(&pinned.id)?;
-    if verified != *pinned { bail!("ratchet prekey bootstrap requires an unchanged pinned contact"); }
+    if verified != *pinned {
+        bail!("ratchet prekey bootstrap requires an unchanged pinned contact");
+    }
     let now = unix_time_ms()?;
     {
         let mut store = RatchetStore::open(profile.dir(), profile.identity())?;
@@ -442,18 +561,29 @@ pub async fn prepare_ratchet_prekeys(
     }
     let freshness = RatchetStore::open(profile.dir(), profile.identity())?
         .remote_prekey_freshness(pinned, now)?;
-    if freshness == RemotePrekeyFreshness::Fresh { return Ok(PrekeyBootstrap::Cached); }
+    if freshness == RemotePrekeyFreshness::Fresh {
+        return Ok(PrekeyBootstrap::Cached);
+    }
     let addresses: Vec<String> = match override_tcp {
         Some(address) => vec![address.to_owned()],
-        None => profile.store()?.routes_for(&pinned.id)?.into_iter()
+        None => profile
+            .store()?
+            .routes_for(&pinned.id)?
+            .into_iter()
             .filter(|route| route.scheme == "tcp")
             .take(MAX_RATCHET_ROUTES_PER_ATTEMPT)
-            .map(|route| route.address).collect(),
+            .map(|route| route.address)
+            .collect(),
     };
     let mut errors = Vec::new();
     for address in addresses.into_iter().take(MAX_RATCHET_ROUTES_PER_ATTEMPT) {
         // A malicious or unreachable peer must not block a CLI indefinitely.
-        match timeout(Duration::from_secs(8), fetch_prekey_direct(profile, pinned, &address)).await {
+        match timeout(
+            Duration::from_secs(8),
+            fetch_prekey_direct(profile, pinned, &address),
+        )
+        .await
+        {
             Ok(Ok(_)) => return Ok(PrekeyBootstrap::RefreshedDirect),
             Ok(Err(error)) => errors.push(format!("{address}: {error:#}")),
             Err(_) => errors.push(format!("{address}: direct prekey request timed out")),
@@ -464,9 +594,10 @@ pub async fn prepare_ratchet_prekeys(
     if freshness == RemotePrekeyFreshness::ExpiringSoon {
         return Ok(PrekeyBootstrap::KeptValidCachedOffline);
     }
-    if freshness == RemotePrekeyFreshness::Expired &&
-        RatchetStore::open(profile.dir(), profile.identity())?
-            .has_primary_session(profile.identity(), pinned)? {
+    if freshness == RemotePrekeyFreshness::Expired
+        && RatchetStore::open(profile.dir(), profile.identity())?
+            .has_primary_session(profile.identity(), pinned)?
+    {
         // Reusing an established Olm session is safe from prekey expiry: the
         // cached signed bundle authenticates the old pinned identity while
         // the persisted session encrypts the message, without new 3DH.
@@ -484,32 +615,47 @@ pub async fn prepare_ratchet_prekeys(
 /// manual, device-local or verified-discovery route. No hosted directory.
 /// Fail-closed on a wrong identity, unsupported protocol or malformed bundle.
 pub async fn fetch_prekey_direct(
-    profile: &Profile, pinned: &ContactCard, address: &str,
+    profile: &Profile,
+    pinned: &ContactCard,
+    address: &str,
 ) -> Result<SignedPrekeyBundle> {
     // Require an explicitly pinned identity before doing any network I/O.
     let expected = profile.contact(&pinned.id)?;
-    if expected != *pinned { bail!("prekey refresh contact not pinned on this device"); }
-    let address: SocketAddr = address.parse().context("prekey fetch requires a numeric direct TCP address")?;
-    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address)).await
+    if expected != *pinned {
+        bail!("prekey refresh contact not pinned on this device");
+    }
+    let address: SocketAddr = address
+        .parse()
+        .context("prekey fetch requires a numeric direct TCP address")?;
+    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address))
+        .await
         .context("direct peer prekey TCP connection timed out")??;
     let mut session = EncryptedSession::initiate(tcp, profile.identity(), pinned).await?;
-    session.send(&PeerFrame::PrekeyRequest {
-        version: aether_ratchet::RATCHET_VERSION,
-    }).await?;
-    let frame = session.recv().await?.context("peer closed before authenticated prekey response")?;
+    session
+        .send(&PeerFrame::PrekeyRequest {
+            version: aether_ratchet::RATCHET_VERSION,
+        })
+        .await?;
+    let frame = session
+        .recv()
+        .await?
+        .context("peer closed before authenticated prekey response")?;
     let bundle_json = match frame {
-        PeerFrame::PrekeyResponse { version, bundle_json }
-            if version == aether_ratchet::RATCHET_VERSION => bundle_json,
+        PeerFrame::PrekeyResponse {
+            version,
+            bundle_json,
+        } if version == aether_ratchet::RATCHET_VERSION => bundle_json,
         _ => bail!("peer did not return a matching authenticated prekey response"),
     };
-    if bundle_json.len() > 4096 { bail!("peer prekey response too large"); }
+    if bundle_json.len() > 4096 {
+        bail!("peer prekey response too large");
+    }
     let bundle: SignedPrekeyBundle = serde_json::from_str(&bundle_json)?;
     let now = unix_time_ms()?;
     bundle.verify(pinned, now)?;
     // A newer legitimate prekey cannot be overwritten by a delayed response.
     // Import itself uses one atomic device-local SQLCipher transaction.
-    RatchetStore::open(profile.dir(), profile.identity())?
-        .import_prekey(pinned, &bundle, now)?;
+    RatchetStore::open(profile.dir(), profile.identity())?.import_prekey(pinned, &bundle, now)?;
     Ok(bundle)
 }
 
@@ -517,11 +663,15 @@ pub async fn fetch_prekey_direct(
 /// Only v2 works here. There is deliberately no v1/UDP fallback.
 /// Returns a *verified* v2 receipt; the caller commits delivery locally.
 pub async fn send_ratchet_direct(
-    address: &str, sender: &Identity, packet: &RatchetPacket,
-    sender_bundle: &SignedPrekeyBundle, pinned_recipient: &ContactCard,
+    address: &str,
+    sender: &Identity,
+    packet: &RatchetPacket,
+    sender_bundle: &SignedPrekeyBundle,
+    pinned_recipient: &ContactCard,
 ) -> Result<RatchetReceipt> {
     send_ratchet_direct_timed(address, sender, packet, sender_bundle, pinned_recipient)
-        .await.map(|(receipt, _)| receipt)
+        .await
+        .map(|(receipt, _)| receipt)
 }
 
 /// Only successful, recipient-verified delivery attempts yield complete phase
@@ -537,41 +687,63 @@ struct NetworkTiming {
 }
 
 async fn send_ratchet_direct_timed(
-    address: &str, sender: &Identity, packet: &RatchetPacket,
-    sender_bundle: &SignedPrekeyBundle, pinned_recipient: &ContactCard,
+    address: &str,
+    sender: &Identity,
+    packet: &RatchetPacket,
+    sender_bundle: &SignedPrekeyBundle,
+    pinned_recipient: &ContactCard,
 ) -> Result<(RatchetReceipt, NetworkTiming)> {
-    if packet.from != sender.contact_card()?.id || packet.to != pinned_recipient.id
-        || sender_bundle.peer_id != packet.from {
+    if packet.from != sender.contact_card()?.id
+        || packet.to != pinned_recipient.id
+        || sender_bundle.peer_id != packet.from
+    {
         bail!("ratchet route, sender bundle and pinned identities disagree");
     }
     sender_bundle.verify(&sender.contact_card()?, sender_bundle.issued_at_ms)?;
-    let address: SocketAddr = address.parse().context("v2 needs a numeric direct TCP address")?;
+    let address: SocketAddr = address
+        .parse()
+        .context("v2 needs a numeric direct TCP address")?;
     let connected_at = Instant::now();
-    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address)).await
+    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address))
+        .await
         .context("direct v2 TCP connection timed out")??;
     let tcp_connect_us = as_microseconds(connected_at.elapsed());
     let handshake_started = Instant::now();
     let mut session = EncryptedSession::initiate(tcp, sender, pinned_recipient).await?;
     let noise_handshake_us = as_microseconds(handshake_started.elapsed());
     let exchange_started = Instant::now();
-    session.send(&PeerFrame::RatchetMessage {
-        packet_json: serde_json::to_string(packet)?,
-        sender_bundle_json: serde_json::to_string(sender_bundle)?,
-    }).await?;
-    let response = session.recv().await?.context("recipient closed without v2 receipt")?;
+    session
+        .send(&PeerFrame::RatchetMessage {
+            packet_json: serde_json::to_string(packet)?,
+            sender_bundle_json: serde_json::to_string(sender_bundle)?,
+        })
+        .await?;
+    let response = session
+        .recv()
+        .await?
+        .context("recipient closed without v2 receipt")?;
     let send_and_receipt_wait_us = as_microseconds(exchange_started.elapsed());
     let verification_started = Instant::now();
     let receipt = match response {
         PeerFrame::RatchetReceipt { receipt } => receipt,
-        _ => bail!("recipient did not acknowledge v2 (no legacy downgrade)")
+        _ => bail!("recipient did not acknowledge v2 (no legacy downgrade)"),
     };
     aether_core::verify_ratchet_receipt(
-        &receipt, &packet.message_id, &packet.from, pinned_recipient, &packet.sha256()?,
+        &receipt,
+        &packet.message_id,
+        &packet.from,
+        pinned_recipient,
+        &packet.sha256()?,
     )?;
-    Ok((receipt, NetworkTiming {
-        tcp_connect_us, noise_handshake_us, send_and_receipt_wait_us,
-        receipt_verification_us: as_microseconds(verification_started.elapsed()),
-    }))
+    Ok((
+        receipt,
+        NetworkTiming {
+            tcp_connect_us,
+            noise_handshake_us,
+            send_and_receipt_wait_us,
+            receipt_verification_us: as_microseconds(verification_started.elapsed()),
+        },
+    ))
 }
 
 /// Cross-process, device-local v2 outbound lease. Drop releases after both
@@ -588,7 +760,11 @@ impl<'a> RatchetOutboundLease<'a> {
         let token = Uuid::new_v4().to_string();
         let acquired = RatchetStore::open(profile.dir(), profile.identity())?
             .try_acquire_peer_lease(peer_id, &token, now_ms)?;
-        Ok(acquired.then(|| Self { profile, peer_id: peer_id.to_owned(), token }))
+        Ok(acquired.then(|| Self {
+            profile,
+            peer_id: peer_id.to_owned(),
+            token,
+        }))
     }
 }
 
@@ -604,16 +780,21 @@ impl Drop for RatchetOutboundLease<'_> {
 /// Retry only on explicitly configured direct TCP routes; ciphertext is never
 /// re-encrypted or silently downgraded. No intermediate storage is contacted.
 pub async fn flush_ratchet_for(
-    profile: &Profile, recipient: &ContactCard, override_tcp: Option<&str>,
+    profile: &Profile,
+    recipient: &ContactCard,
+    override_tcp: Option<&str>,
 ) -> Result<(usize, usize)> {
     let mut delivered = 0usize;
     let own = profile.card()?;
-    let bundle = RatchetStore::open(profile.dir(), profile.identity())?
-        .cached_signed_prekey(&own)?;
+    let bundle =
+        RatchetStore::open(profile.dir(), profile.identity())?.cached_signed_prekey(&own)?;
     let addresses: Vec<String> = if let Some(override_tcp) = override_tcp {
         vec![override_tcp.to_owned()]
     } else {
-        profile.store()?.routes_for(&recipient.id)?.into_iter()
+        profile
+            .store()?
+            .routes_for(&recipient.id)?
+            .into_iter()
             .filter(|route| route.scheme == "tcp")
             .take(MAX_RATCHET_ROUTES_PER_ATTEMPT)
             .map(|route| route.address)
@@ -622,24 +803,38 @@ pub async fn flush_ratchet_for(
     for _ in 0..16 {
         // Lease one packet at a time, allowing a daemon and a manual flush to
         // coordinate without a permanent device-wide outbound lock.
-        let Some(_lease) = RatchetOutboundLease::acquire(
-            profile, &recipient.id, unix_time_ms()?,
-        )? else { break; };
+        let Some(_lease) = RatchetOutboundLease::acquire(profile, &recipient.id, unix_time_ms()?)?
+        else {
+            break;
+        };
         let packet = RatchetStore::open(profile.dir(), profile.identity())?
-            .pending_packets(&recipient.id, 1)?.into_iter().next();
-        let Some(packet) = packet else { break; };
+            .pending_packets(&recipient.id, 1)?
+            .into_iter()
+            .next();
+        let Some(packet) = packet else {
+            break;
+        };
         let receipt = tokio::time::timeout(MAX_RATCHET_NETWORK_ATTEMPT, async {
             for address in &addresses {
-                if let Ok(proof) = send_ratchet_direct(
-                    address, profile.identity(), &packet, &bundle, recipient,
-                ).await { return Some(proof); }
+                if let Ok(proof) =
+                    send_ratchet_direct(address, profile.identity(), &packet, &bundle, recipient)
+                        .await
+                {
+                    return Some(proof);
+                }
             }
             None
-        }).await.ok().flatten();
+        })
+        .await
+        .ok()
+        .flatten();
         match receipt {
             Some(proof) => {
-                RatchetStore::open(profile.dir(), profile.identity())?
-                    .accept_delivery_receipt(&packet.message_id, recipient, &proof)?;
+                RatchetStore::open(profile.dir(), profile.identity())?.accept_delivery_receipt(
+                    &packet.message_id,
+                    recipient,
+                    &proof,
+                )?;
                 delivered += 1;
             }
             None => break, // no bypassing the oldest failed packet
@@ -655,36 +850,63 @@ pub async fn flush_ratchet_for(
 /// Only the earliest queued packet for the pinned peer is eligible.
 /// A concurrent worker may own the local lease; that is reported as "busy".
 pub async fn benchmark_one_ratchet_delivery(
-    profile: &Profile, recipient: &ContactCard, override_tcp: Option<&str>,
+    profile: &Profile,
+    recipient: &ContactCard,
+    override_tcp: Option<&str>,
 ) -> Result<DeliveryTiming> {
     // Fail before I/O if the requested identity is not the exact pinned card.
     let pinned = profile.contact(&recipient.id)?;
-    if pinned != *recipient { bail!("recipient does not match locally pinned contact"); }
+    if pinned != *recipient {
+        bail!("recipient does not match locally pinned contact");
+    }
     let started = Instant::now();
     let Some(_lease) = RatchetOutboundLease::acquire(profile, &recipient.id, unix_time_ms()?)?
-    else { return Ok(DeliveryTiming::empty("busy")); };
+    else {
+        return Ok(DeliveryTiming::empty("busy"));
+    };
     let Some(packet) = RatchetStore::open(profile.dir(), profile.identity())?
-        .pending_packets(&recipient.id, 1)?.into_iter().next()
-    else { return Ok(DeliveryTiming::empty("no_pending")); };
+        .pending_packets(&recipient.id, 1)?
+        .into_iter()
+        .next()
+    else {
+        return Ok(DeliveryTiming::empty("no_pending"));
+    };
     let addresses: Vec<String> = match override_tcp {
         Some(ip) => vec![ip.to_owned()],
-        None => profile.store()?.routes_for(&recipient.id)?.into_iter()
+        None => profile
+            .store()?
+            .routes_for(&recipient.id)?
+            .into_iter()
             .filter(|r| r.scheme == "tcp")
             .take(MAX_RATCHET_ROUTES_PER_ATTEMPT)
-            .map(|r| r.address).collect(),
+            .map(|r| r.address)
+            .collect(),
     };
-    if addresses.is_empty() { return Ok(DeliveryTiming::empty("no_route")); }
+    if addresses.is_empty() {
+        return Ok(DeliveryTiming::empty("no_route"));
+    }
     let own_card = profile.card()?;
-    let sender_bundle = RatchetStore::open(profile.dir(), profile.identity())?
-        .cached_signed_prekey(&own_card)?;
+    let sender_bundle =
+        RatchetStore::open(profile.dir(), profile.identity())?.cached_signed_prekey(&own_card)?;
     let network = tokio::time::timeout(MAX_RATCHET_NETWORK_ATTEMPT, async {
         for address in addresses {
             if let Ok(outcome) = send_ratchet_direct_timed(
-                &address, profile.identity(), &packet, &sender_bundle, recipient,
-            ).await { return Some(outcome); }
+                &address,
+                profile.identity(),
+                &packet,
+                &sender_bundle,
+                recipient,
+            )
+            .await
+            {
+                return Some(outcome);
+            }
         }
         None
-    }).await.ok().flatten();
+    })
+    .await
+    .ok()
+    .flatten();
     let Some((receipt, timing)) = network else {
         // Unlike background retry, the benchmark does not alter retry
         // deadlines. Existing queued ciphertext remains available to the
@@ -694,8 +916,11 @@ pub async fn benchmark_one_ratchet_delivery(
         return Ok(report);
     };
     let commit_started = Instant::now();
-    RatchetStore::open(profile.dir(), profile.identity())?
-        .accept_delivery_receipt(&packet.message_id, recipient, &receipt)?;
+    RatchetStore::open(profile.dir(), profile.identity())?.accept_delivery_receipt(
+        &packet.message_id,
+        recipient,
+        &receipt,
+    )?;
     let local_receipt_commit_us = as_microseconds(commit_started.elapsed());
     let report = DeliveryTiming {
         schema: "aether.bench.delivery.v1",
@@ -708,7 +933,9 @@ pub async fn benchmark_one_ratchet_delivery(
         local_receipt_commit_us: Some(local_receipt_commit_us),
         total_active_us: Some(as_microseconds(started.elapsed())),
     };
-    report.validate().map_err(|reason| anyhow::anyhow!("invalid local latency report: {reason}"))?;
+    report
+        .validate()
+        .map_err(|reason| anyhow::anyhow!("invalid local latency report: {reason}"))?;
     Ok(report)
 }
 
@@ -731,33 +958,48 @@ enum RatchetAttempt {
     Skipped,
 }
 
-async fn attempt_due_ratchet_packet(profile: &Profile, packet: &RatchetPacket, now_ms: u64)
-    -> Result<RatchetAttempt>
-{
-    let Some(_lease) = RatchetOutboundLease::acquire(profile, &packet.to, now_ms)?
-    else { return Ok(RatchetAttempt::Skipped); };
+async fn attempt_due_ratchet_packet(
+    profile: &Profile,
+    packet: &RatchetPacket,
+    now_ms: u64,
+) -> Result<RatchetAttempt> {
+    let Some(_lease) = RatchetOutboundLease::acquire(profile, &packet.to, now_ms)? else {
+        return Ok(RatchetAttempt::Skipped);
+    };
     // The selected packet may already have been delivered by a manual sender
     // while this worker was waiting to acquire the lease. Refresh the head.
     let current = RatchetStore::open(profile.dir(), profile.identity())?
         .due_head_for(&packet.to, unix_time_ms()?)?;
-    if current.as_ref().map(|head| head.message_id.as_str())
-        != Some(packet.message_id.as_str()) {
+    if current.as_ref().map(|head| head.message_id.as_str()) != Some(packet.message_id.as_str()) {
         return Ok(RatchetAttempt::Skipped);
     }
     // Resolve the recipient from the user-pinned card before considering any
     // address. Route discovery never silently establishes identity trust.
     let pinned = profile.contact(&packet.to)?;
-    let routes: Vec<_> = profile.store()?.routes_for(&pinned.id)?
-        .into_iter().filter(|route| route.scheme == "tcp").collect();
-    if routes.is_empty() { return Ok(RatchetAttempt::NoRoute); }
+    let routes: Vec<_> = profile
+        .store()?
+        .routes_for(&pinned.id)?
+        .into_iter()
+        .filter(|route| route.scheme == "tcp")
+        .collect();
+    if routes.is_empty() {
+        return Ok(RatchetAttempt::NoRoute);
+    }
 
     let attempt = tokio::time::timeout(MAX_RATCHET_NETWORK_ATTEMPT, async {
         let sender_bundle = RatchetStore::open(profile.dir(), profile.identity())?
             .cached_signed_prekey(&profile.card()?)?;
         let mut last_error = None;
         for route in routes.into_iter().take(MAX_RATCHET_ROUTES_PER_ATTEMPT) {
-            match send_ratchet_direct(&route.address, profile.identity(), packet,
-                &sender_bundle, &pinned).await {
+            match send_ratchet_direct(
+                &route.address,
+                profile.identity(),
+                packet,
+                &sender_bundle,
+                &pinned,
+            )
+            .await
+            {
                 Ok(proof) => {
                     // The reply was already cryptographically verified in the
                     // transport operation, and is verified AGAIN against the
@@ -766,15 +1008,21 @@ async fn attempt_due_ratchet_packet(profile: &Profile, packet: &RatchetPacket, n
                         .accept_delivery_receipt(&packet.message_id, &pinned, &proof)?;
                     return Ok::<(), anyhow::Error>(());
                 }
-                Err(error) => { last_error = Some(error); }
+                Err(error) => {
+                    last_error = Some(error);
+                }
             }
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no usable v2 TCP route")))
-    }).await;
+    })
+    .await;
 
     match attempt {
         Ok(Ok(())) => {
-            println!("Aether v2 delivered {} (recipient-signed ratchet receipt)", packet.message_id);
+            println!(
+                "Aether v2 delivered {} (recipient-signed ratchet receipt)",
+                packet.message_id
+            );
             Ok(RatchetAttempt::Delivered)
         }
         other => {
@@ -790,7 +1038,10 @@ async fn attempt_due_ratchet_packet(profile: &Profile, packet: &RatchetPacket, n
             // packet delivered, and never invokes the ratchet's encrypt().
             let next = RatchetStore::open(profile.dir(), profile.identity())?
                 .defer_packet(&packet.message_id, unix_time_ms()?)?;
-            eprintln!("Aether v2 deferred {} until {:?}: {error:#}", packet.message_id, next);
+            eprintln!(
+                "Aether v2 deferred {} until {:?}: {error:#}",
+                packet.message_id, next
+            );
             Ok(RatchetAttempt::Deferred)
         }
     }
@@ -800,22 +1051,34 @@ async fn attempt_due_ratchet_packet(profile: &Profile, packet: &RatchetPacket, n
 /// at most ONE packet per recipient, in persistent queue order, so later
 /// messages cannot overtake a failed earlier ratchet packet. Different peers
 /// may progress in parallel. No UDP or legacy-v1 fallback is allowed here.
-pub async fn deliver_ratchet_due_once(profile: &Profile, now_ms: u64)
-    -> Result<RatchetDeliveryPass>
-{
+pub async fn deliver_ratchet_due_once(
+    profile: &Profile,
+    now_ms: u64,
+) -> Result<RatchetDeliveryPass> {
     let pending = RatchetStore::open(profile.dir(), profile.identity())?
         .due_packets(now_ms, MAX_RATCHET_DUE_PER_PASS)?;
     let operations = stream::iter(pending.into_iter().map(|packet| async move {
         attempt_due_ratchet_packet(profile, &packet, unix_time_ms()?).await
-    })).buffer_unordered(MAX_RATCHET_PEERS_PER_PASS);
+    }))
+    .buffer_unordered(MAX_RATCHET_PEERS_PER_PASS);
     tokio::pin!(operations);
     let mut report = RatchetDeliveryPass::default();
     while let Some(result) = operations.next().await {
         match result? {
-            RatchetAttempt::Delivered => { report.attempted += 1; report.delivered += 1; }
-            RatchetAttempt::Deferred => { report.attempted += 1; report.deferred += 1; }
-            RatchetAttempt::NoRoute => { report.no_route += 1; }
-            RatchetAttempt::Skipped => { report.skipped += 1; }
+            RatchetAttempt::Delivered => {
+                report.attempted += 1;
+                report.delivered += 1;
+            }
+            RatchetAttempt::Deferred => {
+                report.attempted += 1;
+                report.deferred += 1;
+            }
+            RatchetAttempt::NoRoute => {
+                report.no_route += 1;
+            }
+            RatchetAttempt::Skipped => {
+                report.skipped += 1;
+            }
         }
     }
     Ok(report)
@@ -831,7 +1094,11 @@ struct UdpAdmission {
 }
 impl UdpAdmission {
     fn new(now: Instant) -> Self {
-        Self { window_started: now, accepted: 0, peers: HashMap::new() }
+        Self {
+            window_started: now,
+            accepted: 0,
+            peers: HashMap::new(),
+        }
     }
     fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
         if now.saturating_duration_since(self.window_started) >= Duration::from_secs(1) {
@@ -839,9 +1106,13 @@ impl UdpAdmission {
             self.accepted = 0;
             self.peers.clear();
         }
-        if self.accepted >= MAX_UDP_TOTAL_PER_SECOND { return false; }
+        if self.accepted >= MAX_UDP_TOTAL_PER_SECOND {
+            return false;
+        }
         let peer_count = self.peers.entry(ip).or_insert(0);
-        if *peer_count >= MAX_UDP_PER_IP_PER_SECOND { return false; }
+        if *peer_count >= MAX_UDP_PER_IP_PER_SECOND {
+            return false;
+        }
         *peer_count += 1;
         self.accepted += 1;
         true
@@ -851,14 +1122,18 @@ impl UdpAdmission {
 /// UDP datagrams are bounded; there is no intermediate relay or mailbox.
 /// A lost ACK leads to a retransmission of the same idempotent ciphertext.
 pub async fn listen_udp(profile: Profile, bind: &str) -> Result<()> {
-    let socket = UdpSocket::bind(bind).await
+    let socket = UdpSocket::bind(bind)
+        .await
         .with_context(|| format!("cannot bind direct UDP listener to {bind}"))?;
     serve_udp(profile, socket).await
 }
 
 /// Accept a prebound socket so tests avoid racing over released ephemeral ports.
 pub async fn serve_udp(profile: Profile, socket: UdpSocket) -> Result<()> {
-    println!("Aether UDP direct peer listening at {}", socket.local_addr()?);
+    println!(
+        "Aether UDP direct peer listening at {}",
+        socket.local_addr()?
+    );
     let mut buf = [0u8; MAX_UDP_DATAGRAM + 1];
     let mut admission = UdpAdmission::new(Instant::now());
     loop {
@@ -874,13 +1149,17 @@ pub async fn serve_udp(profile: Profile, socket: UdpSocket) -> Result<()> {
             };
             let receipt = accept_envelope(&profile, &envelope)?;
             let response = serde_json::to_vec(&PeerFrame::Receipt { receipt })?;
-            if response.len() > MAX_UDP_DATAGRAM { bail!("receipt too large"); }
+            if response.len() > MAX_UDP_DATAGRAM {
+                bail!("receipt too large");
+            }
             Ok(response)
         })();
         match response {
-            Ok(reply) => { if let Err(err) = socket.send_to(&reply, remote).await {
-                eprintln!("UDP receipt send failed: {err}");
-            } }
+            Ok(reply) => {
+                if let Err(err) = socket.send_to(&reply, remote).await {
+                    eprintln!("UDP receipt send failed: {err}");
+                }
+            }
             Err(err) => eprintln!("Rejected UDP datagram from {remote}: {err:#}"),
         }
     }
@@ -888,7 +1167,8 @@ pub async fn serve_udp(profile: Profile, socket: UdpSocket) -> Result<()> {
 
 /// A listener is hosted ON THE RECIPIENT DEVICE, not a central service.
 pub async fn listen(profile: Profile, bind: &str) -> Result<()> {
-    let listener = TcpListener::bind(bind).await
+    let listener = TcpListener::bind(bind)
+        .await
         .with_context(|| format!("cannot bind direct listener to {bind}"))?;
     println!("Aether direct peer listening at {}", listener.local_addr()?);
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -913,12 +1193,16 @@ pub async fn listen(profile: Profile, bind: &str) -> Result<()> {
 /// in-flight per-peer handlers. No detached listener can retain a cloned Profile.
 /// This method has no central relay, broker, or server-side durable state.
 pub async fn serve_tcp_until(
-    profile: Profile, listener: TcpListener, mut stop: watch::Receiver<bool>,
+    profile: Profile,
+    listener: TcpListener,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections: JoinSet<()> = JoinSet::new();
     let result: Result<()> = loop {
-        if *stop.borrow() { break Ok(()); }
+        if *stop.borrow() {
+            break Ok(());
+        }
         tokio::select! {
             biased;
             changed = stop.changed() => {
@@ -957,7 +1241,9 @@ pub async fn serve_tcp_until(
 /// touched by this GUI daemon. Every attempt reuses the locally stored ratchet
 /// ciphertext and requires the recipient's signed receipt.
 pub async fn ratchet_outbound_until(
-    profile: Profile, interval: Duration, mut stop: watch::Receiver<bool>,
+    profile: Profile,
+    interval: Duration,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     if interval < Duration::from_millis(100) || interval > Duration::from_secs(60) {
         bail!("outbound interval must be between 100ms and 60s");
@@ -965,7 +1251,9 @@ pub async fn ratchet_outbound_until(
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if *stop.borrow() { return Ok(()); }
+        if *stop.borrow() {
+            return Ok(());
+        }
         tokio::select! {
             biased;
             changed = stop.changed() => {
@@ -980,7 +1268,9 @@ pub async fn ratchet_outbound_until(
 
 /// Local wall clock for durable retry deadlines (not a cryptographic input).
 pub fn unix_time_ms() -> Result<u64> {
-    Ok(u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?)
+    Ok(u64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+    )?)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1003,38 +1293,62 @@ pub async fn deliver_due_once(profile: &Profile, now_ms: u64) -> Result<Delivery
 /// Retaining the registry between passes avoids unnecessary Noise handshakes.
 /// SQLite is always opened and closed locally, never held across network I/O.
 pub async fn deliver_due_once_with_registry(
-    profile: &Profile, now_ms: u64, transports: &TransportRegistry,
+    profile: &Profile,
+    now_ms: u64,
+    transports: &TransportRegistry,
 ) -> Result<DeliveryPass> {
-    let pending = profile.store()?.due_outgoing(now_ms, MAX_DELIVERIES_PER_PASS)?;
+    let pending = profile
+        .store()?
+        .due_outgoing(now_ms, MAX_DELIVERIES_PER_PASS)?;
     let mut report = DeliveryPass::default();
     let attempts = stream::iter(pending.into_iter().map(|item| async move {
         let result = match profile.contact(&item.envelope.to) {
-            Ok(contact) => send_over_routes(
-                profile.identity(), &item.envelope, &contact, &item.routes, transports,
-            ).await,
+            Ok(contact) => {
+                send_over_routes(
+                    profile.identity(),
+                    &item.envelope,
+                    &contact,
+                    &item.routes,
+                    transports,
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
         match result {
             Ok(route) => {
                 profile.store()?.mark_delivered(&item.envelope)?;
-                println!("Aether delivered {} on {route} (recipient-signed ACK)", item.envelope.message_id);
+                println!(
+                    "Aether delivered {} on {route} (recipient-signed ACK)",
+                    item.envelope.message_id
+                );
                 Ok::<bool, anyhow::Error>(true)
             }
             Err(error) => {
                 // Timeout or a bad receipt never deletes the encrypted outbox.
                 // Use the time at failure to avoid immediate retry loops.
-                let next = profile.store()?.record_failed_attempt(&item.envelope, unix_time_ms()?)?;
+                let next = profile
+                    .store()?
+                    .record_failed_attempt(&item.envelope, unix_time_ms()?)?;
                 if let Some(deadline) = next {
-                    eprintln!("Aether delivery deferred {} until {deadline} ms: {error:#}", item.envelope.message_id);
+                    eprintln!(
+                        "Aether delivery deferred {} until {deadline} ms: {error:#}",
+                        item.envelope.message_id
+                    );
                 }
                 Ok(false)
             }
         }
-    })).buffer_unordered(MAX_PARALLEL_DELIVERIES);
+    }))
+    .buffer_unordered(MAX_PARALLEL_DELIVERIES);
     tokio::pin!(attempts);
     while let Some(result) = attempts.next().await {
         report.attempted += 1;
-        if result? { report.delivered += 1; } else { report.deferred += 1; }
+        if result? {
+            report.delivered += 1;
+        } else {
+            report.deferred += 1;
+        }
     }
     Ok(report)
 }
@@ -1064,18 +1378,33 @@ pub async fn outbound_loop(profile: Profile, interval: Duration) -> Result<()> {
 /// WARNING: this is not TLS and does not prove radio proximity; a malicious
 /// proxy may forward the challenge to the genuine peer in real time.
 pub async fn authenticate_discovered_peer(
-    profile: &Profile, recipient: &ContactCard, address: SocketAddr,
+    profile: &Profile,
+    recipient: &ContactCard,
+    address: SocketAddr,
 ) -> Result<()> {
-    let tcp = timeout(Duration::from_secs(2), TcpStream::connect(address)).await
+    let tcp = timeout(Duration::from_secs(2), TcpStream::connect(address))
+        .await
         .context("discovery proof connection timed out")??;
     let mut stream = Framed::new(tcp, codec());
     let request = sign_discovery_challenge(profile.identity(), recipient, unix_time_ms()?)?;
-    send_frame(&mut stream, &PeerFrame::DiscoveryChallenge { challenge: request.clone() }).await?;
+    send_frame(
+        &mut stream,
+        &PeerFrame::DiscoveryChallenge {
+            challenge: request.clone(),
+        },
+    )
+    .await?;
     let proof = match receive_frame(&mut stream).await? {
         PeerFrame::DiscoveryProof { proof } => proof,
         _ => bail!("discovery endpoint did not return an identity proof"),
     };
-    verify_discovery_proof(&proof, &request, profile.identity(), recipient, unix_time_ms()?)
+    verify_discovery_proof(
+        &proof,
+        &request,
+        profile.identity(),
+        recipient,
+        unix_time_ms()?,
+    )
 }
 
 /// Run a bounded, opt-in benchmark against an *already pinned* direct peer.
@@ -1083,7 +1412,10 @@ pub async fn authenticate_discovered_peer(
 /// no message is transmitted. A failed authentication counts as a failed
 /// sample, never as a successful RTT. No results are uploaded or persisted.
 pub async fn benchmark_authenticated_peer(
-    profile: &Profile, recipient: &ContactCard, address: SocketAddr, samples: u8,
+    profile: &Profile,
+    recipient: &ContactCard,
+    address: SocketAddr,
+    samples: u8,
 ) -> Result<aether_metrics::ProbeBenchmarkReport> {
     if samples == 0 || usize::from(samples) > aether_metrics::MAX_PROBE_SAMPLES {
         bail!("benchmark sample count must be 1..=20");
@@ -1095,10 +1427,18 @@ pub async fn benchmark_authenticated_peer(
     for _ in 0..samples {
         let started = std::time::Instant::now();
         let success = matches!(
-            timeout(Duration::from_secs(5), authenticate_discovered_peer(profile, recipient, address)).await,
+            timeout(
+                Duration::from_secs(5),
+                authenticate_discovered_peer(profile, recipient, address)
+            )
+            .await,
             Ok(Ok(()))
         );
-        observations.push(if success { Some(started.elapsed()) } else { None });
+        observations.push(if success {
+            Some(started.elapsed())
+        } else {
+            None
+        });
     }
     aether_metrics::summarize_probes(&observations).map_err(|e| anyhow::anyhow!(e))
 }
@@ -1112,12 +1452,17 @@ pub struct DiscoveryReplayCache {
 }
 impl DiscoveryReplayCache {
     pub fn contains(&mut self, beacon: &PrivateLanBeacon, now_ms: u64) -> bool {
-        self.seen.retain(|_, when| now_ms.saturating_sub(*when) <= 60_000);
-        self.seen.contains_key(&format!("{}:{}", beacon.tag, beacon.nonce))
+        self.seen
+            .retain(|_, when| now_ms.saturating_sub(*when) <= 60_000);
+        self.seen
+            .contains_key(&format!("{}:{}", beacon.tag, beacon.nonce))
     }
     pub fn record(&mut self, beacon: &PrivateLanBeacon, now_ms: u64) {
-        if self.seen.len() >= 4096 { self.seen.clear(); }
-        self.seen.insert(format!("{}:{}", beacon.tag, beacon.nonce), now_ms);
+        if self.seen.len() >= 4096 {
+            self.seen.clear();
+        }
+        self.seen
+            .insert(format!("{}:{}", beacon.tag, beacon.nonce), now_ms);
     }
 }
 
@@ -1125,11 +1470,18 @@ impl DiscoveryReplayCache {
 /// pinned-key challenge response at the advertised IP:TCP port. The UDP route
 /// is created only when the peer's TCP identity was verified first.
 pub async fn accept_private_lan_beacon(
-    profile: &Profile, beacon: &PrivateLanBeacon, source: SocketAddr,
-    now_ms: u64, replay: &mut DiscoveryReplayCache,
+    profile: &Profile,
+    beacon: &PrivateLanBeacon,
+    source: SocketAddr,
+    now_ms: u64,
+    replay: &mut DiscoveryReplayCache,
 ) -> Result<bool> {
-    if !is_local_source(source) { bail!("discovery source is not a local IPv4 address"); }
-    if replay.contains(beacon, now_ms) { return Ok(false); }
+    if !is_local_source(source) {
+        bail!("discovery source is not a local IPv4 address");
+    }
+    if replay.contains(beacon, now_ms) {
+        return Ok(false);
+    }
     let mut matched = None;
     for card in profile.pinned_contacts()? {
         if verify_private_lan_beacon(beacon, profile.identity(), &card, now_ms).is_ok() {
@@ -1137,7 +1489,9 @@ pub async fn accept_private_lan_beacon(
             break;
         }
     }
-    let Some(pinned) = matched else { return Ok(false); };
+    let Some(pinned) = matched else {
+        return Ok(false);
+    };
     let tcp_address = SocketAddr::new(source.ip(), beacon.tcp_port);
     // A valid signature alone does not establish route ownership. Connect
     // before updating the local database. An attacker cannot inject their IP
@@ -1146,21 +1500,30 @@ pub async fn accept_private_lan_beacon(
     replay.record(beacon, now_ms);
     let store = profile.store()?;
     let mut changed = store.upsert_discovered_route(
-        &pinned.id, "lan-tcp", "tcp", &tcp_address.to_string(), 30,
-        unix_time_ms()?, 45_000,
+        &pinned.id,
+        "lan-tcp",
+        "tcp",
+        &tcp_address.to_string(),
+        30,
+        unix_time_ms()?,
+        45_000,
     )?;
     if let Some(udp_port) = beacon.udp_port {
         let udp_address = SocketAddr::new(source.ip(), udp_port);
         changed |= store.upsert_discovered_route(
-            &pinned.id, "lan-udp", "udp", &udp_address.to_string(), 40,
-            unix_time_ms()?, 45_000,
+            &pinned.id,
+            "lan-udp",
+            "udp",
+            &udp_address.to_string(),
+            40,
+            unix_time_ms()?,
+            45_000,
         )?;
     } else {
         store.remove_route(&pinned.id, "lan-udp")?;
     }
     if changed {
-        RatchetStore::open(profile.dir(), profile.identity())?
-            .wake_peer(&pinned.id, now_ms)?;
+        RatchetStore::open(profile.dir(), profile.identity())?.wake_peer(&pinned.id, now_ms)?;
     }
     Ok(changed)
 }
@@ -1170,10 +1533,17 @@ pub async fn accept_private_lan_beacon(
 /// The destination host is the observed source IP, never an address in JSON.
 /// Returns whether a route was changed or newly rediscovered after expiry.
 pub fn accept_lan_beacon(
-    profile: &Profile, beacon: &LanBeacon, source: SocketAddr, now_ms: u64,
+    profile: &Profile,
+    beacon: &LanBeacon,
+    source: SocketAddr,
+    now_ms: u64,
 ) -> Result<bool> {
-    if !is_local_source(source) { bail!("discovery packet is not from a local IPv4 network"); }
-    if beacon.peer_id == profile.card()?.id { return Ok(false); }
+    if !is_local_source(source) {
+        bail!("discovery packet is not from a local IPv4 network");
+    }
+    if beacon.peer_id == profile.card()?.id {
+        return Ok(false);
+    }
     let trusted = match profile.contact(&beacon.peer_id) {
         Ok(card) => card,
         Err(_) => return Ok(false), // unpinned identities must NEVER create routes
@@ -1182,12 +1552,24 @@ pub fn accept_lan_beacon(
     let store = profile.store()?;
     let tcp_address = SocketAddr::new(source.ip(), beacon.tcp_port).to_string();
     let mut changed = store.upsert_discovered_route(
-        &beacon.peer_id, "lan-tcp", "tcp", &tcp_address, 30, now_ms, 45_000,
+        &beacon.peer_id,
+        "lan-tcp",
+        "tcp",
+        &tcp_address,
+        30,
+        now_ms,
+        45_000,
     )?;
     if let Some(udp_port) = beacon.udp_port {
         let udp_address = SocketAddr::new(source.ip(), udp_port).to_string();
         changed |= store.upsert_discovered_route(
-            &beacon.peer_id, "lan-udp", "udp", &udp_address, 40, now_ms, 45_000,
+            &beacon.peer_id,
+            "lan-udp",
+            "udp",
+            &udp_address,
+            40,
+            now_ms,
+            45_000,
         )?;
     } else {
         // A previously discovered UDP route should no longer be used.
@@ -1211,26 +1593,41 @@ pub struct LanConfig {
 /// Every pinned contact gets a different rotating token; unknown observers
 /// cannot directly recover identity fingerprints from wire announcements.
 pub async fn lan_discovery_loop(
-    profile: Profile, tcp_bind: &str, udp_bind: Option<&str>, config: LanConfig,
+    profile: Profile,
+    tcp_bind: &str,
+    udp_bind: Option<&str>,
+    config: LanConfig,
 ) -> Result<()> {
-    if config.announce_every < Duration::from_secs(2) || config.announce_every > Duration::from_secs(60) {
+    if config.announce_every < Duration::from_secs(2)
+        || config.announce_every > Duration::from_secs(60)
+    {
         bail!("discovery interval must be between 2 and 60 seconds");
     }
-    let tcp_bind: SocketAddr = tcp_bind.parse().context("discovery needs a numeric TCP bind address")?;
-    if tcp_bind.port() == 0 { bail!("discovery cannot advertise TCP port 0"); }
-    if tcp_bind.ip() == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && !config.target.ip().is_loopback() {
+    let tcp_bind: SocketAddr = tcp_bind
+        .parse()
+        .context("discovery needs a numeric TCP bind address")?;
+    if tcp_bind.port() == 0 {
+        bail!("discovery cannot advertise TCP port 0");
+    }
+    if tcp_bind.ip() == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        && !config.target.ip().is_loopback()
+    {
         bail!("LAN discovery requires a reachable TCP bind, not localhost");
     }
     let udp_port = match udp_bind {
         Some(bind) => {
             let address: SocketAddr = bind.parse().context("invalid local UDP bind address")?;
-            if address.port() == 0 { bail!("discovery cannot advertise UDP port 0"); }
+            if address.port() == 0 {
+                bail!("discovery cannot advertise UDP port 0");
+            }
             Some(address.port())
         }
         None => None,
     };
     let channel = LanSocket::bind(config.listen_port, config.target).await?;
-    println!("Aether private LAN discovery: rotating pairwise tokens, live TCP challenge, no server");
+    println!(
+        "Aether private LAN discovery: rotating pairwise tokens, live TCP challenge, no server"
+    );
     let mut ticker = tokio::time::interval(config.announce_every);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut frame = [0u8; MAX_BEACON_BYTES + 1];
@@ -1304,7 +1701,10 @@ pub async fn run_device(profile: Profile, bind: &str, interval: Duration) -> Res
 /// Run inbound TCP, optional inbound UDP, and the outbound retry worker on the
 /// same endpoint device. UDP is opt-in because it is experimental and unaudited.
 pub async fn run_device_with_udp(
-    profile: Profile, tcp_bind: &str, udp_bind: Option<&str>, interval: Duration,
+    profile: Profile,
+    tcp_bind: &str,
+    udp_bind: Option<&str>,
+    interval: Duration,
 ) -> Result<()> {
     run_device_with_discovery(profile, tcp_bind, udp_bind, interval, None).await
 }
@@ -1313,7 +1713,10 @@ pub async fn run_device_with_udp(
 /// Discovery is strictly local, never contacts a directory, and persists no
 /// message or mailbox outside the participant devices.
 pub async fn run_device_with_discovery(
-    profile: Profile, tcp_bind: &str, udp_bind: Option<&str>, interval: Duration,
+    profile: Profile,
+    tcp_bind: &str,
+    udp_bind: Option<&str>,
+    interval: Duration,
     discovery: Option<LanConfig>,
 ) -> Result<()> {
     let incoming_tcp = listen(profile.clone(), tcp_bind);
@@ -1366,10 +1769,17 @@ mod tests {
         let server = tokio::spawn(serve_tcp_until(bob, listener, stopped));
         let report = benchmark_authenticated_peer(&alice, &bob_card, address, 3).await?;
         assert_eq!(report.schema, "aether.bench.authenticated-probe.v1");
-        assert_eq!((report.requested, report.succeeded, report.failed), (3, 3, 0));
+        assert_eq!(
+            (report.requested, report.succeeded, report.failed),
+            (3, 3, 0)
+        );
         assert!(report.min_us.is_some() && report.p95_us.is_some());
-        assert!(benchmark_authenticated_peer(&alice, &bob_card, address, 0).await.is_err());
-        assert!(benchmark_authenticated_peer(&alice, &bob_card, address, 21).await.is_err());
+        assert!(benchmark_authenticated_peer(&alice, &bob_card, address, 0)
+            .await
+            .is_err());
+        assert!(benchmark_authenticated_peer(&alice, &bob_card, address, 21)
+            .await
+            .is_err());
         // The genuine listener is stopped; failed connections cannot appear
         // as successful low-latency probes.
         stop.send(true)?;
@@ -1416,25 +1826,42 @@ mod tests {
         let (bob_tx, bob_rx) = tokio::sync::watch::channel(false);
         let bob_server = tokio::spawn(serve_tcp_until(bob.clone(), listener, bob_rx));
 
-        assert_eq!(prepare_ratchet_prekeys(&alice, &bob_card, Some(&address)).await?,
-            PrekeyBootstrap::RefreshedDirect);
-        alice.store()?.upsert_route(&bob_card.id, "desktop-direct", "tcp", &address, 10)?;
+        assert_eq!(
+            prepare_ratchet_prekeys(&alice, &bob_card, Some(&address)).await?,
+            PrekeyBootstrap::RefreshedDirect
+        );
+        alice
+            .store()?
+            .upsert_route(&bob_card.id, "desktop-direct", "tcp", &address, 10)?;
         RatchetStore::open(alice.dir(), alice.identity())?.queue_with_cached_prekey(
-            alice.identity(), &bob_card, "Aether 2.5 automatic v2 delivery", unix_time_ms()?
+            alice.identity(),
+            &bob_card,
+            "Aether 2.5 automatic v2 delivery",
+            unix_time_ms()?,
         )?;
         let (alice_tx, alice_rx) = tokio::sync::watch::channel(false);
         let worker = tokio::spawn(ratchet_outbound_until(
-            alice.clone(), Duration::from_millis(100), alice_rx,
+            alice.clone(),
+            Duration::from_millis(100),
+            alice_rx,
         ));
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if RatchetStore::open(alice.dir(), alice.identity())?.counts()?.1 == 1 {
+                if RatchetStore::open(alice.dir(), alice.identity())?
+                    .counts()?
+                    .1
+                    == 1
+                {
                     break Ok::<(), anyhow::Error>(());
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        }).await??;
-        assert_eq!(RatchetStore::open(bob.dir(), bob.identity())?.inbox_count()?, 1);
+        })
+        .await??;
+        assert_eq!(
+            RatchetStore::open(bob.dir(), bob.identity())?.inbox_count()?,
+            1
+        );
         let _ = alice_tx.send(true);
         let _ = bob_tx.send(true);
         tokio::time::timeout(Duration::from_secs(3), worker).await???;
@@ -1447,7 +1874,11 @@ mod tests {
         let dir = tempdir()?;
         let profile = Profile::init(dir.path(), "retry-test-passphrase")?;
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        assert!(ratchet_outbound_until(profile, Duration::from_millis(1), rx).await.is_err());
+        assert!(
+            ratchet_outbound_until(profile, Duration::from_millis(1), rx)
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1473,22 +1904,35 @@ mod tests {
             }
             Ok::<(), anyhow::Error>(())
         });
-        assert_eq!(prepare_ratchet_prekeys(&alice, &bob_card, Some(&addr)).await?,
-            PrekeyBootstrap::RefreshedDirect);
+        assert_eq!(
+            prepare_ratchet_prekeys(&alice, &bob_card, Some(&addr)).await?,
+            PrekeyBootstrap::RefreshedDirect
+        );
         let now = unix_time_ms()?;
-        let packet = RatchetStore::open(alice.dir(), alice.identity())?
-            .queue_with_cached_prekey(alice.identity(), &bob_card,
-                "direct auto-prekey v2", now)?;
-        let own_bundle = RatchetStore::open(alice.dir(), alice.identity())?
-            .cached_signed_prekey(&alice_card)?;
-        let receipt = send_ratchet_direct(
-            &addr, alice.identity(), &packet, &own_bundle, &bob_card,
-        ).await?;
-        RatchetStore::open(alice.dir(), alice.identity())?
-            .accept_delivery_receipt(&packet.message_id, &bob_card, &receipt)?;
+        let packet = RatchetStore::open(alice.dir(), alice.identity())?.queue_with_cached_prekey(
+            alice.identity(),
+            &bob_card,
+            "direct auto-prekey v2",
+            now,
+        )?;
+        let own_bundle =
+            RatchetStore::open(alice.dir(), alice.identity())?.cached_signed_prekey(&alice_card)?;
+        let receipt =
+            send_ratchet_direct(&addr, alice.identity(), &packet, &own_bundle, &bob_card).await?;
+        RatchetStore::open(alice.dir(), alice.identity())?.accept_delivery_receipt(
+            &packet.message_id,
+            &bob_card,
+            &receipt,
+        )?;
         server.await??;
-        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?, (0, 1, 0));
-        assert_eq!(RatchetStore::open(bob.dir(), bob.identity())?.inbox_count()?, 1);
+        assert_eq!(
+            RatchetStore::open(alice.dir(), alice.identity())?.counts()?,
+            (0, 1, 0)
+        );
+        assert_eq!(
+            RatchetStore::open(bob.dir(), bob.identity())?.inbox_count()?,
+            1
+        );
         Ok(())
     }
 
@@ -1509,13 +1953,20 @@ mod tests {
         RatchetStore::open(alice.dir(), alice.identity())?
             .import_prekey(&bob_card, &bundle, now)?;
         // Even an unreachable address must not be contacted for a fresh key.
-        assert_eq!(prepare_ratchet_prekeys(
-            &alice, &bob_card, Some("127.0.0.1:1"),
-        ).await?, PrekeyBootstrap::Cached);
-        RatchetStore::open(alice.dir(), alice.identity())?
-            .queue_with_cached_prekey(alice.identity(), &bob_card,
-                "offline encrypted envelope", unix_time_ms()?)?;
-        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?, (1, 0, 0));
+        assert_eq!(
+            prepare_ratchet_prekeys(&alice, &bob_card, Some("127.0.0.1:1"),).await?,
+            PrekeyBootstrap::Cached
+        );
+        RatchetStore::open(alice.dir(), alice.identity())?.queue_with_cached_prekey(
+            alice.identity(),
+            &bob_card,
+            "offline encrypted envelope",
+            unix_time_ms()?,
+        )?;
+        assert_eq!(
+            RatchetStore::open(alice.dir(), alice.identity())?.counts()?,
+            (1, 0, 0)
+        );
         Ok(())
     }
 
@@ -1540,15 +1991,27 @@ mod tests {
             store.create_prekey_bundle(alice.identity(), old)?;
             store.import_prekey(&bob_card, &bundle, old)?;
             // Establish an outbound Olm ratchet before the advertisement expires.
-            store.queue_with_cached_prekey(alice.identity(), &bob_card,
-                "early ciphertext", old + 1)?;
+            store.queue_with_cached_prekey(
+                alice.identity(),
+                &bob_card,
+                "early ciphertext",
+                old + 1,
+            )?;
         }
-        assert_eq!(prepare_ratchet_prekeys(&alice, &bob_card, None).await?,
-            PrekeyBootstrap::KeptExistingSessionOffline);
-        RatchetStore::open(alice.dir(), alice.identity())?
-            .queue_with_cached_prekey(alice.identity(), &bob_card,
-                "continuing established ratchet", unix_time_ms()?)?;
-        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?, (2, 0, 0));
+        assert_eq!(
+            prepare_ratchet_prekeys(&alice, &bob_card, None).await?,
+            PrekeyBootstrap::KeptExistingSessionOffline
+        );
+        RatchetStore::open(alice.dir(), alice.identity())?.queue_with_cached_prekey(
+            alice.identity(),
+            &bob_card,
+            "continuing established ratchet",
+            unix_time_ms()?,
+        )?;
+        assert_eq!(
+            RatchetStore::open(alice.dir(), alice.identity())?.counts()?,
+            (2, 0, 0)
+        );
         Ok(())
     }
 
@@ -1558,8 +2021,13 @@ mod tests {
         let alice = Profile::init(alice_dir.path(), "example-password")?;
         let bob_card = Identity::generate().contact_card()?;
         alice.add_contact(&bob_card)?;
-        assert!(prepare_ratchet_prekeys(&alice, &bob_card, None).await.is_err());
-        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?, (0, 0, 0));
+        assert!(prepare_ratchet_prekeys(&alice, &bob_card, None)
+            .await
+            .is_err());
+        assert_eq!(
+            RatchetStore::open(alice.dir(), alice.identity())?.counts()?,
+            (0, 0, 0)
+        );
         Ok(())
     }
 
@@ -1568,7 +2036,11 @@ mod tests {
         let dir = tempdir()?;
         let alice = Profile::init(dir.path(), "example-password")?;
         let unknown = Identity::generate().contact_card()?;
-        assert!(prepare_ratchet_prekeys(&alice, &unknown, Some("127.0.0.1:1")).await.is_err());
+        assert!(
+            prepare_ratchet_prekeys(&alice, &unknown, Some("127.0.0.1:1"))
+                .await
+                .is_err()
+        );
         Ok(())
     }
 
@@ -1597,16 +2069,22 @@ mod tests {
         assert_eq!(first.one_time_public, second.one_time_public);
         let third = {
             let mut store = RatchetStore::open(bob.dir(), bob.identity())?;
-            store.export_prekey_bundle(bob.identity(), unix_time_ms()?.saturating_add(1), true)?.0
+            store
+                .export_prekey_bundle(bob.identity(), unix_time_ms()?.saturating_add(1), true)?
+                .0
         };
         assert_ne!(first.one_time_public, third.one_time_public);
         let refreshed = fetch_prekey_direct(&alice, &bob_card, &endpoint).await?;
         assert_eq!(third.one_time_public, refreshed.one_time_public);
-        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?
-            .cached_prekey(&bob_card, unix_time_ms()?)?.one_time_public,
-            refreshed.one_time_public);
+        assert_eq!(
+            RatchetStore::open(alice.dir(), alice.identity())?
+                .cached_prekey(&bob_card, unix_time_ms()?)?
+                .one_time_public,
+            refreshed.one_time_public
+        );
         assert!(RatchetStore::open(alice.dir(), alice.identity())?
-            .import_prekey(&bob_card, &first, unix_time_ms()?).is_err());
+            .import_prekey(&bob_card, &first, unix_time_ms()?)
+            .is_err());
         server.await??;
         Ok(())
     }
@@ -1628,9 +2106,12 @@ mod tests {
             let _ = receive_connection(tcp, &adversary).await;
             Ok::<(), anyhow::Error>(())
         });
-        assert!(fetch_prekey_direct(&alice, &bob_card, &endpoint).await.is_err());
+        assert!(fetch_prekey_direct(&alice, &bob_card, &endpoint)
+            .await
+            .is_err());
         assert!(RatchetStore::open(alice.dir(), alice.identity())?
-            .cached_prekey(&bob_card, unix_time_ms()?).is_err());
+            .cached_prekey(&bob_card, unix_time_ms()?)
+            .is_err());
         actor.await??;
         Ok(())
     }
@@ -1657,7 +2138,10 @@ mod tests {
         store.create_prekey_bundle(alice.identity(), now)?;
         store.import_prekey(&bob_card, &remote_bundle, now)?;
         let packet = store.queue_with_cached_prekey(
-            alice.identity(), &bob_card, "queued while offline", now,
+            alice.identity(),
+            &bob_card,
+            "queued while offline",
+            now,
         )?;
         let original = serde_json::to_string(&store.queued_packet(&packet.message_id)?)?;
         let token = Uuid::new_v4().to_string();
@@ -1673,14 +2157,22 @@ mod tests {
         assert_eq!((sent, remaining), (0, 1));
         let unlocked = RatchetStore::open(alice.dir(), alice.identity())?;
         assert_eq!(unlocked.retry_metadata(&packet.message_id)?, Some((0, 0)));
-        assert_eq!(serde_json::to_string(&unlocked.queued_packet(&packet.message_id)?)?, original);
+        assert_eq!(
+            serde_json::to_string(&unlocked.queued_packet(&packet.message_id)?)?,
+            original
+        );
         assert!(unlocked.release_peer_lease(&bob_card.id, &token)?);
         // The packet becomes eligible again; no route is reachable, so it is
         // deferred normally and the immutable ciphertext stays unchanged.
         let retry = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
         assert_eq!((retry.attempted, retry.deferred), (1, 1));
-        assert_eq!(serde_json::to_string(&RatchetStore::open(alice.dir(), alice.identity())?
-            .queued_packet(&packet.message_id)?)?, original);
+        assert_eq!(
+            serde_json::to_string(
+                &RatchetStore::open(alice.dir(), alice.identity())?
+                    .queued_packet(&packet.message_id)?
+            )?,
+            original
+        );
         Ok(())
     }
 
@@ -1710,14 +2202,28 @@ mod tests {
             b.init_account(bob.identity())?;
             b.create_prekey_bundle(bob.identity(), now)?
         };
-        RatchetStore::open(alice.dir(), alice.identity())?
-            .import_prekey(&bob_card, &bob_bundle, now)?;
-        RatchetStore::open(bob.dir(), bob.identity())?
-            .import_prekey(&alice_card, &alice_bundle, now)?;
-        let first = RatchetStore::open(alice.dir(), alice.identity())?
-            .queue_with_cached_prekey(alice.identity(), &bob_card, "offline packet", now)?;
-        let second = RatchetStore::open(alice.dir(), alice.identity())?
-            .queue_with_cached_prekey(alice.identity(), &bob_card, "second packet", now+1)?;
+        RatchetStore::open(alice.dir(), alice.identity())?.import_prekey(
+            &bob_card,
+            &bob_bundle,
+            now,
+        )?;
+        RatchetStore::open(bob.dir(), bob.identity())?.import_prekey(
+            &alice_card,
+            &alice_bundle,
+            now,
+        )?;
+        let first = RatchetStore::open(alice.dir(), alice.identity())?.queue_with_cached_prekey(
+            alice.identity(),
+            &bob_card,
+            "offline packet",
+            now,
+        )?;
+        let second = RatchetStore::open(alice.dir(), alice.identity())?.queue_with_cached_prekey(
+            alice.identity(),
+            &bob_card,
+            "second packet",
+            now + 1,
+        )?;
 
         // Reserve and release an ephemeral TCP port: Bob does not listen yet.
         let reserved = TcpListener::bind("127.0.0.1:0").await?;
@@ -1726,11 +2232,21 @@ mod tests {
         alice.store()?.set_peer_endpoint(&bob_card.id, &endpoint)?;
         let report = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
         assert_eq!((report.attempted, report.deferred), (1, 1));
-        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?
-            .retry_metadata(&first.message_id)?.unwrap().0, 1);
+        assert_eq!(
+            RatchetStore::open(alice.dir(), alice.identity())?
+                .retry_metadata(&first.message_id)?
+                .unwrap()
+                .0,
+            1
+        );
         // A second packet must not overtake the earlier failed packet.
-        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?
-            .retry_metadata(&second.message_id)?.unwrap().0, 0);
+        assert_eq!(
+            RatchetStore::open(alice.dir(), alice.identity())?
+                .retry_metadata(&second.message_id)?
+                .unwrap()
+                .0,
+            0
+        );
         drop(alice);
 
         // Bob comes online after Alice's process has restarted.
@@ -1745,21 +2261,32 @@ mod tests {
         });
         let now = unix_time_ms()?;
         // This models a changed/authenticated discovered direct route.
-        RatchetStore::open(alice.dir(), alice.identity())?
-            .wake_peer(&bob_card.id, now)?;
+        RatchetStore::open(alice.dir(), alice.identity())?.wake_peer(&bob_card.id, now)?;
         let first_pass = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
         assert_eq!(first_pass.delivered, 1);
         let second_pass = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
         assert_eq!(second_pass.delivered, 1);
         let sender_bundle = RatchetStore::open(alice.dir(), alice.identity())?
             .cached_signed_prekey(&alice.card()?)?;
-        let duplicate_receipt = send_ratchet_direct(&endpoint, alice.identity(),
-            &first, &sender_bundle, &bob_card).await?;
-        RatchetStore::open(alice.dir(), alice.identity())?
-            .accept_delivery_receipt(&first.message_id, &bob_card, &duplicate_receipt)?;
+        let duplicate_receipt = send_ratchet_direct(
+            &endpoint,
+            alice.identity(),
+            &first,
+            &sender_bundle,
+            &bob_card,
+        )
+        .await?;
+        RatchetStore::open(alice.dir(), alice.identity())?.accept_delivery_receipt(
+            &first.message_id,
+            &bob_card,
+            &duplicate_receipt,
+        )?;
         receiver.await??;
         let bob = Profile::load(db.path(), "example-test-passphrase")?;
-        assert_eq!(RatchetStore::open(bob.dir(), bob.identity())?.inbox_count()?, 2);
+        assert_eq!(
+            RatchetStore::open(bob.dir(), bob.identity())?.inbox_count()?,
+            2
+        );
         let counts = RatchetStore::open(alice.dir(), alice.identity())?.counts()?;
         assert_eq!((counts.0, counts.1), (0, 2));
         Ok(())
@@ -1789,10 +2316,17 @@ mod tests {
         a.import_prekey(&alice.card()?, &alice_bundle, now)?;
         a.queue_with_cached_prekey(alice.identity(), &bob_card, "not over UDP", now)?;
         drop(a);
-        alice.store()?.upsert_route(&bob_card.id, "udp-only", "udp", "127.0.0.1:17899", 10)?;
+        alice
+            .store()?
+            .upsert_route(&bob_card.id, "udp-only", "udp", "127.0.0.1:17899", 10)?;
         let report = deliver_ratchet_due_once(&alice, unix_time_ms()?).await?;
         assert_eq!((report.attempted, report.no_route), (0, 1));
-        assert_eq!(RatchetStore::open(alice.dir(), alice.identity())?.counts()?.0, 1);
+        assert_eq!(
+            RatchetStore::open(alice.dir(), alice.identity())?
+                .counts()?
+                .0,
+            1
+        );
         Ok(())
     }
 
@@ -1820,12 +2354,28 @@ mod tests {
             store.init_account(bob.identity())?;
             store.create_prekey_bundle(bob.identity(), now)?
         };
-        RatchetStore::open(alice.dir(), alice.identity())?.import_prekey(&bob_card, &bob_bundle, now)?;
-        RatchetStore::open(bob.dir(), bob.identity())?.import_prekey(&alice_card, &alice_bundle, now)?;
-        let first = RatchetStore::open(alice.dir(), alice.identity())?
-            .queue_with_cached_prekey(alice.identity(), &bob_card, "ratcheted one", now + 1)?;
-        let second = RatchetStore::open(alice.dir(), alice.identity())?
-            .queue_with_cached_prekey(alice.identity(), &bob_card, "ratcheted two", now + 2)?;
+        RatchetStore::open(alice.dir(), alice.identity())?.import_prekey(
+            &bob_card,
+            &bob_bundle,
+            now,
+        )?;
+        RatchetStore::open(bob.dir(), bob.identity())?.import_prekey(
+            &alice_card,
+            &alice_bundle,
+            now,
+        )?;
+        let first = RatchetStore::open(alice.dir(), alice.identity())?.queue_with_cached_prekey(
+            alice.identity(),
+            &bob_card,
+            "ratcheted one",
+            now + 1,
+        )?;
+        let second = RatchetStore::open(alice.dir(), alice.identity())?.queue_with_cached_prekey(
+            alice.identity(),
+            &bob_card,
+            "ratcheted two",
+            now + 2,
+        )?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = listener.local_addr()?.to_string();
         let receiver = tokio::spawn(async move {
@@ -1836,27 +2386,68 @@ mod tests {
             }
             Ok::<(), anyhow::Error>(())
         });
-        let ack1 = send_ratchet_direct(&endpoint, alice.identity(), &first, &alice_bundle, &bob_card).await?;
+        let ack1 = send_ratchet_direct(
+            &endpoint,
+            alice.identity(),
+            &first,
+            &alice_bundle,
+            &bob_card,
+        )
+        .await?;
         let mut corrupt = ack1.clone();
         corrupt.packet_sha256 = "00".repeat(32);
         assert!(RatchetStore::open(alice.dir(), alice.identity())?
-            .accept_delivery_receipt(&first.message_id, &bob_card, &corrupt).is_err());
-        RatchetStore::open(alice.dir(), alice.identity())?
-            .accept_delivery_receipt(&first.message_id, &bob_card, &ack1)?;
-        let ack_again = send_ratchet_direct(&endpoint, alice.identity(), &first, &alice_bundle, &bob_card).await?;
-        aether_core::verify_ratchet_receipt(
-            &ack_again, &first.message_id, &first.from, &bob_card, &first.sha256()?,
+            .accept_delivery_receipt(&first.message_id, &bob_card, &corrupt)
+            .is_err());
+        RatchetStore::open(alice.dir(), alice.identity())?.accept_delivery_receipt(
+            &first.message_id,
+            &bob_card,
+            &ack1,
         )?;
-        let ack2 = send_ratchet_direct(&endpoint, alice.identity(), &second, &alice_bundle, &bob_card).await?;
-        RatchetStore::open(alice.dir(), alice.identity())?
-            .accept_delivery_receipt(&second.message_id, &bob_card, &ack2)?;
+        let ack_again = send_ratchet_direct(
+            &endpoint,
+            alice.identity(),
+            &first,
+            &alice_bundle,
+            &bob_card,
+        )
+        .await?;
+        aether_core::verify_ratchet_receipt(
+            &ack_again,
+            &first.message_id,
+            &first.from,
+            &bob_card,
+            &first.sha256()?,
+        )?;
+        let ack2 = send_ratchet_direct(
+            &endpoint,
+            alice.identity(),
+            &second,
+            &alice_bundle,
+            &bob_card,
+        )
+        .await?;
+        RatchetStore::open(alice.dir(), alice.identity())?.accept_delivery_receipt(
+            &second.message_id,
+            &bob_card,
+            &ack2,
+        )?;
         receiver.await??;
         let bob = Profile::load(bob_dir.path(), "example-test-passphrase")?;
         let local_messages = RatchetStore::open(bob.dir(), bob.identity())?.inbox_messages()?;
-        assert_eq!(local_messages.len(), 2, "first ciphertext must be idempotent");
-        assert!(local_messages.iter().any(|(_, _, text)| text == "ratcheted one"));
-        assert!(local_messages.iter().any(|(_, _, text)| text == "ratcheted two"));
-        let (pending, delivered, _) = RatchetStore::open(alice.dir(), alice.identity())?.counts()?;
+        assert_eq!(
+            local_messages.len(),
+            2,
+            "first ciphertext must be idempotent"
+        );
+        assert!(local_messages
+            .iter()
+            .any(|(_, _, text)| text == "ratcheted one"));
+        assert!(local_messages
+            .iter()
+            .any(|(_, _, text)| text == "ratcheted two"));
+        let (pending, delivered, _) =
+            RatchetStore::open(alice.dir(), alice.identity())?.counts()?;
         assert_eq!((pending, delivered), (0, 2));
         Ok(())
     }
@@ -1878,7 +2469,7 @@ mod tests {
         }
         let ninth: IpAddr = "192.0.2.9".parse().unwrap();
         assert!(!gate.allow(ninth, start)); // global budget reached
-        // A new one-second window restores both budgets, without persistence.
+                                            // A new one-second window restores both budgets, without persistence.
         assert!(gate.allow(first, start + Duration::from_secs(1)));
         assert!(gate.allow(ninth, start + Duration::from_secs(1)));
     }
@@ -1891,15 +2482,21 @@ mod tests {
         let bob = Profile::init(b.path(), "bob test passphrase 12345").unwrap();
         let bob_card = bob.card().unwrap();
         let wrong_fingerprint = "0".repeat(64);
-        assert!(alice.add_verified_contact(&bob_card, &wrong_fingerprint).is_err());
+        assert!(alice
+            .add_verified_contact(&bob_card, &wrong_fingerprint)
+            .is_err());
         assert!(alice.contact(&bob_card.id).is_err());
-        assert!(alice.add_verified_contact(&bob_card, &bob_card.id.to_ascii_uppercase()).is_err());
+        assert!(alice
+            .add_verified_contact(&bob_card, &bob_card.id.to_ascii_uppercase())
+            .is_err());
         assert!(alice.contact(&bob_card.id).is_err());
         alice.add_verified_contact(&bob_card, &bob_card.id).unwrap();
         // Re-import of the identical verified identity remains idempotent.
         alice.add_verified_contact(&bob_card, &bob_card.id).unwrap();
         assert_eq!(alice.contact(&bob_card.id).unwrap(), bob_card);
-        assert!(alice.add_verified_contact(&alice.card().unwrap(), &alice.card().unwrap().id).is_err());
+        assert!(alice
+            .add_verified_contact(&alice.card().unwrap(), &alice.card().unwrap().id)
+            .is_err());
     }
 
     #[test]
@@ -1941,14 +2538,21 @@ mod tests {
             receive_connection(tcp, &bob_server).await.unwrap();
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut session = EncryptedSession::initiate(tcp, alice.identity(), &bob.card().unwrap()).await.unwrap();
+        let mut session = EncryptedSession::initiate(tcp, alice.identity(), &bob.card().unwrap())
+            .await
+            .unwrap();
         for (index, envelope) in [&first, &second, &first].iter().enumerate() {
             if index == 1 {
                 // MVP 1.0 closed an otherwise healthy inbound session after 8s;
                 // MVP 1.1 keeps it open for an authenticated pooled sender.
                 tokio::time::sleep(Duration::from_secs(9)).await;
             }
-            session.send(&PeerFrame::Envelope { envelope: (**envelope).clone() }).await.unwrap();
+            session
+                .send(&PeerFrame::Envelope {
+                    envelope: (**envelope).clone(),
+                })
+                .await
+                .unwrap();
             let receipt = match session.recv().await.unwrap().unwrap() {
                 PeerFrame::Receipt { receipt } => receipt,
                 _ => panic!("expected signed ACK inside Noise"),
@@ -1971,7 +2575,8 @@ mod tests {
         let bob = Profile::init(bob_dir.path(), "bob strong test passphrase").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
-        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "unsafe transport").unwrap();
+        let envelope =
+            encrypt_message(alice.identity(), &bob.card().unwrap(), "unsafe transport").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_profile = bob.clone();
@@ -1981,7 +2586,9 @@ mod tests {
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut frames = Framed::new(tcp, codec());
-        send_frame(&mut frames, &PeerFrame::Envelope { envelope }).await.unwrap();
+        send_frame(&mut frames, &PeerFrame::Envelope { envelope })
+            .await
+            .unwrap();
         server.await.unwrap();
         assert_eq!(bob.store().unwrap().counts().unwrap().received, 0);
     }
@@ -2004,8 +2611,13 @@ mod tests {
             assert!(receive_connection(tcp, &server_profile).await.is_err());
         });
         let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut session = EncryptedSession::initiate(tcp, alice.identity(), &bob.card().unwrap()).await.unwrap();
-        session.send(&PeerFrame::Envelope { envelope: forged }).await.unwrap();
+        let mut session = EncryptedSession::initiate(tcp, alice.identity(), &bob.card().unwrap())
+            .await
+            .unwrap();
+        session
+            .send(&PeerFrame::Envelope { envelope: forged })
+            .await
+            .unwrap();
         assert!(session.recv().await.unwrap().is_none());
         server.await.unwrap();
         assert_eq!(bob.store().unwrap().counts().unwrap().received, 0);
@@ -2019,12 +2631,19 @@ mod tests {
         let bob = Profile::init(bob_dir.path(), "private discovery passphrase bob").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
-        let message = encrypt_message(alice.identity(), &bob.card().unwrap(), "private discovery works").unwrap();
+        let message = encrypt_message(
+            alice.identity(),
+            &bob.card().unwrap(),
+            "private discovery works",
+        )
+        .unwrap();
         alice.store().unwrap().queue_outgoing(&message).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = tcp.local_addr().unwrap().port();
         let now = unix_time_ms().unwrap();
-        let beacon = sign_private_lan_beacon(bob.identity(), &alice.card().unwrap(), port, None, now).unwrap();
+        let beacon =
+            sign_private_lan_beacon(bob.identity(), &alice.card().unwrap(), port, None, now)
+                .unwrap();
         let socket_source: SocketAddr = "127.0.0.1:49000".parse().unwrap();
         let peer_task = tokio::spawn(async move {
             for _ in 0..2 {
@@ -2033,15 +2652,33 @@ mod tests {
             }
         });
         let mut cache = DiscoveryReplayCache::default();
-        assert!(accept_private_lan_beacon(&alice, &beacon, socket_source, now, &mut cache).await.unwrap());
-        assert!(!accept_private_lan_beacon(&alice, &beacon, socket_source, now, &mut cache).await.unwrap());
+        assert!(
+            accept_private_lan_beacon(&alice, &beacon, socket_source, now, &mut cache)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !accept_private_lan_beacon(&alice, &beacon, socket_source, now, &mut cache)
+                .await
+                .unwrap()
+        );
         let routes = alice.store().unwrap().routes_for(&message.to).unwrap();
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].address, format!("127.0.0.1:{port}"));
-        let report = deliver_due_once(&alice, unix_time_ms().unwrap()).await.unwrap();
+        let report = deliver_due_once(&alice, unix_time_ms().unwrap())
+            .await
+            .unwrap();
         assert_eq!(report.delivered, 1);
         peer_task.await.unwrap();
-        assert_eq!(Profile::load(bob_dir.path(), "private discovery passphrase bob").unwrap().store().unwrap().inbox().unwrap(), vec![message]);
+        assert_eq!(
+            Profile::load(bob_dir.path(), "private discovery passphrase bob")
+                .unwrap()
+                .store()
+                .unwrap()
+                .inbox()
+                .unwrap(),
+            vec![message]
+        );
     }
 
     #[tokio::test]
@@ -2054,17 +2691,41 @@ mod tests {
         let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = reserve.local_addr().unwrap().port();
         drop(reserve); // there is NO authenticated peer behind this port
-        let beacon = sign_private_lan_beacon(bob.identity(), &alice.card().unwrap(), port, None, now).unwrap();
+        let beacon =
+            sign_private_lan_beacon(bob.identity(), &alice.card().unwrap(), port, None, now)
+                .unwrap();
         let source: SocketAddr = "127.0.0.1:49000".parse().unwrap();
         let mut cache = DiscoveryReplayCache::default();
-        assert!(!accept_private_lan_beacon(&alice, &beacon, source, now, &mut cache).await.unwrap());
+        assert!(
+            !accept_private_lan_beacon(&alice, &beacon, source, now, &mut cache)
+                .await
+                .unwrap()
+        );
         alice.add_contact(&bob.card().unwrap()).unwrap();
-        assert!(accept_private_lan_beacon(&alice, &beacon, source, now, &mut cache).await.is_err());
-        assert!(alice.store().unwrap().routes_for(&bob.card().unwrap().id).unwrap().is_empty());
+        assert!(
+            accept_private_lan_beacon(&alice, &beacon, source, now, &mut cache)
+                .await
+                .is_err()
+        );
+        assert!(alice
+            .store()
+            .unwrap()
+            .routes_for(&bob.card().unwrap().id)
+            .unwrap()
+            .is_empty());
         let mut modified = beacon.clone();
         modified.udp_port = Some(9999); // breaks Ed25519 signature
-        assert!(!accept_private_lan_beacon(&alice, &modified, source, now, &mut cache).await.unwrap());
-        assert!(alice.store().unwrap().routes_for(&bob.card().unwrap().id).unwrap().is_empty());
+        assert!(
+            !accept_private_lan_beacon(&alice, &modified, source, now, &mut cache)
+                .await
+                .unwrap()
+        );
+        assert!(alice
+            .store()
+            .unwrap()
+            .routes_for(&bob.card().unwrap().id)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -2075,9 +2736,15 @@ mod tests {
         let bob = Profile::init(b_dir.path(), "secure test passphrase bob").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
-        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "discovery delivery").unwrap();
+        let envelope =
+            encrypt_message(alice.identity(), &bob.card().unwrap(), "discovery delivery").unwrap();
         alice.store().unwrap().queue_outgoing(&envelope).unwrap();
-        assert!(alice.store().unwrap().routes_for(&bob.card().unwrap().id).unwrap().is_empty());
+        assert!(alice
+            .store()
+            .unwrap()
+            .routes_for(&bob.card().unwrap().id)
+            .unwrap()
+            .is_empty());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let now = unix_time_ms().unwrap();
@@ -2089,12 +2756,14 @@ mod tests {
             let (conn, _) = listener.accept().await.unwrap();
             receive_connection(conn, &bob).await.unwrap();
         });
-        let report = deliver_due_once(&alice, unix_time_ms().unwrap()).await.unwrap();
+        let report = deliver_due_once(&alice, unix_time_ms().unwrap())
+            .await
+            .unwrap();
         assert_eq!(report.delivered, 1);
         bob_server.await.unwrap();
         let bob_loaded = Profile::load(b_dir.path(), "secure test passphrase bob").unwrap();
-        assert_eq!(bob_loaded.store().unwrap().counts().unwrap().received,1);
-        assert_eq!(alice.store().unwrap().counts().unwrap().queued,0);
+        assert_eq!(bob_loaded.store().unwrap().counts().unwrap().received, 1);
+        assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
     }
 
     #[test]
@@ -2111,7 +2780,12 @@ mod tests {
         tampered.tcp_port = 7879;
         assert!(accept_lan_beacon(&alice, &tampered, source, now).is_err());
         assert!(accept_lan_beacon(&alice, &beacon, source, now + 120_001).is_err());
-        assert!(alice.store().unwrap().routes_for(&beacon.peer_id).unwrap().is_empty());
+        assert!(alice
+            .store()
+            .unwrap()
+            .routes_for(&beacon.peer_id)
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -2122,7 +2796,12 @@ mod tests {
         let bob = Profile::init(b_dir.path(), "test passphrase for bob device").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
-        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "offline and local 🦀").unwrap();
+        let envelope = encrypt_message(
+            alice.identity(),
+            &bob.card().unwrap(),
+            "offline and local 🦀",
+        )
+        .unwrap();
 
         // Bob is not connected: only Alice has the queued ciphertext.
         alice.store().unwrap().queue_outgoing(&envelope).unwrap();
@@ -2132,20 +2811,40 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let bob_task = tokio::spawn(async move {
-            for _ in 0..2 { // initial transfer and duplicate retransmission
+            for _ in 0..2 {
+                // initial transfer and duplicate retransmission
                 let (tcp, _) = listener.accept().await.unwrap();
                 receive_connection(tcp, &bob).await.unwrap();
             }
         });
 
-        send_direct(&address, alice.identity(), &envelope, &alice.contact(&envelope.to).unwrap()).await.unwrap();
+        send_direct(
+            &address,
+            alice.identity(),
+            &envelope,
+            &alice.contact(&envelope.to).unwrap(),
+        )
+        .await
+        .unwrap();
         // If acknowledgement were lost, the same envelope can be replayed safely.
-        send_direct(&address, alice.identity(), &envelope, &alice.contact(&envelope.to).unwrap()).await.unwrap();
+        send_direct(
+            &address,
+            alice.identity(),
+            &envelope,
+            &alice.contact(&envelope.to).unwrap(),
+        )
+        .await
+        .unwrap();
         alice.store().unwrap().mark_delivered(&envelope).unwrap();
         bob_task.await.unwrap();
         assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
         assert_eq!(alice.store().unwrap().counts().unwrap().delivered, 1);
-        let stored = Profile::load(b_dir.path(), "test passphrase for bob device").unwrap().store().unwrap().inbox().unwrap();
+        let stored = Profile::load(b_dir.path(), "test passphrase for bob device")
+            .unwrap()
+            .store()
+            .unwrap()
+            .inbox()
+            .unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0], envelope);
     }
@@ -2158,16 +2857,23 @@ mod tests {
         let bob = Profile::init(b_dir.path(), "test passphrase for bob device").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
-        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "auto retry 🦀").unwrap();
+        let envelope =
+            encrypt_message(alice.identity(), &bob.card().unwrap(), "auto retry 🦀").unwrap();
         alice.store().unwrap().queue_outgoing(&envelope).unwrap();
 
         // Allocate a transient port, release it, and leave Bob OFFLINE.
         let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = reservation.local_addr().unwrap();
         drop(reservation);
-        alice.store().unwrap().set_peer_endpoint(&envelope.to, &address.to_string()).unwrap();
+        alice
+            .store()
+            .unwrap()
+            .set_peer_endpoint(&envelope.to, &address.to_string())
+            .unwrap();
 
-        let report = deliver_due_once(&alice, unix_time_ms().unwrap()).await.unwrap();
+        let report = deliver_due_once(&alice, unix_time_ms().unwrap())
+            .await
+            .unwrap();
         assert_eq!(report.attempted, 1);
         assert_eq!(report.delivered, 0);
         assert_eq!(report.deferred, 1);
@@ -2183,15 +2889,26 @@ mod tests {
         let sender = tokio::spawn(outbound_loop(alice.clone(), Duration::from_millis(100)));
         let result = tokio::time::timeout(Duration::from_secs(6), async {
             loop {
-                if alice.store().unwrap().counts().unwrap().delivered == 1 { break; }
+                if alice.store().unwrap().counts().unwrap().delivered == 1 {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        }).await;
+        })
+        .await;
         sender.abort();
         result.expect("automatic delivery did not occur");
         bob_server.await.unwrap();
         assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
-        assert_eq!(Profile::load(b_dir.path(), "test passphrase for bob device").unwrap().store().unwrap().inbox().unwrap(), vec![envelope]);
+        assert_eq!(
+            Profile::load(b_dir.path(), "test passphrase for bob device")
+                .unwrap()
+                .store()
+                .unwrap()
+                .inbox()
+                .unwrap(),
+            vec![envelope]
+        );
     }
 
     #[tokio::test]
@@ -2202,45 +2919,82 @@ mod tests {
         let bob = Profile::init(b_dir.path(), "test passphrase for bob device").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
-        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "same envelope over two networks").unwrap();
+        let envelope = encrypt_message(
+            alice.identity(),
+            &bob.card().unwrap(),
+            "same envelope over two networks",
+        )
+        .unwrap();
         alice.store().unwrap().queue_outgoing(&envelope).unwrap();
 
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp_addr = tcp.local_addr().unwrap().to_string();
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_addr = udp.local_addr().unwrap().to_string();
-        alice.store().unwrap().upsert_route(&envelope.to, "primary", "tcp", &tcp_addr, 5).unwrap();
-        alice.store().unwrap().upsert_route(&envelope.to, "backup", "udp", &udp_addr, 10).unwrap();
+        alice
+            .store()
+            .unwrap()
+            .upsert_route(&envelope.to, "primary", "tcp", &tcp_addr, 5)
+            .unwrap();
+        alice
+            .store()
+            .unwrap()
+            .upsert_route(&envelope.to, "backup", "udp", &udp_addr, 10)
+            .unwrap();
 
         let bob_tcp = bob.clone();
         let dropped_ack = tokio::spawn(async move {
             let (socket, _) = tcp.accept().await.unwrap();
             let mut framed = Framed::new(socket, codec());
-            let first = timeout(IO_TIMEOUT, framed.next()).await.unwrap().unwrap().unwrap();
+            let first = timeout(IO_TIMEOUT, framed.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
             let pinned = bob_tcp.pinned_contacts().unwrap();
-            let (mut session, authenticated) = EncryptedSession::respond_to_first(
-                framed, &first, bob_tcp.identity(), &pinned,
-            ).await.unwrap();
+            let (mut session, authenticated) =
+                EncryptedSession::respond_to_first(framed, &first, bob_tcp.identity(), &pinned)
+                    .await
+                    .unwrap();
             if let Some(PeerFrame::Envelope { envelope }) = session.recv().await.unwrap() {
                 assert_eq!(envelope.from, authenticated.id);
                 // Commit to local SQLite but intentionally drop Noise session
                 // before sending the signed acknowledgement.
                 let _receipt = accept_envelope(&bob_tcp, &envelope).unwrap();
-            } else { panic!("expected an encrypted envelope"); }
+            } else {
+                panic!("expected an encrypted envelope");
+            }
         });
         let bob_udp = tokio::spawn(serve_udp(bob.clone(), udp));
         let routes = alice.store().unwrap().routes_for(&envelope.to).unwrap();
-        let chosen = send_over_routes(alice.identity(), &envelope, &alice.contact(&envelope.to).unwrap(),
-            &routes, &TransportRegistry::defaults()).await.unwrap();
+        let chosen = send_over_routes(
+            alice.identity(),
+            &envelope,
+            &alice.contact(&envelope.to).unwrap(),
+            &routes,
+            &TransportRegistry::defaults(),
+        )
+        .await
+        .unwrap();
         assert_eq!(chosen, "udp:backup");
         alice.store().unwrap().mark_delivered(&envelope).unwrap();
         dropped_ack.await.unwrap();
         assert_eq!(alice.store().unwrap().counts().unwrap().delivered, 1);
-        assert_eq!(bob.store().unwrap().inbox().unwrap(), vec![envelope.clone()]);
+        assert_eq!(
+            bob.store().unwrap().inbox().unwrap(),
+            vec![envelope.clone()]
+        );
 
         // Retransmitting the same ciphertext is harmless, even via UDP.
-        let chosen_again = send_over_routes(alice.identity(), &envelope, &alice.contact(&envelope.to).unwrap(),
-            &routes[1..], &TransportRegistry::defaults()).await.unwrap();
+        let chosen_again = send_over_routes(
+            alice.identity(),
+            &envelope,
+            &alice.contact(&envelope.to).unwrap(),
+            &routes[1..],
+            &TransportRegistry::defaults(),
+        )
+        .await
+        .unwrap();
         assert_eq!(chosen_again, "udp:backup");
         assert_eq!(bob.store().unwrap().inbox().unwrap(), vec![envelope]);
         bob_udp.abort();
@@ -2254,23 +3008,37 @@ mod tests {
         let bob = Profile::init(b_dir.path(), "test passphrase for bob device").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
-        let envelope = encrypt_message(alice.identity(), &bob.card().unwrap(), "must survive").unwrap();
+        let envelope =
+            encrypt_message(alice.identity(), &bob.card().unwrap(), "must survive").unwrap();
         alice.store().unwrap().queue_outgoing(&envelope).unwrap();
         // Both routes point at an unbound localhost port; the TCP attempt
         // fails to connect and UDP cannot obtain a signed receipt.
         let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unavailable = reserved.local_addr().unwrap().to_string();
         drop(reserved);
-        alice.store().unwrap().upsert_route(&envelope.to, "offline-tcp", "tcp", &unavailable, 10).unwrap();
-        alice.store().unwrap().upsert_route(&envelope.to, "offline-udp", "udp", &unavailable, 20).unwrap();
-        let report = deliver_due_once(&alice, unix_time_ms().unwrap()).await.unwrap();
+        alice
+            .store()
+            .unwrap()
+            .upsert_route(&envelope.to, "offline-tcp", "tcp", &unavailable, 10)
+            .unwrap();
+        alice
+            .store()
+            .unwrap()
+            .upsert_route(&envelope.to, "offline-udp", "udp", &unavailable, 20)
+            .unwrap();
+        let report = deliver_due_once(&alice, unix_time_ms().unwrap())
+            .await
+            .unwrap();
         assert_eq!(report.attempted, 1);
         assert_eq!(report.delivered, 0);
         assert_eq!(report.deferred, 1);
         assert_eq!(alice.store().unwrap().counts().unwrap().queued, 1);
         assert_eq!(bob.store().unwrap().counts().unwrap().received, 0);
         let reopened = Profile::load(a_dir.path(), "test passphrase for alice device").unwrap();
-        assert_eq!(reopened.store().unwrap().queued_for(&envelope.to).unwrap(), vec![envelope]);
+        assert_eq!(
+            reopened.store().unwrap().queued_for(&envelope.to).unwrap(),
+            vec![envelope]
+        );
     }
 
     #[test]
@@ -2280,7 +3048,12 @@ mod tests {
         let charlie = Identity::generate();
         let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello").unwrap();
         let mut ack = sign_receipt(&bob, &e).unwrap();
-        ack.signature = sign_receipt(&charlie, &encrypt_message(&alice, &charlie.contact_card().unwrap(), "hi").unwrap()).unwrap().signature;
+        ack.signature = sign_receipt(
+            &charlie,
+            &encrypt_message(&alice, &charlie.contact_card().unwrap(), "hi").unwrap(),
+        )
+        .unwrap()
+        .signature;
         assert!(verify_receipt(&ack, &e, &bob.contact_card().unwrap()).is_err());
     }
 
@@ -2292,7 +3065,13 @@ mod tests {
         assert!(!dir.path().join("identity.json").exists());
         assert!(dir.path().join("identity.vault").exists());
         assert!(Profile::load(dir.path(), "wrong password").is_err());
-        assert_eq!(Profile::load(dir.path(), "this is a long test passphrase").unwrap().card().unwrap(), expected);
+        assert_eq!(
+            Profile::load(dir.path(), "this is a long test passphrase")
+                .unwrap()
+                .card()
+                .unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -2300,23 +3079,34 @@ mod tests {
         let dir = tempdir().unwrap();
         let identity = Identity::generate();
         let expected = identity.contact_card().unwrap();
-        write_new(&dir.path().join("identity.json"), &serde_json::to_vec(&identity).unwrap()).unwrap();
+        write_new(
+            &dir.path().join("identity.json"),
+            &serde_json::to_vec(&identity).unwrap(),
+        )
+        .unwrap();
         assert!(Profile::load(dir.path(), "this is a long test passphrase").is_err());
-        let migrated = Profile::migrate_legacy_identity(dir.path(), "this is a long test passphrase").unwrap();
+        let migrated =
+            Profile::migrate_legacy_identity(dir.path(), "this is a long test passphrase").unwrap();
         assert_eq!(migrated.card().unwrap(), expected);
         assert!(!dir.path().join("identity.json").exists());
         assert!(dir.path().join("identity.vault").exists());
-        assert!(Profile::migrate_legacy_identity(dir.path(), "new passphrase for migration").is_err());
+        assert!(
+            Profile::migrate_legacy_identity(dir.path(), "new passphrase for migration").is_err()
+        );
     }
-
 
     #[test]
     fn migrating_legacy_keys_preserves_existing_local_outbox() {
         let dir = tempdir().unwrap();
         let old_identity = Identity::generate();
         let destination = Identity::generate().contact_card().unwrap();
-        write_new(&dir.path().join("identity.json"), &serde_json::to_vec(&old_identity).unwrap()).unwrap();
-        let envelope = encrypt_message(&old_identity, &destination, "queued before migration").unwrap();
+        write_new(
+            &dir.path().join("identity.json"),
+            &serde_json::to_vec(&old_identity).unwrap(),
+        )
+        .unwrap();
+        let envelope =
+            encrypt_message(&old_identity, &destination, "queued before migration").unwrap();
         {
             let db = rusqlite::Connection::open(dir.path().join("messages.sqlite3")).unwrap();
             db.execute_batch("CREATE TABLE envelopes (message_id TEXT PRIMARY KEY, direction TEXT NOT NULL,
@@ -2324,21 +3114,43 @@ mod tests {
                 sent_at_ms INTEGER NOT NULL); 
                 CREATE TABLE peer_endpoints (peer_id TEXT PRIMARY KEY, address TEXT NOT NULL);
                 CREATE TABLE peer_routes (peer_id TEXT, name TEXT, scheme TEXT, address TEXT, priority INTEGER);").unwrap();
-            db.execute("INSERT INTO envelopes VALUES (?1,'out',?2,?3,'queued',?4)",
-                rusqlite::params![envelope.message_id, envelope.to,
-                serde_json::to_string(&envelope).unwrap(), envelope.sent_at_ms]).unwrap();
+            db.execute(
+                "INSERT INTO envelopes VALUES (?1,'out',?2,?3,'queued',?4)",
+                rusqlite::params![
+                    envelope.message_id,
+                    envelope.to,
+                    serde_json::to_string(&envelope).unwrap(),
+                    envelope.sent_at_ms
+                ],
+            )
+            .unwrap();
         }
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir.path().join("messages.sqlite3"), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(
+                dir.path().join("messages.sqlite3"),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
         }
-        let unlocked = Profile::migrate_legacy_identity(dir.path(), "new passphrase for this device").unwrap();
-        assert_eq!(unlocked.card().unwrap(), old_identity.contact_card().unwrap());
+        let unlocked =
+            Profile::migrate_legacy_identity(dir.path(), "new passphrase for this device").unwrap();
+        assert_eq!(
+            unlocked.card().unwrap(),
+            old_identity.contact_card().unwrap()
+        );
         assert!(unlocked.store().is_err()); // plaintext DB must never be silently opened
         unlocked.migrate_local_storage().unwrap();
-        assert_eq!(unlocked.store().unwrap().queued_for(&destination.id).unwrap(), vec![envelope]);
+        assert_eq!(
+            unlocked
+                .store()
+                .unwrap()
+                .queued_for(&destination.id)
+                .unwrap(),
+            vec![envelope]
+        );
     }
-
 
     #[tokio::test]
     async fn v1_background_batch_reuses_one_authenticated_tcp_connection() {
@@ -2348,14 +3160,24 @@ mod tests {
         let bob = Profile::init(bob_dir.path(), "bob secure test passphrase").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
-        let first = encrypt_message(alice.identity(), &bob.card().unwrap(), "pooled first").unwrap();
-        let second = encrypt_message(alice.identity(), &bob.card().unwrap(), "pooled second").unwrap();
+        let first =
+            encrypt_message(alice.identity(), &bob.card().unwrap(), "pooled first").unwrap();
+        let second =
+            encrypt_message(alice.identity(), &bob.card().unwrap(), "pooled second").unwrap();
         alice.store().unwrap().queue_outgoing(&first).unwrap();
         alice.store().unwrap().queue_outgoing(&second).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        alice.store().unwrap().upsert_route(
-            &bob.card().unwrap().id, "primary", "tcp", &listener.local_addr().unwrap().to_string(), 1,
-        ).unwrap();
+        alice
+            .store()
+            .unwrap()
+            .upsert_route(
+                &bob.card().unwrap().id,
+                "primary",
+                "tcp",
+                &listener.local_addr().unwrap().to_string(),
+                1,
+            )
+            .unwrap();
         let bob_server = bob.clone();
         // Only ONE accepted connection: a per-message dial would deadlock the test.
         let server = tokio::spawn(async move {
@@ -2363,14 +3185,21 @@ mod tests {
             receive_connection(tcp, &bob_server).await.unwrap();
         });
         let registry = TransportRegistry::defaults();
-        let report = tokio::time::timeout(Duration::from_secs(15),
+        let report = tokio::time::timeout(
+            Duration::from_secs(15),
             deliver_due_once_with_registry(&alice, unix_time_ms().unwrap(), &registry),
-        ).await.unwrap().unwrap();
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(report.attempted, 2);
         assert_eq!(report.delivered, 2);
         assert_eq!(alice.store().unwrap().counts().unwrap().queued, 0);
         drop(registry); // close the cached session so the receiver can exit
-        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(bob.store().unwrap().inbox().unwrap().len(), 2);
     }
 
@@ -2382,8 +3211,10 @@ mod tests {
         let bob = Profile::init(bob_dir.path(), "bob secure test passphrase").unwrap();
         alice.add_contact(&bob.card().unwrap()).unwrap();
         bob.add_contact(&alice.card().unwrap()).unwrap();
-        let first = encrypt_message(alice.identity(), &bob.card().unwrap(), "before disconnect").unwrap();
-        let second = encrypt_message(alice.identity(), &bob.card().unwrap(), "after disconnect").unwrap();
+        let first =
+            encrypt_message(alice.identity(), &bob.card().unwrap(), "before disconnect").unwrap();
+        let second =
+            encrypt_message(alice.identity(), &bob.card().unwrap(), "after disconnect").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
@@ -2395,12 +3226,19 @@ mod tests {
             let first_packet = frames.next().await.unwrap().unwrap();
             let contacts = bob_server.pinned_contacts().unwrap();
             let (mut session, _) = EncryptedSession::respond_to_first(
-                frames, &first_packet, bob_server.identity(), &contacts,
-            ).await.unwrap();
+                frames,
+                &first_packet,
+                bob_server.identity(),
+                &contacts,
+            )
+            .await
+            .unwrap();
             if let Some(PeerFrame::Envelope { envelope }) = session.recv().await.unwrap() {
                 let receipt = accept_envelope(&bob_server, &envelope).unwrap();
                 session.send(&PeerFrame::Receipt { receipt }).await.unwrap();
-            } else { panic!("expected encrypted frame"); }
+            } else {
+                panic!("expected encrypted frame");
+            }
             drop(session);
             closed_tx.send(()).unwrap();
             // Aether must not reuse the old Noise state for this new socket.
@@ -2409,15 +3247,31 @@ mod tests {
         });
         let registry = TransportRegistry::defaults();
         let card = bob.card().unwrap();
-        let routes = [PeerRoute { name: "primary".into(), scheme: "tcp".into(), address, priority: 1 }];
-        send_over_routes(alice.identity(), &first, &card, &routes, &registry).await.unwrap();
+        let routes = [PeerRoute {
+            name: "primary".into(),
+            scheme: "tcp".into(),
+            address,
+            priority: 1,
+        }];
+        send_over_routes(alice.identity(), &first, &card, &routes, &registry)
+            .await
+            .unwrap();
         closed_rx.await.unwrap();
         // The first attempt discovers the stale connection and invalidates it.
-        assert!(send_over_routes(alice.identity(), &second, &card, &routes, &registry).await.is_err());
+        assert!(
+            send_over_routes(alice.identity(), &second, &card, &routes, &registry)
+                .await
+                .is_err()
+        );
         // Exactly the same immutable ciphertext can be retried over a fresh IK session.
-        send_over_routes(alice.identity(), &second, &card, &routes, &registry).await.unwrap();
+        send_over_routes(alice.identity(), &second, &card, &routes, &registry)
+            .await
+            .unwrap();
         drop(registry);
-        tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(bob.store().unwrap().inbox().unwrap().len(), 2);
     }
 
@@ -2434,17 +3288,38 @@ mod tests {
         bob.add_contact(&alice.card().unwrap()).unwrap();
         carol.add_contact(&alice.card().unwrap()).unwrap();
         let to_bob = encrypt_message(alice.identity(), &bob.card().unwrap(), "Bob first").unwrap();
-        let to_carol = encrypt_message(alice.identity(), &carol.card().unwrap(), "Carol concurrently").unwrap();
+        let to_carol = encrypt_message(
+            alice.identity(),
+            &carol.card().unwrap(),
+            "Carol concurrently",
+        )
+        .unwrap();
         alice.store().unwrap().queue_outgoing(&to_bob).unwrap();
         alice.store().unwrap().queue_outgoing(&to_carol).unwrap();
         let bob_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let carol_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        alice.store().unwrap().upsert_route(
-            &bob.card().unwrap().id, "bob", "tcp", &bob_listener.local_addr().unwrap().to_string(), 1,
-        ).unwrap();
-        alice.store().unwrap().upsert_route(
-            &carol.card().unwrap().id, "carol", "tcp", &carol_listener.local_addr().unwrap().to_string(), 1,
-        ).unwrap();
+        alice
+            .store()
+            .unwrap()
+            .upsert_route(
+                &bob.card().unwrap().id,
+                "bob",
+                "tcp",
+                &bob_listener.local_addr().unwrap().to_string(),
+                1,
+            )
+            .unwrap();
+        alice
+            .store()
+            .unwrap()
+            .upsert_route(
+                &carol.card().unwrap().id,
+                "carol",
+                "tcp",
+                &carol_listener.local_addr().unwrap().to_string(),
+                1,
+            )
+            .unwrap();
 
         let (release_bob_tx, release_bob_rx) = tokio::sync::oneshot::channel::<()>();
         let (carol_acked_tx, carol_acked_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2453,8 +3328,13 @@ mod tests {
             let mut frames = Framed::new(socket, codec());
             let first_packet = frames.next().await.unwrap().unwrap();
             let (mut session, _) = EncryptedSession::respond_to_first(
-                frames, &first_packet, bob.identity(), &bob.pinned_contacts().unwrap(),
-            ).await.unwrap();
+                frames,
+                &first_packet,
+                bob.identity(),
+                &bob.pinned_contacts().unwrap(),
+            )
+            .await
+            .unwrap();
             let envelope = match session.recv().await.unwrap().unwrap() {
                 PeerFrame::Envelope { envelope } => envelope,
                 _ => panic!("expected Bob envelope"),
@@ -2469,8 +3349,13 @@ mod tests {
             let mut frames = Framed::new(socket, codec());
             let first_packet = frames.next().await.unwrap().unwrap();
             let (mut session, _) = EncryptedSession::respond_to_first(
-                frames, &first_packet, carol.identity(), &carol.pinned_contacts().unwrap(),
-            ).await.unwrap();
+                frames,
+                &first_packet,
+                carol.identity(),
+                &carol.pinned_contacts().unwrap(),
+            )
+            .await
+            .unwrap();
             let envelope = match session.recv().await.unwrap().unwrap() {
                 PeerFrame::Envelope { envelope } => envelope,
                 _ => panic!("expected Carol envelope"),
@@ -2487,9 +3372,14 @@ mod tests {
                 _ = &mut operation => panic!("delivery pass ended before Bob's ACK was released"),
                 seen = carol_acked_rx => { seen.unwrap(); }
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         release_bob_tx.send(()).unwrap();
-        let report = tokio::time::timeout(Duration::from_secs(8), operation).await.unwrap().unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(8), operation)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(report.delivered, 2);
         drop(registry);
         bob_task.await.unwrap();
@@ -2507,7 +3397,10 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
         let rejected = Profile::init(&target, "a sufficiently long test passphrase");
-        assert!(rejected.is_err(), "insecure profile permissions must fail closed");
+        assert!(
+            rejected.is_err(),
+            "insecure profile permissions must fail closed"
+        );
         assert!(!target.join(VAULT_FILENAME).exists());
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
         Profile::init(&target, "a sufficiently long test passphrase").unwrap();
@@ -2535,7 +3428,9 @@ mod tests {
         assert!(!empty.join(VAULT_FILENAME).exists());
 
         let card = Profile::load(&real, "a sufficiently long test passphrase")
-            .unwrap().card().unwrap();
+            .unwrap()
+            .card()
+            .unwrap();
         let source = root.path().join("card.json");
         std::fs::write(&source, serde_json::to_vec(&card).unwrap()).unwrap();
         let linked = root.path().join("linked-card.json");
@@ -2554,5 +3449,4 @@ mod tests {
         assert!(alice.pinned_contacts().is_err());
         assert!(Profile::load(root.path(), "a sufficiently long test passphrase").is_err());
     }
-
 }

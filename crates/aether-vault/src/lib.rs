@@ -45,12 +45,15 @@ fn passphrase_is_valid_for_creation(password: &str) -> Result<()> {
 }
 
 fn derive_key(password: &str, salt: &[u8; SALT_LENGTH]) -> Result<Zeroizing<[u8; 32]>> {
-    if password.len() > MAX_PASSWORD_BYTES { bail!("passphrase exceeds maximum length"); }
+    if password.len() > MAX_PASSWORD_BYTES {
+        bail!("passphrase exceeds maximum length");
+    }
     let params = Params::new(MEMORY_KIB, ITERATIONS, LANES, Some(32))
         .map_err(|err| anyhow::anyhow!("invalid Argon2 parameters: {err}"))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0_u8; 32]);
-    argon2.hash_password_into(password.as_bytes(), salt, &mut *key)
+    argon2
+        .hash_password_into(password.as_bytes(), salt, &mut *key)
         .map_err(|err| anyhow::anyhow!("Argon2id failed: {err}"))?;
     Ok(key)
 }
@@ -66,7 +69,13 @@ pub fn seal_identity(identity: &Identity, password: &str) -> Result<Vec<u8>> {
     let key = derive_key(password, &salt)?;
     let plaintext = Zeroizing::new(serde_json::to_vec(identity)?);
     let ciphertext = XChaCha20Poly1305::new(Key::from_slice(&key[..]))
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: &plaintext[..], aad: AAD })
+        .encrypt(
+            XNonce::from_slice(&nonce),
+            Payload {
+                msg: &plaintext[..],
+                aad: AAD,
+            },
+        )
         .map_err(|_| anyhow::anyhow!("failed to encrypt identity vault"))?;
     let container = SealedIdentity {
         version: VERSION,
@@ -77,36 +86,51 @@ pub fn seal_identity(identity: &Identity, password: &str) -> Result<Vec<u8>> {
         ciphertext: hex::encode(ciphertext),
     };
     let bytes = serde_json::to_vec_pretty(&container)?;
-    if bytes.len() > MAX_VAULT_BYTES { bail!("sealed identity vault exceeds allowed size"); }
+    if bytes.len() > MAX_VAULT_BYTES {
+        bail!("sealed identity vault exceeds allowed size");
+    }
     Ok(bytes)
 }
 
 /// Load the vault; incorrect passwords and tampering have the same error.
 /// Parsing/parameter bounds are checked before allocating Argon2 memory.
 pub fn open_identity(blob: &[u8], password: &str) -> Result<Identity> {
-    if blob.len() > MAX_VAULT_BYTES { bail!("identity vault exceeds maximum size"); }
-    let container: SealedIdentity = serde_json::from_slice(blob)
-        .context("invalid encrypted identity vault format")?;
-    if container.version != VERSION || container.kdf != "argon2id-m65536-t3-p1"
-        || container.cipher != "xchacha20poly1305" {
+    if blob.len() > MAX_VAULT_BYTES {
+        bail!("identity vault exceeds maximum size");
+    }
+    let container: SealedIdentity =
+        serde_json::from_slice(blob).context("invalid encrypted identity vault format")?;
+    if container.version != VERSION
+        || container.kdf != "argon2id-m65536-t3-p1"
+        || container.cipher != "xchacha20poly1305"
+    {
         bail!("unsupported identity vault format or key derivation settings");
     }
     let salt: [u8; SALT_LENGTH] = hex::decode(&container.salt)?
-        .try_into().map_err(|_| anyhow::anyhow!("invalid vault salt length"))?;
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid vault salt length"))?;
     let nonce: [u8; NONCE_LENGTH] = hex::decode(&container.nonce)?
-        .try_into().map_err(|_| anyhow::anyhow!("invalid vault nonce length"))?;
-    let ciphertext = hex::decode(&container.ciphertext).context("invalid encrypted identity encoding")?;
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid vault nonce length"))?;
+    let ciphertext =
+        hex::decode(&container.ciphertext).context("invalid encrypted identity encoding")?;
     if ciphertext.len() < 16 || ciphertext.len() > 4096 {
         bail!("invalid encrypted identity payload size");
     }
     let key = derive_key(password, &salt)?;
     let plaintext = Zeroizing::new(
         XChaCha20Poly1305::new(Key::from_slice(&key[..]))
-            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ciphertext, aad: AAD })
-            .map_err(|_| anyhow::anyhow!("incorrect passphrase or corrupted identity vault"))?
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: AAD,
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("incorrect passphrase or corrupted identity vault"))?,
     );
-    let identity: Identity = serde_json::from_slice(&plaintext[..])
-        .context("invalid identity payload inside vault")?;
+    let identity: Identity =
+        serde_json::from_slice(&plaintext[..]).context("invalid identity payload inside vault")?;
     // Validate format and private/public key computation before returning.
     identity.contact_card()?;
     Ok(identity)
@@ -125,7 +149,10 @@ mod tests {
         let bytes = seal_identity(&identity, PW).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains(&identity.signing_secret));
         assert!(!String::from_utf8_lossy(&bytes).contains(&identity.encryption_secret));
-        assert_eq!(open_identity(&bytes, PW).unwrap().contact_card().unwrap(), old_card);
+        assert_eq!(
+            open_identity(&bytes, PW).unwrap().contact_card().unwrap(),
+            old_card
+        );
         assert!(open_identity(&bytes, "not the passphrase").is_err());
     }
 
@@ -135,7 +162,10 @@ mod tests {
         let left = seal_identity(&identity, PW).unwrap();
         let right = seal_identity(&identity, PW).unwrap();
         assert_ne!(left, right);
-        assert_eq!(open_identity(&right, PW).unwrap().contact_card().unwrap(), identity.contact_card().unwrap());
+        assert_eq!(
+            open_identity(&right, PW).unwrap().contact_card().unwrap(),
+            identity.contact_card().unwrap()
+        );
     }
 
     #[test]

@@ -1,6 +1,12 @@
-use crate::protocol::{decode_array, header_bytes, receipt_bytes, lan_beacon_bytes, DeliveryReceipt, Envelope, LanBeacon, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION};
+use crate::protocol::{
+    decode_array, header_bytes, lan_beacon_bytes, receipt_bytes, DeliveryReceipt, Envelope,
+    LanBeacon, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION,
+};
 use anyhow::{bail, Context, Result};
-use chacha20poly1305::{aead::{Aead, Payload}, ChaCha20Poly1305, Key, KeyInit, Nonce};
+use chacha20poly1305::{
+    aead::{Aead, Payload},
+    ChaCha20Poly1305, Key, KeyInit, Nonce,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
@@ -8,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub use crate::protocol::ContactCard;
 
@@ -36,7 +42,9 @@ impl Identity {
     }
 
     fn signing_key(&self) -> Result<SigningKey> {
-        if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
+        if self.version != PROTOCOL_VERSION {
+            bail!("unsupported identity version");
+        }
         let secret = Zeroizing::new(decode_array::<32>(&self.signing_secret)?);
         Ok(SigningKey::from_bytes(&secret))
     }
@@ -44,12 +52,16 @@ impl Identity {
     /// Reuse the signed contact-card X25519 key in Noise IK until Aether can
     /// migrate to separately signed transport keys. Kept only in process memory.
     pub fn noise_static_secret(&self) -> Result<Zeroizing<[u8; 32]>> {
-        if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
+        if self.version != PROTOCOL_VERSION {
+            bail!("unsupported identity version");
+        }
         Ok(Zeroizing::new(decode_array::<32>(&self.encryption_secret)?))
     }
 
     fn encryption_key(&self) -> Result<StaticSecret> {
-        if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
+        if self.version != PROTOCOL_VERSION {
+            bail!("unsupported identity version");
+        }
         let secret = Zeroizing::new(decode_array::<32>(&self.encryption_secret)?);
         Ok(StaticSecret::from(*secret))
     }
@@ -59,7 +71,9 @@ impl Identity {
     /// The encrypted identity vault is the only durable home of its inputs.
     /// Rotating this identity changes the database key: export/re-encrypt first.
     pub fn local_database_key(&self) -> Result<zeroize::Zeroizing<[u8; 32]>> {
-        if self.version != PROTOCOL_VERSION { bail!("unsupported identity version"); }
+        if self.version != PROTOCOL_VERSION {
+            bail!("unsupported identity version");
+        }
         let signing = Zeroizing::new(decode_array::<32>(&self.signing_secret)?);
         let encryption = Zeroizing::new(decode_array::<32>(&self.encryption_secret)?);
         let mut seed = Zeroizing::new([0u8; 64]);
@@ -101,13 +115,21 @@ impl ContactCard {
     /// Checks integrity and the signing-to-encryption-key binding, but NOT
     /// whether this card actually belongs to the person you intend to talk to.
     pub fn verify(&self) -> Result<()> {
-        if self.version != PROTOCOL_VERSION { bail!("unsupported contact version"); }
+        if self.version != PROTOCOL_VERSION {
+            bail!("unsupported contact version");
+        }
         let signing_bytes: [u8; 32] = decode_array(&self.signing_public)?;
         let expected_id = hex::encode(Sha256::digest(signing_bytes));
-        if self.id != expected_id { bail!("contact ID does not match signing key"); }
+        if self.id != expected_id {
+            bail!("contact ID does not match signing key");
+        }
         let signature_bytes: [u8; 64] = decode_array(&self.signature)?;
         let verifier = VerifyingKey::from_bytes(&signing_bytes)?;
-        verifier.verify_strict(&card_binding_bytes(self)?, &Signature::from_bytes(&signature_bytes))
+        verifier
+            .verify_strict(
+                &card_binding_bytes(self)?,
+                &Signature::from_bytes(&signature_bytes),
+            )
             .context("contact signature invalid")
     }
 }
@@ -116,7 +138,9 @@ impl ContactCard {
 /// A valid receipt attests acceptance, NOT that a human read the message.
 pub fn sign_receipt(recipient: &Identity, envelope: &Envelope) -> Result<DeliveryReceipt> {
     let recipient_id = recipient.contact_card()?.id;
-    if envelope.to != recipient_id { bail!("cannot acknowledge a different recipient"); }
+    if envelope.to != recipient_id {
+        bail!("cannot acknowledge a different recipient");
+    }
     let mut receipt = DeliveryReceipt {
         version: PROTOCOL_VERSION,
         message_id: envelope.message_id.clone(),
@@ -124,15 +148,27 @@ pub fn sign_receipt(recipient: &Identity, envelope: &Envelope) -> Result<Deliver
         to: envelope.from.clone(),
         signature: String::new(),
     };
-    receipt.signature = hex::encode(recipient.signing_key()?.sign(&receipt_bytes(&receipt)?).to_bytes());
+    receipt.signature = hex::encode(
+        recipient
+            .signing_key()?
+            .sign(&receipt_bytes(&receipt)?)
+            .to_bytes(),
+    );
     Ok(receipt)
 }
 
 /// Authentication prevents a network attacker from forging successful delivery.
-pub fn verify_receipt(receipt: &DeliveryReceipt, envelope: &Envelope, trusted_recipient: &ContactCard) -> Result<()> {
+pub fn verify_receipt(
+    receipt: &DeliveryReceipt,
+    envelope: &Envelope,
+    trusted_recipient: &ContactCard,
+) -> Result<()> {
     trusted_recipient.verify()?;
-    if receipt.message_id != envelope.message_id || receipt.from != envelope.to
-        || receipt.to != envelope.from || receipt.from != trusted_recipient.id {
+    if receipt.message_id != envelope.message_id
+        || receipt.from != envelope.to
+        || receipt.to != envelope.from
+        || receipt.from != trusted_recipient.id
+    {
         bail!("receipt does not match sent envelope and trusted recipient");
     }
     let sig: [u8; 64] = decode_array(&receipt.signature)?;
@@ -144,7 +180,10 @@ pub fn verify_receipt(receipt: &DeliveryReceipt, envelope: &Envelope, trusted_re
 
 /// Signature is domain separated from the original v1 delivery receipt.
 pub fn sign_ratchet_receipt(
-    recipient: &Identity, message_id: &str, sender_id: &str, packet_sha256: &str,
+    recipient: &Identity,
+    message_id: &str,
+    sender_id: &str,
+    packet_sha256: &str,
 ) -> Result<crate::protocol::RatchetReceipt> {
     let mut receipt = crate::protocol::RatchetReceipt {
         version: 2,
@@ -161,13 +200,18 @@ pub fn sign_ratchet_receipt(
 
 pub fn verify_ratchet_receipt(
     receipt: &crate::protocol::RatchetReceipt,
-    message_id: &str, sender_id: &str, trusted_recipient: &ContactCard,
+    message_id: &str,
+    sender_id: &str,
+    trusted_recipient: &ContactCard,
     packet_sha256: &str,
 ) -> Result<()> {
     trusted_recipient.verify()?;
-    if receipt.version != 2 || receipt.message_id != message_id
-        || receipt.to != sender_id || receipt.from != trusted_recipient.id
-        || receipt.packet_sha256 != packet_sha256 {
+    if receipt.version != 2
+        || receipt.message_id != message_id
+        || receipt.to != sender_id
+        || receipt.from != trusted_recipient.id
+        || receipt.packet_sha256 != packet_sha256
+    {
         bail!("ratchet delivery receipt does not bind the intended recipient and ciphertext");
     }
     let payload = crate::protocol::ratchet_receipt_bytes(receipt)?;
@@ -181,7 +225,12 @@ pub fn verify_ratchet_receipt(
 /// Only the owner's unlocked identity may sign advertisements for its ports.
 /// The IP address is deliberately NOT advertised: receivers use the packet's
 /// observed source address to avoid arbitrary attacker-supplied addresses.
-pub fn sign_lan_beacon(identity: &Identity, tcp_port: u16, udp_port: Option<u16>, now_ms: u64) -> Result<LanBeacon> {
+pub fn sign_lan_beacon(
+    identity: &Identity,
+    tcp_port: u16,
+    udp_port: Option<u16>,
+    now_ms: u64,
+) -> Result<LanBeacon> {
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
     let mut beacon = LanBeacon {
@@ -193,7 +242,12 @@ pub fn sign_lan_beacon(identity: &Identity, tcp_port: u16, udp_port: Option<u16>
         nonce: hex::encode(nonce),
         signature: String::new(),
     };
-    beacon.signature = hex::encode(identity.signing_key()?.sign(&lan_beacon_bytes(&beacon)?).to_bytes());
+    beacon.signature = hex::encode(
+        identity
+            .signing_key()?
+            .sign(&lan_beacon_bytes(&beacon)?)
+            .to_bytes(),
+    );
     Ok(beacon)
 }
 
@@ -202,8 +256,12 @@ pub fn sign_lan_beacon(identity: &Identity, tcp_port: u16, udp_port: Option<u16>
 /// during this interval to deny service; it cannot forge a delivery receipt.
 pub fn verify_lan_beacon(beacon: &LanBeacon, pinned: &ContactCard, now_ms: u64) -> Result<()> {
     pinned.verify()?;
-    if beacon.peer_id != pinned.id { bail!("LAN sender is not the pinned contact"); }
-    if beacon.issued_at_ms.abs_diff(now_ms) > 120_000 { bail!("stale or future LAN announcement"); }
+    if beacon.peer_id != pinned.id {
+        bail!("LAN sender is not the pinned contact");
+    }
+    if beacon.issued_at_ms.abs_diff(now_ms) > 120_000 {
+        bail!("stale or future LAN announcement");
+    }
     let bytes = lan_beacon_bytes(beacon)?;
     let sig: [u8; 64] = decode_array(&beacon.signature)?;
     let pubkey: [u8; 32] = decode_array(&pinned.signing_public)?;
@@ -213,17 +271,24 @@ pub fn verify_lan_beacon(beacon: &LanBeacon, pinned: &ContactCard, now_ms: u64) 
 }
 
 fn derive_message_key(shared_secret: &[u8; 32], header: &[u8]) -> Result<[u8; 32]> {
-    if shared_secret.iter().all(|b| *b == 0) { bail!("invalid X25519 shared secret"); }
+    if shared_secret.iter().all(|b| *b == 0) {
+        bail!("invalid X25519 shared secret");
+    }
     let hkdf = Hkdf::<Sha256>::new(Some(b"AETHER_MESSAGE_KDF_V1"), shared_secret);
     let mut key = [0u8; 32];
-    hkdf.expand(header, &mut key).map_err(|_| anyhow::anyhow!("HKDF expansion failed"))?;
+    hkdf.expand(header, &mut key)
+        .map_err(|_| anyhow::anyhow!("HKDF expansion failed"))?;
     Ok(key)
 }
 
 /// One-way asynchronous encryption for a recipient's static X25519 public key.
 /// IMPORTANT: this does not offer post-compromise security or Signal-ratchet
 /// forward secrecy if the recipient's static private key is later disclosed.
-pub fn encrypt_message(sender: &Identity, recipient: &ContactCard, plaintext: &str) -> Result<Envelope> {
+pub fn encrypt_message(
+    sender: &Identity,
+    recipient: &ContactCard,
+    plaintext: &str,
+) -> Result<Envelope> {
     recipient.verify()?;
     if plaintext.is_empty() || plaintext.len() > MAX_PLAINTEXT_BYTES {
         bail!("message must be 1..={MAX_PLAINTEXT_BYTES} UTF-8 bytes");
@@ -252,7 +317,13 @@ pub fn encrypt_message(sender: &Identity, recipient: &ContactCard, plaintext: &s
     let shared = ephemeral_secret.diffie_hellman(&X25519PublicKey::from(recipient_public));
     let message_key = derive_message_key(shared.as_bytes(), &header)?;
     let ciphertext = ChaCha20Poly1305::new(Key::from_slice(&message_key))
-        .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: plaintext.as_bytes(), aad: &header })
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad: &header,
+            },
+        )
         .map_err(|_| anyhow::anyhow!("message encryption failed"))?;
     envelope.ciphertext = hex::encode(&ciphertext);
 
@@ -262,11 +333,19 @@ pub fn encrypt_message(sender: &Identity, recipient: &ContactCard, plaintext: &s
     Ok(envelope)
 }
 
-pub fn decrypt_message(recipient: &Identity, trusted_sender: &ContactCard, envelope: &Envelope) -> Result<String> {
+pub fn decrypt_message(
+    recipient: &Identity,
+    trusted_sender: &ContactCard,
+    envelope: &Envelope,
+) -> Result<String> {
     trusted_sender.verify()?;
     crate::protocol::validate_envelope(envelope)?;
-    if envelope.from != trusted_sender.id { bail!("sender does not match trusted contact"); }
-    if envelope.to != recipient.contact_card()?.id { bail!("recipient identity mismatch"); }
+    if envelope.from != trusted_sender.id {
+        bail!("sender does not match trusted contact");
+    }
+    if envelope.to != recipient.contact_card()?.id {
+        bail!("recipient identity mismatch");
+    }
 
     let header = header_bytes(envelope)?;
     let ciphertext = hex::decode(&envelope.ciphertext)?;
@@ -280,10 +359,18 @@ pub fn decrypt_message(recipient: &Identity, trusted_sender: &ContactCard, envel
 
     let ephemeral_bytes: [u8; 32] = decode_array(&envelope.ephemeral_public)?;
     let nonce_bytes: [u8; 12] = decode_array(&envelope.nonce)?;
-    let shared = recipient.encryption_key()?.diffie_hellman(&X25519PublicKey::from(ephemeral_bytes));
+    let shared = recipient
+        .encryption_key()?
+        .diffie_hellman(&X25519PublicKey::from(ephemeral_bytes));
     let key = derive_message_key(shared.as_bytes(), &header)?;
     let plain = ChaCha20Poly1305::new(Key::from_slice(&key))
-        .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: &ciphertext, aad: &header })
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &ciphertext,
+                aad: &header,
+            },
+        )
         .map_err(|_| anyhow::anyhow!("authentication or decryption failed"))?;
     Ok(String::from_utf8(plain)?)
 }
@@ -292,7 +379,12 @@ pub fn decrypt_message(recipient: &Identity, trusted_sender: &ContactCard, envel
 /// transmitted. The sender's public fingerprint is an HKDF context, NOT a
 /// network field. This hides stable fingerprints from passive LAN observers,
 /// but does not hide IP addresses, traffic timing, or peer counts.
-pub fn discovery_tag(self_identity: &Identity, counterpart: &ContactCard, sender_id: &str, now_ms: u64) -> Result<String> {
+pub fn discovery_tag(
+    self_identity: &Identity,
+    counterpart: &ContactCard,
+    sender_id: &str,
+    now_ms: u64,
+) -> Result<String> {
     counterpart.verify()?;
     let sender: [u8; 32] = decode_array(sender_id)?;
     let expected_self = self_identity.contact_card()?.id;
@@ -300,117 +392,191 @@ pub fn discovery_tag(self_identity: &Identity, counterpart: &ContactCard, sender
         bail!("discovery tag requires a member of this pinned pair");
     }
     let peer_key: [u8; 32] = decode_array(&counterpart.encryption_public)?;
-    let shared = self_identity.encryption_key()?.diffie_hellman(&X25519PublicKey::from(peer_key));
-    if shared.as_bytes().iter().all(|byte| *byte == 0) { bail!("invalid peer discovery key"); }
+    let shared = self_identity
+        .encryption_key()?
+        .diffie_hellman(&X25519PublicKey::from(peer_key));
+    if shared.as_bytes().iter().all(|byte| *byte == 0) {
+        bail!("invalid peer discovery key");
+    }
     let kdf = Hkdf::<Sha256>::new(Some(b"AETHER_PAIRWISE_DISCOVERY_V2"), shared.as_bytes());
     let mut info = b"LAN_TOKEN_SENDER_EPOCH_V2".to_vec();
     info.extend_from_slice(&sender);
     info.extend_from_slice(&(now_ms / crate::protocol::DISCOVERY_EPOCH_MS).to_be_bytes());
     let mut token = [0u8; 16];
-    kdf.expand(&info, &mut token).map_err(|_| anyhow::anyhow!("cannot derive discovery tag"))?;
+    kdf.expand(&info, &mut token)
+        .map_err(|_| anyhow::anyhow!("cannot derive discovery tag"))?;
     Ok(hex::encode(token))
 }
 
 fn check_discovery_time(issued_ms: u64, now_ms: u64) -> Result<()> {
-    if issued_ms.abs_diff(now_ms) > 60_000 { bail!("stale or future private discovery frame"); }
+    if issued_ms.abs_diff(now_ms) > 60_000 {
+        bail!("stale or future private discovery frame");
+    }
     Ok(())
 }
 
 /// Exactly one packet per pinned contact (a larger contact list produces more
 /// visible packet traffic). `recipient` never appears in the packet.
 pub fn sign_private_lan_beacon(
-    identity: &Identity, recipient: &ContactCard,
-    tcp_port: u16, udp_port: Option<u16>, now_ms: u64,
+    identity: &Identity,
+    recipient: &ContactCard,
+    tcp_port: u16,
+    udp_port: Option<u16>,
+    now_ms: u64,
 ) -> Result<crate::protocol::PrivateLanBeacon> {
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
     let mut beacon = crate::protocol::PrivateLanBeacon {
         version: crate::protocol::PRIVATE_DISCOVERY_VERSION,
         tag: discovery_tag(identity, recipient, &identity.contact_card()?.id, now_ms)?,
-        tcp_port, udp_port, issued_at_ms: now_ms,
-        nonce: hex::encode(nonce), signature: String::new(),
+        tcp_port,
+        udp_port,
+        issued_at_ms: now_ms,
+        nonce: hex::encode(nonce),
+        signature: String::new(),
     };
-    beacon.signature = hex::encode(identity.signing_key()?.sign(&crate::protocol::private_beacon_bytes(&beacon)?).to_bytes());
+    beacon.signature = hex::encode(
+        identity
+            .signing_key()?
+            .sign(&crate::protocol::private_beacon_bytes(&beacon)?)
+            .to_bytes(),
+    );
     Ok(beacon)
 }
 
 pub fn verify_private_lan_beacon(
     beacon: &crate::protocol::PrivateLanBeacon,
-    receiver: &Identity, pinned_sender: &ContactCard, now_ms: u64,
+    receiver: &Identity,
+    pinned_sender: &ContactCard,
+    now_ms: u64,
 ) -> Result<()> {
     pinned_sender.verify()?;
     check_discovery_time(beacon.issued_at_ms, now_ms)?;
-    let expected = discovery_tag(receiver, pinned_sender, &pinned_sender.id, beacon.issued_at_ms)?;
-    if beacon.tag != expected { bail!("private discovery token does not match this contact"); }
+    let expected = discovery_tag(
+        receiver,
+        pinned_sender,
+        &pinned_sender.id,
+        beacon.issued_at_ms,
+    )?;
+    if beacon.tag != expected {
+        bail!("private discovery token does not match this contact");
+    }
     let signature: [u8; 64] = decode_array(&beacon.signature)?;
     let public_key: [u8; 32] = decode_array(&pinned_sender.signing_public)?;
     VerifyingKey::from_bytes(&public_key)?
-        .verify_strict(&crate::protocol::private_beacon_bytes(beacon)?, &Signature::from_bytes(&signature))
+        .verify_strict(
+            &crate::protocol::private_beacon_bytes(beacon)?,
+            &Signature::from_bytes(&signature),
+        )
         .context("invalid private discovery signature")
 }
 
 /// A fresh signed request gives the contacted device proof of a pinned caller.
 pub fn sign_discovery_challenge(
-    identity: &Identity, recipient: &ContactCard, now_ms: u64,
+    identity: &Identity,
+    recipient: &ContactCard,
+    now_ms: u64,
 ) -> Result<crate::protocol::DiscoveryChallenge> {
     let mut nonce = [0u8; 32];
     OsRng.fill_bytes(&mut nonce);
     let mut request = crate::protocol::DiscoveryChallenge {
         version: crate::protocol::PRIVATE_DISCOVERY_VERSION,
         tag: discovery_tag(identity, recipient, &identity.contact_card()?.id, now_ms)?,
-        issued_at_ms: now_ms, challenge: hex::encode(nonce), signature: String::new(),
+        issued_at_ms: now_ms,
+        challenge: hex::encode(nonce),
+        signature: String::new(),
     };
-    request.signature = hex::encode(identity.signing_key()?.sign(&crate::protocol::discovery_challenge_bytes(&request)?).to_bytes());
+    request.signature = hex::encode(
+        identity
+            .signing_key()?
+            .sign(&crate::protocol::discovery_challenge_bytes(&request)?)
+            .to_bytes(),
+    );
     Ok(request)
 }
 
 pub fn verify_discovery_challenge(
     request: &crate::protocol::DiscoveryChallenge,
-    receiver: &Identity, pinned_caller: &ContactCard, now_ms: u64,
+    receiver: &Identity,
+    pinned_caller: &ContactCard,
+    now_ms: u64,
 ) -> Result<()> {
     pinned_caller.verify()?;
     check_discovery_time(request.issued_at_ms, now_ms)?;
-    if request.tag != discovery_tag(receiver, pinned_caller, &pinned_caller.id, request.issued_at_ms)? {
+    if request.tag
+        != discovery_tag(
+            receiver,
+            pinned_caller,
+            &pinned_caller.id,
+            request.issued_at_ms,
+        )?
+    {
         bail!("challenge token does not match pinned caller");
     }
     let signature: [u8; 64] = decode_array(&request.signature)?;
     let public_key: [u8; 32] = decode_array(&pinned_caller.signing_public)?;
     VerifyingKey::from_bytes(&public_key)?
-        .verify_strict(&crate::protocol::discovery_challenge_bytes(request)?, &Signature::from_bytes(&signature))
+        .verify_strict(
+            &crate::protocol::discovery_challenge_bytes(request)?,
+            &Signature::from_bytes(&signature),
+        )
         .context("invalid discovery challenge signature")
 }
 
 pub fn sign_discovery_proof(
-    identity: &Identity, requester: &ContactCard,
-    request: &crate::protocol::DiscoveryChallenge, now_ms: u64,
+    identity: &Identity,
+    requester: &ContactCard,
+    request: &crate::protocol::DiscoveryChallenge,
+    now_ms: u64,
 ) -> Result<crate::protocol::DiscoveryProof> {
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
     let mut proof = crate::protocol::DiscoveryProof {
         version: crate::protocol::PRIVATE_DISCOVERY_VERSION,
         tag: discovery_tag(identity, requester, &identity.contact_card()?.id, now_ms)?,
-        issued_at_ms: now_ms, challenge: request.challenge.clone(),
-        responder_nonce: hex::encode(nonce), signature: String::new(),
+        issued_at_ms: now_ms,
+        challenge: request.challenge.clone(),
+        responder_nonce: hex::encode(nonce),
+        signature: String::new(),
     };
-    proof.signature = hex::encode(identity.signing_key()?.sign(&crate::protocol::discovery_proof_bytes(&proof)?).to_bytes());
+    proof.signature = hex::encode(
+        identity
+            .signing_key()?
+            .sign(&crate::protocol::discovery_proof_bytes(&proof)?)
+            .to_bytes(),
+    );
     Ok(proof)
 }
 
 pub fn verify_discovery_proof(
     proof: &crate::protocol::DiscoveryProof,
     request: &crate::protocol::DiscoveryChallenge,
-    verifier: &Identity, expected_responder: &ContactCard, now_ms: u64,
+    verifier: &Identity,
+    expected_responder: &ContactCard,
+    now_ms: u64,
 ) -> Result<()> {
     expected_responder.verify()?;
     check_discovery_time(proof.issued_at_ms, now_ms)?;
-    if proof.challenge != request.challenge { bail!("discovery proof was for a different challenge"); }
-    if proof.tag != discovery_tag(verifier, expected_responder, &expected_responder.id, proof.issued_at_ms)? {
+    if proof.challenge != request.challenge {
+        bail!("discovery proof was for a different challenge");
+    }
+    if proof.tag
+        != discovery_tag(
+            verifier,
+            expected_responder,
+            &expected_responder.id,
+            proof.issued_at_ms,
+        )?
+    {
         bail!("discovery proof token does not match pinned peer");
     }
     let signature: [u8; 64] = decode_array(&proof.signature)?;
     let public_key: [u8; 32] = decode_array(&expected_responder.signing_public)?;
     VerifyingKey::from_bytes(&public_key)?
-        .verify_strict(&crate::protocol::discovery_proof_bytes(proof)?, &Signature::from_bytes(&signature))
+        .verify_strict(
+            &crate::protocol::discovery_proof_bytes(proof)?,
+            &Signature::from_bytes(&signature),
+        )
         .context("invalid live discovery proof signature")
 }
 
@@ -449,9 +615,22 @@ mod tests {
         let charlie_card = charlie.contact_card().unwrap();
         let beacon = sign_private_lan_beacon(&alice, &bob_card, 7878, Some(7879), now).unwrap();
         verify_private_lan_beacon(&beacon, &bob, &alice_card, now).unwrap();
-        assert_eq!(beacon.tag, discovery_tag(&bob, &alice_card, &alice_card.id, now).unwrap());
-        assert_ne!(beacon.tag, sign_private_lan_beacon(&alice, &charlie_card, 7878, None, now).unwrap().tag);
-        assert_ne!(beacon.tag, sign_private_lan_beacon(&alice, &bob_card, 7878, None, now + 31_000).unwrap().tag);
+        assert_eq!(
+            beacon.tag,
+            discovery_tag(&bob, &alice_card, &alice_card.id, now).unwrap()
+        );
+        assert_ne!(
+            beacon.tag,
+            sign_private_lan_beacon(&alice, &charlie_card, 7878, None, now)
+                .unwrap()
+                .tag
+        );
+        assert_ne!(
+            beacon.tag,
+            sign_private_lan_beacon(&alice, &bob_card, 7878, None, now + 31_000)
+                .unwrap()
+                .tag
+        );
         assert!(verify_private_lan_beacon(&beacon, &charlie, &alice_card, now).is_err());
         let wire = serde_json::to_string(&beacon).unwrap();
         assert!(!wire.contains("peer_id"));
@@ -473,15 +652,45 @@ mod tests {
         let now = 1_800_000_005_000u64;
         let request = sign_discovery_challenge(&alice, &bob.contact_card().unwrap(), now).unwrap();
         verify_discovery_challenge(&request, &bob, &alice.contact_card().unwrap(), now).unwrap();
-        assert!(verify_discovery_challenge(&request, &charlie, &alice.contact_card().unwrap(), now).is_err());
-        let proof = sign_discovery_proof(&bob, &alice.contact_card().unwrap(), &request, now).unwrap();
-        verify_discovery_proof(&proof, &request, &alice, &bob.contact_card().unwrap(), now).unwrap();
-        assert!(verify_discovery_proof(&proof, &request, &alice, &charlie.contact_card().unwrap(), now).is_err());
-        let changed_request = sign_discovery_challenge(&alice, &bob.contact_card().unwrap(), now).unwrap();
-        assert!(verify_discovery_proof(&proof, &changed_request, &alice, &bob.contact_card().unwrap(), now).is_err());
+        assert!(verify_discovery_challenge(
+            &request,
+            &charlie,
+            &alice.contact_card().unwrap(),
+            now
+        )
+        .is_err());
+        let proof =
+            sign_discovery_proof(&bob, &alice.contact_card().unwrap(), &request, now).unwrap();
+        verify_discovery_proof(&proof, &request, &alice, &bob.contact_card().unwrap(), now)
+            .unwrap();
+        assert!(verify_discovery_proof(
+            &proof,
+            &request,
+            &alice,
+            &charlie.contact_card().unwrap(),
+            now
+        )
+        .is_err());
+        let changed_request =
+            sign_discovery_challenge(&alice, &bob.contact_card().unwrap(), now).unwrap();
+        assert!(verify_discovery_proof(
+            &proof,
+            &changed_request,
+            &alice,
+            &bob.contact_card().unwrap(),
+            now
+        )
+        .is_err());
         let mut changed_proof = proof.clone();
         changed_proof.responder_nonce = "00".repeat(16);
-        assert!(verify_discovery_proof(&changed_proof, &request, &alice, &bob.contact_card().unwrap(), now).is_err());
+        assert!(verify_discovery_proof(
+            &changed_proof,
+            &request,
+            &alice,
+            &bob.contact_card().unwrap(),
+            now
+        )
+        .is_err());
     }
 
     #[test]
@@ -499,8 +708,12 @@ mod tests {
     fn encryption_roundtrip_with_offline_recipient() {
         let alice = Identity::generate();
         let bob = Identity::generate();
-        let envelope = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello from Rust 🦀").unwrap();
-        assert_eq!(decrypt_message(&bob, &alice.contact_card().unwrap(), &envelope).unwrap(), "hello from Rust 🦀");
+        let envelope =
+            encrypt_message(&alice, &bob.contact_card().unwrap(), "hello from Rust 🦀").unwrap();
+        assert_eq!(
+            decrypt_message(&bob, &alice.contact_card().unwrap(), &envelope).unwrap(),
+            "hello from Rust 🦀"
+        );
     }
 
     #[test]
@@ -555,13 +768,14 @@ mod tests {
     }
 }
 
-
 /// Dedicated binding of an Olm identity and one-time key to the *existing*
 /// independently verified Aether Ed25519 contact identity. Not a general
 /// arbitrary-message signing API.
 fn olm_binding_bytes(
-    ratchet_identity: &[u8; 32], one_time_key: &[u8; 32],
-    issued_at_ms: u64, expires_at_ms: u64,
+    ratchet_identity: &[u8; 32],
+    one_time_key: &[u8; 32],
+    issued_at_ms: u64,
+    expires_at_ms: u64,
 ) -> Vec<u8> {
     let mut data = b"AETHER_PINNED_OLM_PREKEY_V1".to_vec();
     data.extend_from_slice(ratchet_identity);
@@ -573,21 +787,33 @@ fn olm_binding_bytes(
 
 impl Identity {
     pub fn sign_olm_prekey(
-        &self, ratchet_identity: &[u8; 32], one_time_key: &[u8; 32],
-        issued_at_ms: u64, expires_at_ms: u64,
+        &self,
+        ratchet_identity: &[u8; 32],
+        one_time_key: &[u8; 32],
+        issued_at_ms: u64,
+        expires_at_ms: u64,
     ) -> Result<String> {
-        if expires_at_ms <= issued_at_ms { bail!("invalid prekey expiry"); }
-        let payload = olm_binding_bytes(ratchet_identity, one_time_key, issued_at_ms, expires_at_ms);
+        if expires_at_ms <= issued_at_ms {
+            bail!("invalid prekey expiry");
+        }
+        let payload =
+            olm_binding_bytes(ratchet_identity, one_time_key, issued_at_ms, expires_at_ms);
         Ok(hex::encode(self.signing_key()?.sign(&payload).to_bytes()))
     }
 }
 
 pub fn verify_olm_prekey(
-    pinned: &ContactCard, ratchet_identity: &[u8; 32], one_time_key: &[u8; 32],
-    issued_at_ms: u64, expires_at_ms: u64, signature: &str,
+    pinned: &ContactCard,
+    ratchet_identity: &[u8; 32],
+    one_time_key: &[u8; 32],
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    signature: &str,
 ) -> Result<()> {
     pinned.verify()?;
-    if expires_at_ms <= issued_at_ms { bail!("invalid prekey expiry"); }
+    if expires_at_ms <= issued_at_ms {
+        bail!("invalid prekey expiry");
+    }
     let sign_key: [u8; 32] = decode_array(&pinned.signing_public)?;
     let signature: [u8; 64] = decode_array(signature)?;
     let bytes = olm_binding_bytes(ratchet_identity, one_time_key, issued_at_ms, expires_at_ms);

@@ -15,16 +15,27 @@ fn main() -> Result<()> {
     let alice_bundle = alice.create_prekey_bundle(&alice_identity, 1_000)?;
     let bob_bundle = bob.create_prekey_bundle(&bob_identity, 1_000)?;
     let packet = alice.queue_outgoing(
-        &alice_identity, &bob_identity.contact_card()?, &bob_bundle,
-        "Hello with an Olm ratchet", 2_000,
+        &alice_identity,
+        &bob_identity.contact_card()?,
+        &bob_bundle,
+        "Hello with an Olm ratchet",
+        2_000,
     )?;
     let (body, fresh) = bob.accept_incoming(
-        &bob_identity, &alice_identity.contact_card()?, &alice_bundle, &packet, 2_000,
+        &bob_identity,
+        &alice_identity.contact_card()?,
+        &alice_bundle,
+        &packet,
+        2_000,
     )?;
     assert!(fresh);
     println!("Bob decrypted the ratcheted message: {body}");
     let (_, fresh_again) = bob.accept_incoming(
-        &bob_identity, &alice_identity.contact_card()?, &alice_bundle, &packet, 2_001,
+        &bob_identity,
+        &alice_identity.contact_card()?,
+        &alice_bundle,
+        &packet,
+        2_001,
     )?;
     assert!(!fresh_again);
     println!("Retransmission deduplicated; nothing was stored centrally.");

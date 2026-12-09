@@ -7,8 +7,19 @@
 use aether_core::{verify_receipt, ContactCard, Envelope, Identity, PeerFrame};
 use aether_session::EncryptedSession;
 use anyhow::{bail, Context, Result};
-use std::{collections::BTreeMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::{Duration, Instant}};
-use tokio::{net::{TcpStream, UdpSocket}, sync::Mutex, time::timeout};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::{TcpStream, UdpSocket},
+    sync::Mutex,
+    time::timeout,
+};
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(4);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -37,7 +48,9 @@ pub struct TransportRegistry {
 }
 
 impl TransportRegistry {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn defaults() -> Self {
         let mut registry = Self::new();
         registry.register(TcpTransport::default());
@@ -45,7 +58,8 @@ impl TransportRegistry {
         registry
     }
     pub fn register<T: Transport + 'static>(&mut self, adapter: T) {
-        self.adapters.insert(adapter.scheme().to_string(), Arc::new(adapter));
+        self.adapters
+            .insert(adapter.scheme().to_string(), Arc::new(adapter));
     }
     pub fn get(&self, scheme: &str) -> Option<&Arc<dyn Transport>> {
         self.adapters.get(scheme)
@@ -71,8 +85,7 @@ struct CachedSession {
     completed: u32,
 }
 fn rotation_required(completed: u32, opened: Instant, now: Instant) -> bool {
-    completed >= MAX_SESSION_DELIVERIES
-        || now.saturating_duration_since(opened) >= MAX_SESSION_AGE
+    completed >= MAX_SESSION_DELIVERIES || now.saturating_duration_since(opened) >= MAX_SESSION_AGE
 }
 impl CachedSession {
     fn needs_rotation(&self, now: Instant) -> bool {
@@ -87,15 +100,24 @@ pub struct TcpTransport {
 }
 
 impl TcpTransport {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     async fn send_pooled(
-        &self, address: &str, sender: &Identity, envelope: &Envelope,
+        &self,
+        address: &str,
+        sender: &Identity,
+        envelope: &Envelope,
         recipient: &ContactCard,
     ) -> Result<()> {
-        if envelope.to != recipient.id { bail!("TCP: recipient fingerprint mismatch"); }
+        if envelope.to != recipient.id {
+            bail!("TCP: recipient fingerprint mismatch");
+        }
         let from = sender.contact_card()?.id;
-        if envelope.from != from { bail!("TCP: sender identity mismatch"); }
+        if envelope.from != from {
+            bail!("TCP: sender identity mismatch");
+        }
         recipient.verify()?;
 
         let key = (from, recipient.id.clone(), address.to_owned());
@@ -108,7 +130,9 @@ impl TcpTransport {
                 // senders retain their own Arc until the operation completes.
                 // Do not close an in-progress session under another sender.
                 if pool.len() >= MAX_POOLED_SESSIONS {
-                    if let Some(evict) = pool.keys().next().cloned() { pool.remove(&evict); }
+                    if let Some(evict) = pool.keys().next().cloned() {
+                        pool.remove(&evict);
+                    }
                 }
                 let new = Arc::new(Mutex::new(None));
                 pool.insert(key, Arc::clone(&new));
@@ -116,12 +140,16 @@ impl TcpTransport {
             }
         };
         let mut session = slot.lock().await;
-        if session.as_ref().is_some_and(|cached| cached.needs_rotation(Instant::now())) {
+        if session
+            .as_ref()
+            .is_some_and(|cached| cached.needs_rotation(Instant::now()))
+        {
             // Close before creating a new authenticated Noise session.
             session.take();
         }
         if session.is_none() {
-            let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
+            let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
+                .await
                 .context("TCP dial timed out")?
                 .with_context(|| format!("TCP dial failed: {address}"))?;
             *session = Some(CachedSession {
@@ -132,13 +160,23 @@ impl TcpTransport {
         }
 
         let result = async {
-            let channel = session.as_mut().expect("session initialized before sending");
-            channel.channel.send(&PeerFrame::Envelope { envelope: envelope.clone() }).await?;
+            let channel = session
+                .as_mut()
+                .expect("session initialized before sending");
+            channel
+                .channel
+                .send(&PeerFrame::Envelope {
+                    envelope: envelope.clone(),
+                })
+                .await?;
             match channel.channel.recv().await? {
-                Some(PeerFrame::Receipt { receipt }) => verify_receipt(&receipt, envelope, recipient),
+                Some(PeerFrame::Receipt { receipt }) => {
+                    verify_receipt(&receipt, envelope, recipient)
+                }
                 _ => bail!("TCP: no authenticated signed recipient receipt"),
             }
-        }.await;
+        }
+        .await;
         // A failed read, handshake, or receipt makes session reuse unsafe.
         // Keep the original ciphertext queued; the caller can retry or fail over.
         if result.is_err() {
@@ -151,8 +189,16 @@ impl TcpTransport {
 }
 
 impl Transport for TcpTransport {
-    fn scheme(&self) -> &'static str { "tcp" }
-    fn send<'a>(&'a self, address: &'a str, sender: &'a Identity, envelope: &'a Envelope, recipient: &'a ContactCard) -> TransportFuture<'a> {
+    fn scheme(&self) -> &'static str {
+        "tcp"
+    }
+    fn send<'a>(
+        &'a self,
+        address: &'a str,
+        sender: &'a Identity,
+        envelope: &'a Envelope,
+        recipient: &'a ContactCard,
+    ) -> TransportFuture<'a> {
         Box::pin(async move { self.send_pooled(address, sender, envelope, recipient).await })
     }
 }
@@ -160,8 +206,16 @@ impl Transport for TcpTransport {
 pub struct UdpTransport;
 
 impl Transport for UdpTransport {
-    fn scheme(&self) -> &'static str { "udp" }
-    fn send<'a>(&'a self, address: &'a str, sender: &'a Identity, envelope: &'a Envelope, recipient: &'a ContactCard) -> TransportFuture<'a> {
+    fn scheme(&self) -> &'static str {
+        "udp"
+    }
+    fn send<'a>(
+        &'a self,
+        address: &'a str,
+        sender: &'a Identity,
+        envelope: &'a Envelope,
+        recipient: &'a ContactCard,
+    ) -> TransportFuture<'a> {
         Box::pin(async move { send_udp(address, envelope, recipient).await })
     }
 }
@@ -169,15 +223,27 @@ impl Transport for UdpTransport {
 /// Direct TCP uses Noise IK, not plaintext frame delivery. Pinned X25519 keys
 /// are verified by the handshake BEFORE any envelope is transmitted.
 pub async fn send_tcp(
-    address: &str, sender: &Identity, envelope: &Envelope, recipient: &ContactCard,
+    address: &str,
+    sender: &Identity,
+    envelope: &Envelope,
+    recipient: &ContactCard,
 ) -> Result<()> {
-    if envelope.to != recipient.id { bail!("TCP: recipient fingerprint mismatch"); }
-    if envelope.from != sender.contact_card()?.id { bail!("TCP: sender identity mismatch"); }
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await
+    if envelope.to != recipient.id {
+        bail!("TCP: recipient fingerprint mismatch");
+    }
+    if envelope.from != sender.contact_card()?.id {
+        bail!("TCP: sender identity mismatch");
+    }
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
+        .await
         .context("TCP dial timed out")?
         .with_context(|| format!("TCP dial failed: {address}"))?;
     let mut session = EncryptedSession::initiate(tcp, sender, recipient).await?;
-    session.send(&PeerFrame::Envelope { envelope: envelope.clone() }).await?;
+    session
+        .send(&PeerFrame::Envelope {
+            envelope: envelope.clone(),
+        })
+        .await?;
     match session.recv().await? {
         Some(PeerFrame::Receipt { receipt }) => verify_receipt(&receipt, envelope, recipient),
         _ => bail!("TCP: no authenticated signed recipient receipt"),
@@ -185,22 +251,43 @@ pub async fn send_tcp(
 }
 
 pub async fn send_udp(address: &str, envelope: &Envelope, recipient: &ContactCard) -> Result<()> {
-    if envelope.to != recipient.id { bail!("UDP: recipient fingerprint mismatch"); }
-    let remote: SocketAddr = address.parse().context("UDP requires a numeric IP:port")?;
-    if remote.port() == 0 { bail!("UDP destination port cannot be zero"); }
-    let packet = serde_json::to_vec(&PeerFrame::Envelope { envelope: envelope.clone() })?;
-    if packet.len() > MAX_UDP_DATAGRAM {
-        bail!("UDP envelope is {} bytes, exceeding the {MAX_UDP_DATAGRAM}-byte limit; use TCP", packet.len());
+    if envelope.to != recipient.id {
+        bail!("UDP: recipient fingerprint mismatch");
     }
-    let local = if remote.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-    let socket = UdpSocket::bind(local).await.context("UDP local bind failed")?;
+    let remote: SocketAddr = address.parse().context("UDP requires a numeric IP:port")?;
+    if remote.port() == 0 {
+        bail!("UDP destination port cannot be zero");
+    }
+    let packet = serde_json::to_vec(&PeerFrame::Envelope {
+        envelope: envelope.clone(),
+    })?;
+    if packet.len() > MAX_UDP_DATAGRAM {
+        bail!(
+            "UDP envelope is {} bytes, exceeding the {MAX_UDP_DATAGRAM}-byte limit; use TCP",
+            packet.len()
+        );
+    }
+    let local = if remote.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(local)
+        .await
+        .context("UDP local bind failed")?;
     socket.connect(remote).await.context("UDP connect failed")?;
-    timeout(IO_TIMEOUT, socket.send(&packet)).await.context("UDP send timeout")??;
+    timeout(IO_TIMEOUT, socket.send(&packet))
+        .await
+        .context("UDP send timeout")??;
     // UDP is lossy: a timeout is NOT a negative delivery acknowledgement.
     // The caller may retry the identical envelope on another transport.
     let mut buf = [0u8; MAX_UDP_DATAGRAM + 1];
-    let n = timeout(IO_TIMEOUT, socket.recv(&mut buf)).await.context("UDP receipt timeout")??;
-    if n > MAX_UDP_DATAGRAM { bail!("oversized UDP receipt"); }
+    let n = timeout(IO_TIMEOUT, socket.recv(&mut buf))
+        .await
+        .context("UDP receipt timeout")??;
+    if n > MAX_UDP_DATAGRAM {
+        bail!("oversized UDP receipt");
+    }
     match serde_json::from_slice::<PeerFrame>(&buf[..n])? {
         PeerFrame::Receipt { receipt } => verify_receipt(&receipt, envelope, recipient),
         _ => bail!("UDP: expected signed recipient receipt"),
@@ -214,9 +301,17 @@ mod tests {
     fn rotation_is_bounded_by_time_and_acknowledged_message_count() {
         let start = Instant::now();
         assert!(!rotation_required(0, start, start));
-        assert!(!rotation_required(1023, start, start + Duration::from_secs(599)));
+        assert!(!rotation_required(
+            1023,
+            start,
+            start + Duration::from_secs(599)
+        ));
         assert!(rotation_required(1024, start, start));
-        assert!(rotation_required(0, start, start + Duration::from_secs(600)));
+        assert!(rotation_required(
+            0,
+            start,
+            start + Duration::from_secs(600)
+        ));
     }
 
     #[test]

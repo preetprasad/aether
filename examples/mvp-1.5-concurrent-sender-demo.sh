@@ -69,7 +69,7 @@ MANUAL1_PID="$!"
 MANUAL2_PID="$!"
 DONE=0
 for _ in $(seq 1 50); do
-  if alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 2 delivered'; then > /dev/null
+  if alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 2 delivered' > /dev/null; then
     DONE=1
     break
   fi

@@ -1755,10 +1755,15 @@ mod tests {
     use aether_core::{encrypt_message, sign_lan_beacon, sign_receipt, verify_receipt};
     // tempfile >= 3.2x creates 0755 dirs; profiles require 0700.
     fn tempdir() -> std::io::Result<tempfile::TempDir> {
-        use std::os::unix::fs::PermissionsExt;
-        tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+        }
+        #[cfg(not(unix))]
+        tempfile::tempdir()
     }
     use tokio::net::TcpListener;
 

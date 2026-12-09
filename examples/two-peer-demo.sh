@@ -51,7 +51,7 @@ kill -0 "$BOB_PID"
 # Poll for the recipient-signed delivery ACK (upper bound 25 seconds).
 SUCCESS=0
 for i in $(seq 1 100); do
-  if alice status --dir "$ROOT/alice" | grep '0 queued, 1 delivered'; then > /dev/null
+  if alice status --dir "$ROOT/alice" | grep '0 queued, 1 delivered' > /dev/null; then
     SUCCESS=1
     break
   fi

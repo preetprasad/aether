@@ -61,7 +61,7 @@ for _ in $(seq 1 100); do
     echo 'Aether daemon exited prematurely'; cat "$ROOT/alice.log" "$ROOT/bob.log"
     exit 1
   fi
-  if alice status --dir "$ROOT/alice" | grep '0 queued, 1 delivered'; then > /dev/null
+  if alice status --dir "$ROOT/alice" | grep '0 queued, 1 delivered' > /dev/null; then
     SUCCESS=1
     break
   fi
@@ -74,7 +74,7 @@ if [[ "$SUCCESS" -ne 1 ]]; then
 fi
 alice routes --dir "$ROOT/alice" --to "$BOB_ID"
 bob inbox --dir "$ROOT/bob"
-if ! bob status --dir "$ROOT/bob" | grep '1 received'; then > /dev/null
+if ! bob status --dir "$ROOT/bob" | grep '1 received' > /dev/null; then
   echo 'Recipient must store exactly one copy'; exit 1
 fi
 printf '\nPASS: private LAN discovery -> live signed identity proof -> local route -> direct delivery.\n'

@@ -44,7 +44,7 @@ alice set-peer --dir "$ROOT/alice" --to "$BOB_ID" --address "127.0.0.1:$BOB_PORT
 
 # Background sender starts with Bob offline. Its v2 worker will keep ratcheted
 # ciphertext in Alice's own SQLCipher database until Bob becomes reachable.
-alice run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 250 \
+"$CLI" --passphrase-file "$ROOT/alice.pass" run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 250 \
   >"$ROOT/alice.log" 2>&1 &
 ALICE_PID="$!"
 sleep 0.75
@@ -54,22 +54,22 @@ printf '%s' 'Message one, persisted locally while recipient is offline.' |
 printf '%s' 'Message two must not pass the first while it is undelivered.' |
   alice send-ratchet --dir "$ROOT/alice" --to "$BOB_ID"
 sleep 1
-alice status-ratchet --dir "$ROOT/alice" | grep -q '2 queued, 0 delivered'
+alice status-ratchet --dir "$ROOT/alice" | grep '2 queued, 0 delivered' > /dev/null
 
 # No flush-ratchet: Bob starts listening and Alice's daemon retries itself.
-bob listen --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_PORT" >"$ROOT/bob.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_PORT" >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 sleep 0.5
 kill -0 "$BOB_PID"
 # Deliberately race TWO manual flush clients against the background daemon.
 # All three share the same on-device SQLCipher peer lease, but NEVER a server.
-alice flush-ratchet --dir "$ROOT/alice" --to "$BOB_ID"   >"$ROOT/manual1.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/alice.pass" flush-ratchet --dir "$ROOT/alice" --to "$BOB_ID"   >"$ROOT/manual1.log" 2>&1 &
 MANUAL1_PID="$!"
-alice flush-ratchet --dir "$ROOT/alice" --to "$BOB_ID"   >"$ROOT/manual2.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/alice.pass" flush-ratchet --dir "$ROOT/alice" --to "$BOB_ID"   >"$ROOT/manual2.log" 2>&1 &
 MANUAL2_PID="$!"
 DONE=0
 for _ in $(seq 1 50); do
-  if alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 2 delivered'; then
+  if alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 2 delivered'; then > /dev/null
     DONE=1
     break
   fi
@@ -86,7 +86,7 @@ wait "$MANUAL1_PID"
 wait "$MANUAL2_PID"
 MANUAL1_PID=""
 MANUAL2_PID=""
-bob status-ratchet --dir "$ROOT/bob" | grep -q '0 queued, 0 delivered, 2 received'
-bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'Message two must not pass the first'
+bob status-ratchet --dir "$ROOT/bob" | grep '0 queued, 0 delivered, 2 received' > /dev/null
+bob inbox-ratchet --dir "$ROOT/bob" | grep 'Message two must not pass the first' > /dev/null
 echo 'Aether MVP 1.5: daemon + two manual senders coordinated without duplicate inbox entries.'
 echo 'No relay and no central server storage were used.'

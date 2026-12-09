@@ -13,3 +13,6 @@
 **/contacts/
 **/alice-public.json
 **/bob-public.json
+
+# Tauri-generated schemas
+apps/desktop/src-tauri/gen/

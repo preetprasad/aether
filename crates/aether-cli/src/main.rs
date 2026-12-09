@@ -985,7 +985,7 @@ mod diagnostics_tests {
         };
         let obj = ui_snapshot_json(&audit, (2, 5, 3));
         assert_eq!(obj["schema"], "aether.local-ui-snapshot.v1");
-        assert_eq!(obj["app_version"], "2.3.0");
+        assert_eq!(obj["app_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(obj["delivery"]["queued"], 2);
         assert_eq!(obj["ratchet"]["sessions"], 2);
         assert_eq!(obj.as_object().unwrap().len(), 7);

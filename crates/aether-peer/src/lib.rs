@@ -2,10 +2,10 @@
 //! Wire v0.4 retained; v0.6 encrypts each device's entire SQLite database.
 use aether_core::protocol::codec;
 use aether_core::{
-    decrypt_message, sign_discovery_challenge, sign_discovery_proof, sign_lan_beacon,
-    sign_private_lan_beacon, sign_receipt, verify_discovery_challenge, verify_discovery_proof,
-    verify_lan_beacon, verify_private_lan_beacon, ContactCard, DeliveryReceipt, Envelope, Identity,
-    LanBeacon, PeerFrame, PrivateLanBeacon,
+    decrypt_message, sign_discovery_challenge, sign_discovery_proof, sign_private_lan_beacon,
+    sign_receipt, verify_discovery_challenge, verify_discovery_proof, verify_lan_beacon,
+    verify_private_lan_beacon, ContactCard, DeliveryReceipt, Envelope, Identity, LanBeacon,
+    PeerFrame, PrivateLanBeacon,
 };
 use aether_core::{sign_ratchet_receipt, RatchetReceipt};
 use aether_discovery::{decode_private_beacon, is_local_source, LanSocket, MAX_BEACON_BYTES};
@@ -340,9 +340,12 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 async fn send_frame(stream: &mut FramedTcp, frame: &PeerFrame) -> Result<()> {
-    timeout(IO_TIMEOUT, stream.send(serde_json::to_vec(frame)?.into()))
-        .await
-        .context("peer write timeout")??;
+    timeout(
+        IO_TIMEOUT,
+        stream.send(tokio_util::bytes::Bytes::from(serde_json::to_vec(frame)?)),
+    )
+    .await
+    .context("peer write timeout")??;
     Ok(())
 }
 
@@ -1732,7 +1735,7 @@ pub async fn run_device_with_discovery(
             None => std::future::pending::<Result<()>>().await,
         }
     };
-    let outgoing = outbound_loop(profile, interval);
+    let outgoing = outbound_loop(profile.clone(), interval);
     tokio::select! {
         result = incoming_tcp => result,
         result = incoming_udp => result,
@@ -1749,8 +1752,14 @@ pub async fn run_device_with_discovery(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aether_core::{encrypt_message, sign_receipt, verify_receipt};
-    use tempfile::tempdir;
+    use aether_core::{encrypt_message, sign_lan_beacon, sign_receipt, verify_receipt};
+    // tempfile >= 3.2x creates 0755 dirs; profiles require 0700.
+    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+    }
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -3381,7 +3390,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(report.delivered, 2);
-        drop(registry);
         bob_task.await.unwrap();
         carol_task.await.unwrap();
     }

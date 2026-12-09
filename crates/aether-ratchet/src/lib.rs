@@ -360,7 +360,12 @@ impl RatchetStore {
             }
         }
         {
-            let mut stmt = self.db.prepare("SELECT bundle_json FROM ratchet_prekeys")?;
+            // The device's own advertised bundle shares this table; count only
+            // REMOTE peers' cached bundles.
+            let mut stmt = self.db.prepare(
+                "SELECT bundle_json FROM ratchet_prekeys
+                 WHERE peer_id NOT IN (SELECT owner_id FROM ratchet_accounts)",
+            )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
                 let _: SignedPrekeyBundle = serde_json::from_str(&row?)
@@ -1378,7 +1383,13 @@ fn save_session(tx: &Transaction<'_>, owner: &str, peer: &str, session: &Session
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
+    // tempfile >= 3.2x creates 0755 dirs; profiles require 0700.
+    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+    }
 
     #[test]
     fn signed_remote_prekey_freshness_preserves_expired_but_authenticated_state() -> Result<()> {
@@ -2072,7 +2083,8 @@ mod tests {
         assert_eq!(outgoing[0].1, bob.contact_card()?.id);
         assert_eq!(outgoing[0].2, "queued");
         assert_eq!(outgoing[0].3, 1_234);
-        receiver.accept_incoming(&bob, &alice.contact_card()?, &bundle, &packet, 1_300)?;
+        let alice_bundle = sender.create_prekey_bundle(&alice, 1_000)?;
+        receiver.accept_incoming(&bob, &alice.contact_card()?, &alice_bundle, &packet, 1_300)?;
         let incoming = receiver.recent_inbox_timeline(50)?;
         assert_eq!(incoming.len(), 1);
         assert_eq!(incoming[0].1, alice.contact_card()?.id);

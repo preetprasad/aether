@@ -30,15 +30,18 @@ type Frames = Framed<TcpStream, LengthDelimitedCodec>;
 
 fn peer_static(card: &ContactCard) -> Result<[u8; 32]> {
     card.verify()?;
-    Ok(hex::decode(&card.encryption_public)?
+    hex::decode(&card.encryption_public)?
         .try_into()
-        .map_err(|_| anyhow!("invalid contact X25519 key length"))?)
+        .map_err(|_| anyhow!("invalid contact X25519 key length"))
 }
 
 async fn put(frames: &mut Frames, bytes: &[u8]) -> Result<()> {
-    timeout(FRAME_TIMEOUT, frames.send(bytes.to_vec().into()))
-        .await
-        .context("encrypted frame write timed out")??;
+    timeout(
+        FRAME_TIMEOUT,
+        frames.send(tokio_util::bytes::Bytes::copy_from_slice(bytes)),
+    )
+    .await
+    .context("encrypted frame write timed out")??;
     Ok(())
 }
 

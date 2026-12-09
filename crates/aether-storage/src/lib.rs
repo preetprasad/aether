@@ -220,6 +220,7 @@ impl LocalStore {
     /// Short-lived addresses learned from signed announcements by pinned peers.
     /// No peer identity, ciphertext or key is written to a central service.
     /// Returns true only if a route is new, different or previously expired.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_discovered_route(
         &self,
         peer_id: &str,
@@ -247,6 +248,7 @@ impl LocalStore {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store_route(
         &self,
         peer_id: &str,
@@ -502,6 +504,13 @@ fn validate_peer_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Open the SAME device-local SQLCipher database for the separately versioned
+/// ratchet experiment. This intentionally does not allow an unencrypted fallback.
+/// The caller must implement crash-safe transactions for ratchet state changes.
+pub fn open_ratchet_connection(profile_dir: &Path, identity: &Identity) -> Result<Connection> {
+    cipher::open_encrypted(profile_dir, identity)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,7 +573,7 @@ mod tests {
             store.set_peer_endpoint(&peer_id, "127.0.0.1:7878").unwrap();
             assert_eq!(store.due_outgoing(10_000, 16).unwrap().len(), 1);
             let next = store.record_failed_attempt(&e, 10_000).unwrap().unwrap();
-            assert!(next >= 11_000 && next <= 11_200);
+            assert!((11_000..=11_200).contains(&next));
             assert!(store.due_outgoing(10_000, 16).unwrap().is_empty());
         }
         let store = LocalStore::open(temp.path(), &alice).unwrap();
@@ -798,11 +807,4 @@ mod tests {
         store.set_peer_endpoint(&e.to, "127.0.0.1:1234").unwrap();
         assert_eq!(store.due_outgoing(u64::MAX / 4, 3).unwrap().len(), 1);
     }
-}
-
-/// Open the SAME device-local SQLCipher database for the separately versioned
-/// ratchet experiment. This intentionally does not allow an unencrypted fallback.
-/// The caller must implement crash-safe transactions for ratchet state changes.
-pub fn open_ratchet_connection(profile_dir: &Path, identity: &Identity) -> Result<Connection> {
-    cipher::open_encrypted(profile_dir, identity)
 }

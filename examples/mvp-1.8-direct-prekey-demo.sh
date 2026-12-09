@@ -31,8 +31,8 @@ BOB_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])'
 # The demo uses two direct loopback ports; no relay, API, or shared message DB.
 ALICE_PORT="${AETHER_18_ALICE_PORT:-19881}"
 BOB_PORT="${AETHER_18_BOB_PORT:-19882}"
-alice listen --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" >"$ROOT/alice.log" 2>&1 & ALICE_PID="$!"
-bob listen --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_PORT" >"$ROOT/bob.log" 2>&1 & BOB_PID="$!"
+"$CLI" --passphrase-file "$ROOT/alice.pass" listen --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" >"$ROOT/alice.log" 2>&1 & ALICE_PID="$!"
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_PORT" >"$ROOT/bob.log" 2>&1 & BOB_PID="$!"
 sleep 1
 kill -0 "$ALICE_PID"; kill -0 "$BOB_PID"
 alice prekey-fetch --dir "$ROOT/alice" --to "$BOB_ID" --peer "127.0.0.1:$BOB_PORT"
@@ -41,6 +41,6 @@ bob prekey-fetch --dir "$ROOT/bob" --to "$ALICE_ID" --peer "127.0.0.1:$ALICE_POR
 printf 'Hello via the serverless prekey protocol.' |
   alice send-ratchet --dir "$ROOT/alice" --to "$BOB_ID"
 alice flush-ratchet --dir "$ROOT/alice" --to "$BOB_ID" --peer "127.0.0.1:$BOB_PORT"
-bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'Hello via the serverless prekey protocol.'
-alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'
+bob inbox-ratchet --dir "$ROOT/bob" | grep 'Hello via the serverless prekey protocol.' > /dev/null
+alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 1 delivered' > /dev/null
 echo 'MVP 1.8: serverless authenticated direct prekey fetch and ratcheted message delivery succeeded.'

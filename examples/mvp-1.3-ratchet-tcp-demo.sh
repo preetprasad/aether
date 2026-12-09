@@ -36,16 +36,16 @@ bob prekey-import --dir "$ROOT/bob" --file "$ROOT/alice-prekey.json"
 
 printf '%s' 'Hello via the ratchet, stored on my device only.' |
   alice send-ratchet --dir "$ROOT/alice" --to "$BOB_ID"
-alice status-ratchet --dir "$ROOT/alice" | grep -q '1 queued, 0 delivered'
+alice status-ratchet --dir "$ROOT/alice" | grep '1 queued, 0 delivered' > /dev/null
 
-bob listen --dir "$ROOT/bob" --bind "127.0.0.1:$PORT" >"$ROOT/bob.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "127.0.0.1:$PORT" >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 sleep 0.75
 kill -0 "$BOB_PID"
 alice flush-ratchet --dir "$ROOT/alice" --to "$BOB_ID" --peer "127.0.0.1:$PORT"
-alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'
-bob status-ratchet --dir "$ROOT/bob" | grep -q '0 queued, 0 delivered, 1 received'
-bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'Hello via the ratchet'
+alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 1 delivered' > /dev/null
+bob status-ratchet --dir "$ROOT/bob" | grep '0 queued, 0 delivered, 1 received' > /dev/null
+bob inbox-ratchet --dir "$ROOT/bob" | grep 'Hello via the ratchet' > /dev/null
 
 printf '\nAether MVP 1.3: Olm v2 direct TCP ciphertext delivered and signed receipt verified.\n'
 printf 'All persistence is device-local SQLCipher; no server or relay.\n'

@@ -212,7 +212,7 @@ impl Transport for UdpTransport {
     fn send<'a>(
         &'a self,
         address: &'a str,
-        sender: &'a Identity,
+        _sender: &'a Identity,
         envelope: &'a Envelope,
         recipient: &'a ContactCard,
     ) -> TransportFuture<'a> {

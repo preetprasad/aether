@@ -52,10 +52,10 @@ assert all(secret not in raw for secret in sys.argv[2:]), 'queue trace leaks ide
 assert 'queue trace fixture' not in raw and '127.0.0.1' not in raw
 print('PASS: real local queue report contains only phase durations')
 PY
-alice status-ratchet --dir "$ROOT/alice" | grep -q '1 queued, 0 delivered'
+alice status-ratchet --dir "$ROOT/alice" | grep '1 queued, 0 delivered' > /dev/null
 
 BOB_ADDR="127.0.0.1:${AETHER_29_BOB_PORT:-19899}"
-bob listen --dir "$ROOT/bob" --bind "$BOB_ADDR" > "$ROOT/bob.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "$BOB_ADDR" > "$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 sleep 1
 kill -0 "$BOB_PID"
@@ -73,9 +73,9 @@ assert all(secret not in raw for secret in sys.argv[2:]),'delivery trace leaks p
 assert 'queue trace fixture' not in raw
 print('PASS: real Noise TCP delivery and signed ACK produced a phase trace')
 PY
-alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'
-bob status-ratchet --dir "$ROOT/bob" | grep -q '0 queued, 0 delivered, 1 received'
-bob inbox-ratchet --dir "$ROOT/bob" | grep -q '2.9 queue trace fixture'
+alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 1 delivered' > /dev/null
+bob status-ratchet --dir "$ROOT/bob" | grep '0 queued, 0 delivered, 1 received' > /dev/null
+bob inbox-ratchet --dir "$ROOT/bob" | grep '2.9 queue trace fixture' > /dev/null
 
 alice bench-delivery --dir "$ROOT/alice" --to "$BOB_ID" --peer "$BOB_ADDR" > "$ROOT/empty.json"
 python3 - "$ROOT/empty.json" <<'PY'
@@ -99,5 +99,5 @@ assert all(r[k] is None for k in ('tcp_connect_us','noise_handshake_us',
   'send_and_receipt_wait_us','receipt_verification_us','local_receipt_commit_us')),r
 print('PASS: disconnected peer counts as failure, no fabricated successful phases')
 PY
-alice status-ratchet --dir "$ROOT/alice" | grep -q '1 queued, 1 delivered'
+alice status-ratchet --dir "$ROOT/alice" | grep '1 queued, 1 delivered' > /dev/null
 echo 'MVP 2.9 local-only queue/encryption/delivery trace smoke PASS'

@@ -11,11 +11,11 @@ CLI="$(pwd)/target/debug/aether-cli"
 runcli() { "$CLI" --passphrase-file "$ROOT/demo.pass" "$@"; }
 runcli init --dir "$ROOT/alice"
 runcli snapshot --dir "$ROOT/alice" > "$ROOT/snapshot.json"
-node --input-type=module - "$ROOT/snapshot.json" <<'JS'
+node --input-type=module - "$ROOT/snapshot.json" "$(cargo pkgid -p aether-cli | sed "s/.*[@#]//")" <<'JS'
 import fs from 'node:fs';
 import { parseSnapshot } from './apps/desktop-preview/model.mjs';
 const snapshot = parseSnapshot(fs.readFileSync(process.argv[2], 'utf8'));
-if (snapshot.app_version !== '2.3.0' || snapshot.delivery.queued !== 0 ||
+if (snapshot.app_version !== process.argv[3] || snapshot.delivery.queued !== 0 ||
     snapshot.delivery.delivered !== 0 || snapshot.delivery.received !== 0) {
   throw new Error('Unexpected empty-profile counters');
 }

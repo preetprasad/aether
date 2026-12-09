@@ -73,7 +73,7 @@ fn verify_cipher_provider(db: &Connection) -> Result<()> {
     let version: Option<String> = db
         .query_row("PRAGMA cipher_version", [], |r| r.get(0))
         .optional()?;
-    if version.as_deref().map_or(true, str::is_empty) {
+    if version.as_deref().is_none_or(str::is_empty) {
         bail!("SQLite linked without SQLCipher; refusing to store private metadata unencrypted");
     }
     Ok(())

@@ -651,7 +651,7 @@ async fn queue_ratchet_message(
     recipient_id: String,
     plaintext: String,
 ) -> Result<QueuedMessage, String> {
-    if plaintext.is_empty() || plaintext.as_bytes().len() > MAX_RATCHET_PLAINTEXT {
+    if plaintext.is_empty() || plaintext.len() > MAX_RATCHET_PLAINTEXT {
         return Err("Message must contain 1–2048 UTF-8 bytes".into());
     }
     let (profile, epoch) = current_profile(&state)?;
@@ -734,13 +734,20 @@ pub fn run() {
 #[cfg(test)]
 mod desktop_service_tests {
     use super::*;
-    use tempfile::tempdir;
+    // tempfile >= 3.2x creates 0755 dirs; profiles require 0700.
+    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+    }
 
     #[tokio::test]
     async fn probe_requires_verified_contact_and_saved_route() {
         let base = tempdir().unwrap();
-        let alice = Profile::init(&base.path().join("alice"), "password123").unwrap();
-        let bob = Profile::init(&base.path().join("bob"), "password123").unwrap();
+        let alice =
+            Profile::init(&base.path().join("alice"), "test passphrase for desktop").unwrap();
+        let bob = Profile::init(&base.path().join("bob"), "test passphrase for desktop").unwrap();
         let card = bob.card().unwrap();
         alice.add_verified_contact(&card, &card.id).unwrap();
         let result = probe_trusted_peer(alice.clone(), card.id.clone())
@@ -755,8 +762,9 @@ mod desktop_service_tests {
     #[tokio::test]
     async fn probe_rejects_an_unproven_endpoint_and_authenticates_real_peer() {
         let base = tempdir().unwrap();
-        let alice = Profile::init(&base.path().join("alice"), "password123").unwrap();
-        let bob = Profile::init(&base.path().join("bob"), "password123").unwrap();
+        let alice =
+            Profile::init(&base.path().join("alice"), "test passphrase for desktop").unwrap();
+        let bob = Profile::init(&base.path().join("bob"), "test passphrase for desktop").unwrap();
         let alice_card = alice.card().unwrap();
         let bob_card = bob.card().unwrap();
         alice.add_verified_contact(&bob_card, &bob_card.id).unwrap();

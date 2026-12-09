@@ -44,12 +44,12 @@ alice routes --dir "$ROOT/alice" --to "$BOB_ID"
 
 # Both peer daemons broadcast per-contact rotating signed beacons to the opposite discovery
 # listener via loopback UDP. The ordinary LAN mode uses IPv4 multicast instead.
-bob run --dir "$ROOT/bob" --bind "127.0.0.1:$BTCP" --poll-ms 200 \
+"$CLI" --passphrase-file "$ROOT/bob.pass" run --dir "$ROOT/bob" --bind "127.0.0.1:$BTCP" --poll-ms 200 \
   --lan-discovery --discovery-port "$BDISC" \
   --discovery-target "127.0.0.1:$ADISC" --announce-ms 2000 \
   > "$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
-alice run --dir "$ROOT/alice" --bind "127.0.0.1:$ATCP" --poll-ms 200 \
+"$CLI" --passphrase-file "$ROOT/alice.pass" run --dir "$ROOT/alice" --bind "127.0.0.1:$ATCP" --poll-ms 200 \
   --lan-discovery --discovery-port "$ADISC" \
   --discovery-target "127.0.0.1:$BDISC" --announce-ms 2000 \
   > "$ROOT/alice.log" 2>&1 &
@@ -61,7 +61,7 @@ for _ in $(seq 1 100); do
     echo 'Aether daemon exited prematurely'; cat "$ROOT/alice.log" "$ROOT/bob.log"
     exit 1
   fi
-  if alice status --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'; then
+  if alice status --dir "$ROOT/alice" | grep '0 queued, 1 delivered'; then > /dev/null
     SUCCESS=1
     break
   fi
@@ -74,7 +74,7 @@ if [[ "$SUCCESS" -ne 1 ]]; then
 fi
 alice routes --dir "$ROOT/alice" --to "$BOB_ID"
 bob inbox --dir "$ROOT/bob"
-if ! bob status --dir "$ROOT/bob" | grep -q '1 received'; then
+if ! bob status --dir "$ROOT/bob" | grep '1 received'; then > /dev/null
   echo 'Recipient must store exactly one copy'; exit 1
 fi
 printf '\nPASS: private LAN discovery -> live signed identity proof -> local route -> direct delivery.\n'

@@ -31,7 +31,7 @@ BOB_ID="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])'
 # Pick a loopback port; all traffic is local to this machine.
 BOB_PORT="${AETHER_19_BOB_PORT:-19893}"
 BOB_ADDR="127.0.0.1:$BOB_PORT"
-bob listen --dir "$ROOT/bob" --bind "$BOB_ADDR" > "$ROOT/bob.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "$BOB_ADDR" > "$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 sleep 1
 kill -0 "$BOB_PID"
@@ -40,8 +40,8 @@ kill -0 "$BOB_PID"
 # prepares Alice's public prekey, fetches Bob's through Noise IK, and sends.
 printf 'First message with automatic authenticated key bootstrap.' |
   alice send-ratchet --dir "$ROOT/alice" --to "$BOB_ID" --peer "$BOB_ADDR"
-alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'
-bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'First message with automatic authenticated key bootstrap.'
+alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 1 delivered' > /dev/null
+bob inbox-ratchet --dir "$ROOT/bob" | grep 'First message with automatic authenticated key bootstrap.' > /dev/null
 
 kill "$BOB_PID" 2>/dev/null || true
 wait "$BOB_PID" 2>/dev/null || true
@@ -50,13 +50,13 @@ BOB_PID=""
 # Cached public prekeys allow encrypting and queueing without any TCP route.
 printf 'Second message encrypted while Bob is offline.' |
   alice send-ratchet --dir "$ROOT/alice" --to "$BOB_ID"
-alice status-ratchet --dir "$ROOT/alice" | grep -q '1 queued, 1 delivered'
+alice status-ratchet --dir "$ROOT/alice" | grep '1 queued, 1 delivered' > /dev/null
 
-bob listen --dir "$ROOT/bob" --bind "$BOB_ADDR" > "$ROOT/bob.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "$BOB_ADDR" > "$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 sleep 1
 kill -0 "$BOB_PID"
 alice flush-ratchet --dir "$ROOT/alice" --to "$BOB_ID" --peer "$BOB_ADDR"
-alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 2 delivered'
-bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'Second message encrypted while Bob is offline.'
+alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 2 delivered' > /dev/null
+bob inbox-ratchet --dir "$ROOT/bob" | grep 'Second message encrypted while Bob is offline.' > /dev/null
 echo 'Aether 1.9: automatic direct prekeys, offline encrypted outbox and direct delivery succeeded.'

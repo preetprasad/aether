@@ -33,32 +33,32 @@ if printf 'This must not be queued' | alice send-ratchet --dir "$ROOT/alice" --t
   echo 'FAIL: v2 silently accepted first-contact message without a key' >&2
   exit 1
 fi
-alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 0 delivered'
+alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 0 delivered' > /dev/null
 
 # Direct authenticated Noise; TCP socket belongs to Bob, never a broker.
 BOB_PORT="${AETHER_20_BOB_PORT:-19894}"
 BOB_ADDR="127.0.0.1:$BOB_PORT"
-bob listen --dir "$ROOT/bob" --bind "$BOB_ADDR" >"$ROOT/bob.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "$BOB_ADDR" >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 sleep 1
 kill -0 "$BOB_PID"
 printf 'Aether 2.0 first direct message' | alice send-ratchet --dir "$ROOT/alice" --to "$BOB_ID" --peer "$BOB_ADDR"
-alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'
-bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'Aether 2.0 first direct message'
+alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 1 delivered' > /dev/null
+bob inbox-ratchet --dir "$ROOT/bob" | grep 'Aether 2.0 first direct message' > /dev/null
 kill "$BOB_PID" 2>/dev/null || true
 wait "$BOB_PID" 2>/dev/null || true
 BOB_PID=""
 
 # Bob offline: sender retains immutable, encrypted local ciphertext.
 printf 'Aether 2.0 offline queued message' | alice send-ratchet --dir "$ROOT/alice" --to "$BOB_ID"
-alice status-ratchet --dir "$ROOT/alice" | grep -q '1 queued, 1 delivered'
-bob listen --dir "$ROOT/bob" --bind "$BOB_ADDR" >"$ROOT/bob.log" 2>&1 &
+alice status-ratchet --dir "$ROOT/alice" | grep '1 queued, 1 delivered' > /dev/null
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "$BOB_ADDR" >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 sleep 1
 kill -0 "$BOB_PID"
 alice flush-ratchet --dir "$ROOT/alice" --to "$BOB_ID" --peer "$BOB_ADDR"
-alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 2 delivered'
-bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'Aether 2.0 offline queued message'
+alice status-ratchet --dir "$ROOT/alice" | grep '0 queued, 2 delivered' > /dev/null
+bob inbox-ratchet --dir "$ROOT/bob" | grep 'Aether 2.0 offline queued message' > /dev/null
 alice doctor --dir "$ROOT/alice"
 bob doctor --dir "$ROOT/bob"
 echo 'MVP 2.0 desktop gate: direct v2 encryption + offline storage + signed receipts + local integrity PASS.'

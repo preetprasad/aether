@@ -34,7 +34,7 @@ BOB_ID="$(python3 -c 'import sys,json;print(json.load(open(sys.argv[1]))["id"])'
 alice set-peer --dir "$ROOT/alice" --to "$BOB_ID" --address "127.0.0.1:$BOB_PORT"
 
 printf '\n[1] Alice runs in the background; Bob is offline.\n'
-alice run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/alice.pass" run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
 ALICE_PID="$!"
 sleep 0.5
 kill -0 "$ALICE_PID"
@@ -44,14 +44,14 @@ printf 'Alice's\''s local status while Bob is offline:\n'
 alice status --dir "$ROOT/alice"
 
 printf '\n[2] Bob comes online; Alice must automatically retry WITHOUT a flush command.\n'
-bob run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_PORT" --poll-ms 200 >"$ROOT/bob.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/bob.pass" run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_PORT" --poll-ms 200 >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 kill -0 "$BOB_PID"
 
 # Poll for the recipient-signed delivery ACK (upper bound 25 seconds).
 SUCCESS=0
 for i in $(seq 1 100); do
-  if alice status --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'; then
+  if alice status --dir "$ROOT/alice" | grep '0 queued, 1 delivered'; then > /dev/null
     SUCCESS=1
     break
   fi

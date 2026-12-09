@@ -28,7 +28,7 @@ ALICE_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"
 alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json" --expect-fingerprint "$BOB_ID"
 bob add-contact --dir "$ROOT/bob" --file "$ROOT/alice.json" --expect-fingerprint "$ALICE_ID"
 BOB_ADDR="127.0.0.1:${AETHER_28_BOB_PORT:-19898}"
-bob listen --dir "$ROOT/bob" --bind "$BOB_ADDR" > "$ROOT/bob.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "$BOB_ADDR" > "$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 sleep 1
 kill -0 "$BOB_PID"

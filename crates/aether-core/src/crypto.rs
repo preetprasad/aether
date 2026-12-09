@@ -580,6 +580,60 @@ pub fn verify_discovery_proof(
         .context("invalid live discovery proof signature")
 }
 
+/// Dedicated binding of an Olm identity and one-time key to the *existing*
+/// independently verified Aether Ed25519 contact identity. Not a general
+/// arbitrary-message signing API.
+fn olm_binding_bytes(
+    ratchet_identity: &[u8; 32],
+    one_time_key: &[u8; 32],
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+) -> Vec<u8> {
+    let mut data = b"AETHER_PINNED_OLM_PREKEY_V1".to_vec();
+    data.extend_from_slice(ratchet_identity);
+    data.extend_from_slice(one_time_key);
+    data.extend_from_slice(&issued_at_ms.to_be_bytes());
+    data.extend_from_slice(&expires_at_ms.to_be_bytes());
+    data
+}
+
+impl Identity {
+    pub fn sign_olm_prekey(
+        &self,
+        ratchet_identity: &[u8; 32],
+        one_time_key: &[u8; 32],
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<String> {
+        if expires_at_ms <= issued_at_ms {
+            bail!("invalid prekey expiry");
+        }
+        let payload =
+            olm_binding_bytes(ratchet_identity, one_time_key, issued_at_ms, expires_at_ms);
+        Ok(hex::encode(self.signing_key()?.sign(&payload).to_bytes()))
+    }
+}
+
+pub fn verify_olm_prekey(
+    pinned: &ContactCard,
+    ratchet_identity: &[u8; 32],
+    one_time_key: &[u8; 32],
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    signature: &str,
+) -> Result<()> {
+    pinned.verify()?;
+    if expires_at_ms <= issued_at_ms {
+        bail!("invalid prekey expiry");
+    }
+    let sign_key: [u8; 32] = decode_array(&pinned.signing_public)?;
+    let signature: [u8; 64] = decode_array(signature)?;
+    let bytes = olm_binding_bytes(ratchet_identity, one_time_key, issued_at_ms, expires_at_ms);
+    VerifyingKey::from_bytes(&sign_key)?
+        .verify_strict(&bytes, &Signature::from_bytes(&signature))
+        .context("ratchet prekey was not signed by the pinned contact")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,58 +820,4 @@ mod tests {
         assert!(verify_receipt(&fake, &e, &bob.contact_card().unwrap()).is_err());
         assert!(sign_receipt(&charlie, &e).is_err());
     }
-}
-
-/// Dedicated binding of an Olm identity and one-time key to the *existing*
-/// independently verified Aether Ed25519 contact identity. Not a general
-/// arbitrary-message signing API.
-fn olm_binding_bytes(
-    ratchet_identity: &[u8; 32],
-    one_time_key: &[u8; 32],
-    issued_at_ms: u64,
-    expires_at_ms: u64,
-) -> Vec<u8> {
-    let mut data = b"AETHER_PINNED_OLM_PREKEY_V1".to_vec();
-    data.extend_from_slice(ratchet_identity);
-    data.extend_from_slice(one_time_key);
-    data.extend_from_slice(&issued_at_ms.to_be_bytes());
-    data.extend_from_slice(&expires_at_ms.to_be_bytes());
-    data
-}
-
-impl Identity {
-    pub fn sign_olm_prekey(
-        &self,
-        ratchet_identity: &[u8; 32],
-        one_time_key: &[u8; 32],
-        issued_at_ms: u64,
-        expires_at_ms: u64,
-    ) -> Result<String> {
-        if expires_at_ms <= issued_at_ms {
-            bail!("invalid prekey expiry");
-        }
-        let payload =
-            olm_binding_bytes(ratchet_identity, one_time_key, issued_at_ms, expires_at_ms);
-        Ok(hex::encode(self.signing_key()?.sign(&payload).to_bytes()))
-    }
-}
-
-pub fn verify_olm_prekey(
-    pinned: &ContactCard,
-    ratchet_identity: &[u8; 32],
-    one_time_key: &[u8; 32],
-    issued_at_ms: u64,
-    expires_at_ms: u64,
-    signature: &str,
-) -> Result<()> {
-    pinned.verify()?;
-    if expires_at_ms <= issued_at_ms {
-        bail!("invalid prekey expiry");
-    }
-    let sign_key: [u8; 32] = decode_array(&pinned.signing_public)?;
-    let signature: [u8; 64] = decode_array(signature)?;
-    let bytes = olm_binding_bytes(ratchet_identity, one_time_key, issued_at_ms, expires_at_ms);
-    VerifyingKey::from_bytes(&sign_key)?
-        .verify_strict(&bytes, &Signature::from_bytes(&signature))
-        .context("ratchet prekey was not signed by the pinned contact")
 }

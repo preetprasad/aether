@@ -41,7 +41,7 @@ alice add-route --dir "$ROOT/alice" --to "$BOB_ID" --name backup-udp \
 alice routes --dir "$ROOT/alice" --to "$BOB_ID"
 
 printf '\n[1] Alice starts and queues a message while Bob is offline.\n'
-alice run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/alice.pass" run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
 ALICE_PID="$!"
 sleep 0.5
 kill -0 "$ALICE_PID"
@@ -50,14 +50,14 @@ sleep 0.7
 alice status --dir "$ROOT/alice"
 
 printf '\n[2] Bob starts a direct UDP listener while the TCP primary stays offline.\n'
-bob run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_TCP_PORT" \
+"$CLI" --passphrase-file "$ROOT/bob.pass" run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_TCP_PORT" \
   --udp-bind "127.0.0.1:$BOB_UDP_PORT" --poll-ms 200 >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 kill -0 "$BOB_PID"
 
 SUCCESS=0
 for i in $(seq 1 100); do
-  if alice status --dir "$ROOT/alice" | grep -q '0 queued, 1 delivered'; then
+  if alice status --dir "$ROOT/alice" | grep '0 queued, 1 delivered'; then > /dev/null
     SUCCESS=1
     break
   fi

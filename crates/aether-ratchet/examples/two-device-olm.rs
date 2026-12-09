@@ -5,8 +5,18 @@ use anyhow::Result;
 fn main() -> Result<()> {
     let alice_identity = Identity::generate();
     let bob_identity = Identity::generate();
-    let alice_dir = tempfile::tempdir()?;
-    let bob_dir = tempfile::tempdir()?;
+    let alice_dir = {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?
+    };
+    let bob_dir = {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?
+    };
 
     let mut alice = RatchetStore::open(alice_dir.path(), &alice_identity)?;
     let mut bob = RatchetStore::open(bob_dir.path(), &bob_identity)?;

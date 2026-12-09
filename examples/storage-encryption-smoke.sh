@@ -47,7 +47,7 @@ if "$CLI" --passphrase-file "$ROOT/test.pass" routes --dir "$ROOT/alice" --to "$
   echo 'FAIL: older plaintext database accepted by normal CLI' >&2; exit 1
 fi
 "$CLI" --passphrase-file "$ROOT/test.pass" migrate-storage --dir "$ROOT/alice"
-"$CLI" --passphrase-file "$ROOT/test.pass" routes --dir "$ROOT/alice" --to "$ID" | grep -q '127.0.0.1:7891'
+"$CLI" --passphrase-file "$ROOT/test.pass" routes --dir "$ROOT/alice" --to "$ID" | grep '127.0.0.1:7891' > /dev/null
 "$CLI" --passphrase-file "$ROOT/test.pass" migrate-storage --dir "$ROOT/alice"
 python3 - "$ROOT/alice/messages.sqlite3" <<'PY'
 from pathlib import Path

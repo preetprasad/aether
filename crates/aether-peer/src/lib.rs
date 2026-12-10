@@ -75,7 +75,6 @@ impl Profile {
             bail!("identity already exists: refusing to overwrite keys; use migrate-identity for v0.4");
         }
         private_directory(dir)?;
-        private_directory(&dir.join("contacts"))?;
         let identity = Identity::generate();
         let sealed = seal_identity(&identity, passphrase)?;
         write_new(&dir.join(VAULT_FILENAME), &sealed)?;
@@ -146,8 +145,56 @@ impl Profile {
     pub fn card(&self) -> Result<ContactCard> {
         self.identity.contact_card()
     }
+    /// Open the encrypted store. Legacy plaintext `contacts/*.json` files are
+    /// imported into it first (see `migrate_contact_files`); a tampered file
+    /// makes this fail closed instead of being skipped.
     pub fn store(&self) -> Result<LocalStore> {
-        LocalStore::open(&self.dir, self.identity.as_ref())
+        let store = LocalStore::open(&self.dir, self.identity.as_ref())?;
+        self.migrate_contact_files(&store)?;
+        Ok(store)
+    }
+
+    /// One-way, idempotent move of pre-3.3 plaintext contact cards into the
+    /// SQLCipher `contacts` table. Every file passes `ContactCard::verify` and a
+    /// filename/ID match; all cards are committed in ONE transaction and the
+    /// files are deleted only after that commit. Any bad file aborts the whole
+    /// import and is left in place. Deleted files are not securely erased.
+    fn migrate_contact_files(&self, store: &LocalStore) -> Result<()> {
+        let dir = self.dir.join("contacts");
+        if fs::symlink_metadata(&dir).is_err() {
+            return Ok(());
+        }
+        check_private_directory(&dir)?;
+        let mut files = Vec::new();
+        let mut cards = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.len() != 69 || !name.ends_with(".json") {
+                continue;
+            }
+            if cards.len() >= 128 {
+                bail!("maximum 128 contacts supported by local discovery");
+            }
+            let path = dir.join(&name);
+            let card: ContactCard = read_json(&path)?;
+            card.verify()?;
+            if card.id != name[..64] {
+                bail!("contact card filename and fingerprint mismatch: {name}");
+            }
+            cards.push(card);
+            files.push(path);
+        }
+        store.import_contacts(&cards)?;
+        for path in files {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+            }
+        }
+        // Only succeeds when no unrelated file remains.
+        let _ = fs::remove_dir(&dir);
+        Ok(())
     }
 
     /// Explicit conversion of device-local v0.5 plaintext SQLite storage.
@@ -210,61 +257,22 @@ impl Profile {
     /// Internal persistence method used after an explicit trust decision, and
     /// by crate-local trusted fixture tests. Not available to external callers.
     pub(crate) fn add_contact(&self, card: &ContactCard) -> Result<()> {
-        card.verify()?;
-        let dir = self.dir.join("contacts");
-        private_directory(&dir)?;
-        let target = dir.join(format!("{}.json", card.id));
-        if target.exists() {
-            let existing: ContactCard = read_json(&target)?;
-            if existing != *card {
-                bail!("pinned identity already exists with different keys");
-            }
-            return Ok(());
-        }
-        write_new(&target, &serde_json::to_vec_pretty(card)?)?;
-        Ok(())
+        self.store()?.pin_contact(card)
     }
 
-    /// Inspect only locally pinned cards. Contacts are never uploaded or queried
-    /// from a service. Cap scanning to prevent a maliciously huge contacts folder.
+    /// Inspect only locally pinned cards. Contacts live in the encrypted local
+    /// database and are never uploaded or queried from a service.
     pub fn pinned_contacts(&self) -> Result<Vec<ContactCard>> {
-        let mut cards = Vec::new();
-        let dir = self.dir.join("contacts");
-        if !dir.exists() {
-            return Ok(cards);
-        }
-        check_private_directory(&dir)?;
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            if cards.len() >= 128 {
-                bail!("maximum 128 contacts supported by local discovery");
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.len() != 69 || !name.ends_with(".json") {
-                continue;
-            }
-            let id = &name[..64];
-            if let Ok(card) = self.contact(id) {
-                cards.push(card);
-            }
-        }
-        Ok(cards)
+        self.store()?.contacts()
     }
 
     pub fn contact(&self, id: &str) -> Result<ContactCard> {
-        check_private_directory(&self.dir.join("contacts"))?;
         if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
             bail!("contact fingerprint must be exactly 64 hexadecimal characters");
         }
-        let card: ContactCard = read_json(&self.dir.join("contacts").join(format!("{id}.json")))?;
-        card.verify()?;
-        if card.id != id {
-            bail!("contact card filename and fingerprint mismatch");
-        }
-        Ok(card)
+        self.store()?
+            .contact(id)?
+            .with_context(|| format!("no pinned contact {id}"))
     }
 }
 
@@ -3514,13 +3522,94 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rejects_world_readable_contact_directory_after_initialization() {
+    fn rejects_world_readable_legacy_contact_directory() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempdir().unwrap();
         let alice = Profile::init(root.path(), "a sufficiently long test passphrase").unwrap();
         let contacts = root.path().join("contacts");
+        private_directory(&contacts).unwrap();
         std::fs::set_permissions(&contacts, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(alice.pinned_contacts().is_err());
         assert!(Profile::load(root.path(), "a sufficiently long test passphrase").is_err());
+    }
+
+    fn legacy_card_file(dir: &Path, name: &str, card: &ContactCard) -> PathBuf {
+        let contacts = dir.join("contacts");
+        private_directory(&contacts).unwrap();
+        let path = contacts.join(format!("{name}.json"));
+        write_new(&path, &serde_json::to_vec_pretty(card).unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn contacts_live_in_encrypted_store_and_legacy_files_migrate_idempotently() {
+        let (a, b, c) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        let pass = "a sufficiently long test passphrase";
+        let alice = Profile::init(a.path(), pass).unwrap();
+        let bob = Profile::init(b.path(), pass).unwrap().card().unwrap();
+        let carol = Profile::init(c.path(), pass).unwrap().card().unwrap();
+        // New contacts never touch the filesystem outside the SQLCipher DB.
+        alice.add_contact(&bob).unwrap();
+        assert!(!a.path().join("contacts").exists());
+        // Pre-3.3 plaintext card files are imported on unlock, then removed.
+        let carol_file = legacy_card_file(a.path(), &carol.id, &carol);
+        let bob_file = legacy_card_file(a.path(), &bob.id, &bob);
+        let alice = Profile::load(a.path(), pass).unwrap();
+        let mut ids: Vec<_> = alice
+            .pinned_contacts()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        ids.sort();
+        let mut want = vec![bob.id.clone(), carol.id.clone()];
+        want.sort();
+        assert_eq!(ids, want);
+        assert!(!carol_file.exists() && !bob_file.exists());
+        assert!(!a.path().join("contacts").exists());
+        // Idempotent: re-running changes nothing and still works after reload.
+        assert_eq!(alice.pinned_contacts().unwrap().len(), 2);
+        assert_eq!(alice.contact(&carol.id).unwrap(), carol);
+        // The card JSON is not readable from any file in the profile.
+        for entry in std::fs::read_dir(a.path()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            assert!(!bytes.windows(64).any(|w| w == carol.id.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn tampered_legacy_contact_file_fails_closed_and_is_left_in_place() {
+        let (a, b, c) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+        let pass = "a sufficiently long test passphrase";
+        let alice = Profile::init(a.path(), pass).unwrap();
+        let bob = Profile::init(b.path(), pass).unwrap().card().unwrap();
+        let carol = Profile::init(c.path(), pass).unwrap().card().unwrap();
+        let good = legacy_card_file(a.path(), &bob.id, &bob);
+        let mut forged = carol.clone();
+        forged.encryption_public = "00".repeat(32);
+        let bad = legacy_card_file(a.path(), &carol.id, &forged);
+        assert!(alice.pinned_contacts().is_err());
+        assert!(alice.add_contact(&bob).is_err());
+        // Nothing was imported and no file was deleted.
+        assert!(good.exists() && bad.exists());
+        assert!(LocalStore::open(a.path(), alice.identity())
+            .unwrap()
+            .contacts()
+            .unwrap()
+            .is_empty());
+        // A valid card stored under another contact's filename is also refused.
+        std::fs::remove_file(&bad).unwrap();
+        let swapped = legacy_card_file(a.path(), &"ab".repeat(32), &carol);
+        assert!(alice.pinned_contacts().is_err());
+        assert!(swapped.exists() && good.exists());
+        // A conflicting card for an already pinned ID is refused as well.
+        std::fs::remove_file(&swapped).unwrap();
+        std::fs::remove_file(&good).unwrap();
+        alice.add_contact(&bob).unwrap();
+        let mut other = bob.clone();
+        other.encryption_public = carol.encryption_public.clone();
+        let conflict = legacy_card_file(a.path(), &bob.id, &other);
+        assert!(alice.pinned_contacts().is_err());
+        assert!(conflict.exists());
     }
 }

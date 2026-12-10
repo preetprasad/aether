@@ -25,7 +25,8 @@ fi
 if alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json" --expect-fingerprint "$(printf '%064d' 0)" >/dev/null 2>&1; then
   echo 'FAIL: accepted incorrect fingerprint' >&2; exit 1
 fi
-if [[ -e "$ROOT/alice/contacts/$BOB_ID.json" ]]; then
+# Contacts live in the encrypted database (3.3), so ask the CLI, not the filesystem.
+if alice safety-number --dir "$ROOT/alice" --to "$BOB_ID" >/dev/null 2>&1; then
   echo 'FAIL: failed verification still persisted the contact' >&2; exit 1
 fi
 # Self-import must fail, even with correctly supplied fingerprint.
@@ -34,5 +35,6 @@ if alice add-contact --dir "$ROOT/alice" --file "$ROOT/alice.json" --expect-fing
 fi
 alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json" --expect-fingerprint "$BOB_ID"
 alice add-contact --dir "$ROOT/alice" --file "$ROOT/bob.json" --expect-fingerprint "$BOB_ID"
-test -f "$ROOT/alice/contacts/$BOB_ID.json"
+alice safety-number --dir "$ROOT/alice" --to "$BOB_ID" >/dev/null
+test ! -e "$ROOT/alice/contacts"
 echo 'MVP 2.1 fingerprint pinning gate: missing, mismatched, self -> rejected; matching -> accepted.'

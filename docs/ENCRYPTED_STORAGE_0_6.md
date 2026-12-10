@@ -16,7 +16,7 @@ All message persistence remains on endpoints. Aether has no relay, account serve
 
 ### Limitations
 
-- This protection concerns the **SQLite database**, not all profile files. Public contact cards remain pinned as JSON on the endpoint filesystem and can reveal a device's contact graph. The contact cards are public signing/encryption keys but not private social metadata. A future profile storage redesign should migrate these into the encrypted DB or protect filenames/paths.
+- This protection concerns the **SQLite database**, not all profile files. Since 3.3 pinned contact cards also live in the encrypted DB (`contacts` table); older plaintext `contacts/*.json` files are imported and deleted on unlock (see `PRIVACY_DEVICE_3_3.md`).
 - An unlocked process can read the database. Malware, a compromised OS, or a compromised private identity can expose data. Process memory, screen output, terminal scrollback, swap, filesystem backups/snapshots and crash reports are outside this mechanism.
 - Full-file encryption cannot hide IP addresses, packet timing or source/destination metadata observed **on the network**. The cryptographic messaging layer remains experimental and lacks Signal-grade ratcheting or post-compromise security.
 - SQLCipher is an additional dependency and includes native crypto code. The cross-platform *source* design remains viable for Android/iOS, but actual mobile keystore and packaging work hasn't been implemented.

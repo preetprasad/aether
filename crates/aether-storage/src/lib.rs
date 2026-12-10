@@ -1,7 +1,7 @@
 //! Per-device SQLite persistence. NO central service or server database.
 //! Only encrypted envelopes enter message rows; keys remain in the local profile.
 mod cipher;
-use aether_core::{Envelope, Identity};
+use aether_core::{ContactCard, Envelope, Identity};
 use anyhow::{bail, Context, Result};
 pub use cipher::migrate_storage;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -42,6 +42,8 @@ pub struct PeerRoute {
     pub priority: u32,
 }
 
+/// Same cap the file-based contact folder used for local discovery.
+const MAX_CONTACTS: i64 = 128;
 const MAX_BACKOFF_MS: u64 = 60_000;
 const INITIAL_BACKOFF_MS: u64 = 1_000;
 
@@ -80,6 +82,11 @@ impl LocalStore {
                  sent_at_ms INTEGER NOT NULL,
                  attempt_count INTEGER NOT NULL DEFAULT 0,
                  next_attempt_ms INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS contacts (
+                 id TEXT PRIMARY KEY,
+                 card_json TEXT NOT NULL,
+                 pinned_at_ms INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS peer_endpoints (
                  peer_id TEXT PRIMARY KEY,
@@ -137,6 +144,85 @@ impl LocalStore {
               ON envelopes(direction, status, next_attempt_ms, sent_at_ms);",
         )?;
         Ok(Self { db })
+    }
+
+    /// Pin a verified contact card inside the encrypted database. Re-pinning an
+    /// identical card is a no-op; a different card under the same ID is refused.
+    pub fn pin_contact(&self, card: &ContactCard) -> Result<()> {
+        self.import_contacts(std::slice::from_ref(card)).map(|_| ())
+    }
+
+    /// Atomically pin many cards (all or nothing). Every card must pass
+    /// `ContactCard::verify`. Returns how many were newly inserted.
+    pub fn import_contacts(&self, cards: &[ContactCard]) -> Result<usize> {
+        let now = i64::try_from(current_time_ms()?)?;
+        let tx = self.db.unchecked_transaction()?;
+        let mut inserted = 0;
+        for card in cards {
+            card.verify()?;
+            validate_peer_id(&card.id)?;
+            let json = serde_json::to_string(card)?;
+            match self.stored_contact_json(&card.id)? {
+                Some(existing) => {
+                    let existing: ContactCard = serde_json::from_str(&existing)?;
+                    if existing != *card {
+                        bail!("pinned identity already exists with different keys");
+                    }
+                }
+                None => {
+                    let count: i64 =
+                        self.db
+                            .query_row("SELECT COUNT(*) FROM contacts", [], |r| r.get(0))?;
+                    if count >= MAX_CONTACTS {
+                        bail!("maximum {MAX_CONTACTS} contacts supported by local discovery");
+                    }
+                    self.db.execute(
+                        "INSERT INTO contacts(id,card_json,pinned_at_ms) VALUES (?1,?2,?3)",
+                        params![card.id, json, now],
+                    )?;
+                    inserted += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    fn stored_contact_json(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT card_json FROM contacts WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// A stored card is re-verified on every read; a corrupted row fails closed.
+    pub fn contact(&self, id: &str) -> Result<Option<ContactCard>> {
+        validate_peer_id(id)?;
+        let Some(json) = self.stored_contact_json(id)? else {
+            return Ok(None);
+        };
+        let card: ContactCard = serde_json::from_str(&json)?;
+        card.verify()?;
+        if card.id != id {
+            bail!("stored contact card and fingerprint mismatch");
+        }
+        Ok(Some(card))
+    }
+
+    pub fn contacts(&self) -> Result<Vec<ContactCard>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id FROM contacts ORDER BY pinned_at_ms, id LIMIT ?1")?;
+        let ids = stmt
+            .query_map(params![MAX_CONTACTS], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter()
+            .map(|id| self.contact(id)?.context("contact vanished while listing"))
+            .collect()
     }
 
     /// Save ciphertext BEFORE attempting network I/O.

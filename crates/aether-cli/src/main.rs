@@ -287,6 +287,14 @@ enum Command {
         /// Announce this device's signed endpoint periodically (milliseconds).
         #[arg(long, default_value_t = 5000)]
         announce_ms: u64,
+        /// Opt-in cover traffic: about every N ms (+-50%) send one payload-free
+        /// frame to a random pinned contact that has a TCP route.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(100..=3_600_000))]
+        cover_ms: Option<u64>,
+        /// Opt-in timing obfuscation: wait a random 0..N ms before each outbound
+        /// delivery attempt.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=60_000))]
+        send_jitter_ms: Option<u64>,
     },
     /// Accept and persist direct P2P messages, without a centralized relay.
     Listen {
@@ -893,6 +901,8 @@ async fn main() -> Result<()> {
             discovery_port,
             discovery_target,
             announce_ms,
+            cover_ms,
+            send_jitter_ms,
         } => {
             if !lan_discovery && discovery_target.is_some() {
                 bail!("--discovery-target requires --lan-discovery");
@@ -923,14 +933,26 @@ async fn main() -> Result<()> {
             };
             println!("Local-first daemon: no central connection or central message storage.");
             println!("Polling both local v1 and ratcheted v2 outboxes every {poll_ms} ms. Press Ctrl+C to stop.");
-            run_device_with_discovery(
-                profile,
+            if let Some(max) = send_jitter_ms {
+                aether_transport::set_send_jitter_ms(max);
+            }
+            let cover = async {
+                match cover_ms {
+                    Some(ms) => aether_peer::cover_loop(profile.clone(), ms).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let device = run_device_with_discovery(
+                profile.clone(),
                 &bind,
                 udp_bind.as_deref(),
                 Duration::from_millis(poll_ms),
                 discovery,
-            )
-            .await?;
+            );
+            tokio::select! {
+                result = device => result?,
+                result = cover => result?,
+            }
         }
         Command::Flush { dir, to, peer } => {
             require_legacy_v1(allow_legacy_v1, "flush")?;

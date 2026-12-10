@@ -301,7 +301,7 @@ mod tests {
         assert_eq!(pad(&vec![1; 3000]).unwrap().len(), 8192);
         assert_eq!(pad(&vec![1; 9000]).unwrap().len(), 32768);
         assert_eq!(pad(&vec![1; MAX_PLAINTEXT_BYTES]).unwrap().len(), PAD_MAX);
-        assert!(PAD_MAX + 16 <= 65535);
+        const { assert!(PAD_MAX + 16 <= 65535) };
         assert!(pad(&vec![1; MAX_PLAINTEXT_BYTES + 1]).is_err());
         // Wrong bucket, truncated, non-zero padding, oversized declaration.
         let good = pad(b"hello").unwrap();

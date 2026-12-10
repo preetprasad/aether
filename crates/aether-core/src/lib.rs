@@ -4,6 +4,7 @@
 //! is not suitable for exchanging sensitive personal information.
 pub mod crypto;
 pub mod protocol;
+pub mod safety;
 
 pub use crypto::{
     decrypt_message, encrypt_message, sign_lan_beacon, sign_receipt, verify_lan_beacon,

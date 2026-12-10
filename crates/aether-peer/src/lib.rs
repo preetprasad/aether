@@ -182,6 +182,31 @@ impl Profile {
         self.add_contact(card)
     }
 
+    /// Safety number shown for this device and `card` (60 digits, 12 groups).
+    /// The card must be internally consistent; a tampered card is rejected.
+    pub fn safety_number_for(&self, card: &ContactCard) -> Result<String> {
+        card.verify()?;
+        aether_core::safety::safety_number(&self.card()?.id, &card.id)
+    }
+
+    /// Like `add_verified_contact`, but the independently obtained value is the
+    /// two-party safety number (spaces ignored) instead of the 64-hex fingerprint.
+    pub fn add_contact_with_safety_number(
+        &self,
+        card: &ContactCard,
+        expected_safety_number: &str,
+    ) -> Result<()> {
+        card.verify()?;
+        let own = self.card()?.id;
+        if card.id == own {
+            bail!("cannot import own identity as a contact");
+        }
+        if !aether_core::safety::safety_number_matches(&own, &card.id, expected_safety_number)? {
+            bail!("safety number does not match this contact card");
+        }
+        self.add_contact(card)
+    }
+
     /// Internal persistence method used after an explicit trust decision, and
     /// by crate-local trusted fixture tests. Not available to external callers.
     pub(crate) fn add_contact(&self, card: &ContactCard) -> Result<()> {
@@ -2523,6 +2548,42 @@ mod tests {
         forged.encryption_public = "00".repeat(32);
         assert!(alice.add_verified_contact(&forged, &forged.id).is_err());
         assert!(alice.contact(&forged.id).is_err());
+    }
+
+    #[test]
+    fn safety_number_is_symmetric_and_gates_contact_import() {
+        let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+        let alice = Profile::init(a.path(), "alice test passphrase 1234").unwrap();
+        let bob = Profile::init(b.path(), "bob test passphrase 12345").unwrap();
+        let (acard, bcard) = (alice.card().unwrap(), bob.card().unwrap());
+        let seen_by_alice = alice.safety_number_for(&bcard).unwrap();
+        assert_eq!(seen_by_alice, bob.safety_number_for(&acard).unwrap());
+        // Mismatch rejected, nothing pinned.
+        let mut wrong = seen_by_alice.replace(' ', "").into_bytes();
+        wrong[59] = if wrong[59] == b'0' { b'1' } else { b'0' };
+        let wrong = String::from_utf8(wrong).unwrap();
+        assert!(alice
+            .add_contact_with_safety_number(&bcard, &wrong)
+            .is_err());
+        assert!(alice
+            .add_contact_with_safety_number(&bcard, "12345")
+            .is_err());
+        assert!(alice.contact(&bcard.id).is_err());
+        // Tampered card rejected even with the right number for its claimed id.
+        let mut forged = bcard.clone();
+        forged.encryption_public = "00".repeat(32);
+        assert!(alice
+            .add_contact_with_safety_number(&forged, &seen_by_alice)
+            .is_err());
+        assert!(alice.safety_number_for(&forged).is_err());
+        // Correct number (spaces or not) pins; own card refused.
+        alice
+            .add_contact_with_safety_number(&bcard, &seen_by_alice)
+            .unwrap();
+        assert_eq!(alice.contact(&bcard.id).unwrap(), bcard);
+        assert!(alice
+            .add_contact_with_safety_number(&acard, &seen_by_alice)
+            .is_err());
     }
 
     #[test]

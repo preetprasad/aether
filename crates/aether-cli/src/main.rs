@@ -64,9 +64,27 @@ enum Command {
         dir: PathBuf,
         #[arg(long)]
         file: PathBuf,
-        /// Required, independently verified 64-character lowercase hex fingerprint.
-        #[arg(long, value_name = "FINGERPRINT")]
-        expect_fingerprint: String,
+        /// Independently verified 64-character lowercase hex fingerprint.
+        #[arg(
+            long,
+            value_name = "FINGERPRINT",
+            conflicts_with = "expect_safety_number"
+        )]
+        expect_fingerprint: Option<String>,
+        /// Independently verified 60-digit safety number (spaces ignored); alternative
+        /// to --expect-fingerprint. Exactly one of the two is required.
+        #[arg(long, value_name = "DIGITS")]
+        expect_safety_number: Option<String>,
+    },
+    /// Print the 60-digit safety number for a pinned contact (--to) or an
+    /// unimported card file (--file). Compare it over a trusted channel.
+    SafetyNumber {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, conflicts_with = "file", required_unless_present = "file")]
+        to: Option<String>,
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
     /// Encrypt and persist locally. Optional --peer attempts immediate P2P delivery.
     Send {
@@ -517,13 +535,27 @@ async fn main() -> Result<()> {
             dir,
             file,
             expect_fingerprint,
+            expect_safety_number,
         } => {
             let profile = load_profile(&dir, password_file)?;
-            let card = read_json(&file)?;
+            let card: aether_core::ContactCard = read_json(&file)?;
             // Fail closed: never store a newly encountered identity without an
             // explicit expected value from an independently trusted channel.
-            profile.add_verified_contact(&card, &expect_fingerprint)?;
+            match (expect_fingerprint, expect_safety_number) {
+                (Some(fp), None) => profile.add_verified_contact(&card, &fp)?,
+                (None, Some(sn)) => profile.add_contact_with_safety_number(&card, &sn)?,
+                _ => bail!("provide exactly one of --expect-fingerprint or --expect-safety-number"),
+            }
             println!("Verified and pinned contact {}", card.id);
+        }
+        Command::SafetyNumber { dir, to, file } => {
+            let profile = load_profile(&dir, password_file)?;
+            let card = match (to, file) {
+                (Some(id), None) => profile.contact(&id)?,
+                (None, Some(path)) => read_json(&path)?,
+                _ => bail!("provide exactly one of --to or --file"),
+            };
+            println!("{}", profile.safety_number_for(&card)?);
         }
         Command::Send {
             dir,

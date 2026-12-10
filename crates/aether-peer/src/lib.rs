@@ -627,12 +627,9 @@ pub async fn fetch_prekey_direct(
     if expected != *pinned {
         bail!("prekey refresh contact not pinned on this device");
     }
-    let address: SocketAddr = address
-        .parse()
-        .context("prekey fetch requires a numeric direct TCP address")?;
-    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address))
+    let tcp = aether_transport::proxy::connect(address, Duration::from_secs(3))
         .await
-        .context("direct peer prekey TCP connection timed out")??;
+        .context("direct peer prekey TCP connection failed")?;
     let mut session = EncryptedSession::initiate(tcp, profile.identity(), pinned).await?;
     session
         .send(&PeerFrame::PrekeyRequest {
@@ -703,13 +700,10 @@ async fn send_ratchet_direct_timed(
         bail!("ratchet route, sender bundle and pinned identities disagree");
     }
     sender_bundle.verify(&sender.contact_card()?, sender_bundle.issued_at_ms)?;
-    let address: SocketAddr = address
-        .parse()
-        .context("v2 needs a numeric direct TCP address")?;
     let connected_at = Instant::now();
-    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address))
+    let tcp = aether_transport::proxy::connect(address, Duration::from_secs(3))
         .await
-        .context("direct v2 TCP connection timed out")??;
+        .context("direct v2 TCP connection failed")?;
     let tcp_connect_us = as_microseconds(connected_at.elapsed());
     let handshake_started = Instant::now();
     let mut session = EncryptedSession::initiate(tcp, sender, pinned_recipient).await?;
@@ -1385,9 +1379,9 @@ pub async fn authenticate_discovered_peer(
     recipient: &ContactCard,
     address: SocketAddr,
 ) -> Result<()> {
-    let tcp = timeout(Duration::from_secs(2), TcpStream::connect(address))
+    let tcp = aether_transport::proxy::connect(&address.to_string(), Duration::from_secs(2))
         .await
-        .context("discovery proof connection timed out")??;
+        .context("discovery proof connection failed")?;
     let mut stream = Framed::new(tcp, codec());
     let request = sign_discovery_challenge(profile.identity(), recipient, unix_time_ms()?)?;
     send_frame(

@@ -42,9 +42,9 @@ cli carol add-contact --dir "$ROOT/carol" --file "$ROOT/alice-carol.json" --expe
 
 BOB_ADDR="127.0.0.1:${AETHER_PW_BOB_PORT:-19921}"
 CAROL_ADDR="127.0.0.1:${AETHER_PW_CAROL_PORT:-19922}"
-cli bob listen --dir "$ROOT/bob" --bind "$BOB_ADDR" >"$ROOT/bob.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/bob.pass" listen --dir "$ROOT/bob" --bind "$BOB_ADDR" >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
-cli carol listen --dir "$ROOT/carol" --bind "$CAROL_ADDR" >"$ROOT/carol.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/carol.pass" listen --dir "$ROOT/carol" --bind "$CAROL_ADDR" >"$ROOT/carol.log" 2>&1 &
 CAROL_PID="$!"
 sleep 1
 kill -0 "$BOB_PID" "$CAROL_PID"

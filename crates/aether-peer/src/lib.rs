@@ -18,7 +18,8 @@ use aether_storage::LocalStore;
 use aether_storage::PeerRoute;
 use aether_transport::{send_tcp, TransportRegistry, MAX_UDP_DATAGRAM};
 use aether_vault::{
-    open_identity, seal_identity, LEGACY_IDENTITY_FILENAME, MAX_VAULT_BYTES, VAULT_FILENAME,
+    open_identity_with_pepper, seal_identity, seal_identity_with_pepper, vault_info,
+    LEGACY_IDENTITY_FILENAME, MAX_VAULT_BYTES, PEPPER_LENGTH, VAULT_FILENAME,
 };
 use anyhow::{bail, Context, Result};
 use futures_util::{stream, SinkExt, StreamExt};
@@ -71,12 +72,51 @@ impl Profile {
     /// Initialize a new profile with an encrypted vault, never a raw identity.json.
     /// The passphrase is used only to derive a device-local key and is not retained.
     pub fn init(dir: &Path, passphrase: &str) -> Result<Self> {
+        Self::init_inner(dir, passphrase, None)
+    }
+
+    /// Opt-in (macOS only): like `init`, but also binds the vault to a random
+    /// 32-byte pepper stored in the login Keychain (service "aether-vault").
+    /// Copying the profile files to another machine/user cannot unlock them.
+    pub fn init_with_keychain(dir: &Path, passphrase: &str) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            use aether_vault::keychain;
+            if dir.join(VAULT_FILENAME).exists() || dir.join(LEGACY_IDENTITY_FILENAME).exists() {
+                bail!("identity already exists: refusing to overwrite keys");
+            }
+            private_directory(dir)?;
+            let account = keychain::account_for(dir)?;
+            let pepper = keychain::create_pepper(&account)?;
+            let result = Self::init_inner(dir, passphrase, Some((&pepper, &account)));
+            if result.is_err() {
+                let _ = keychain::delete_pepper(&account);
+            }
+            result
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (dir, passphrase);
+            bail!("--keychain is only supported on macOS; this build has no Keychain")
+        }
+    }
+
+    fn init_inner(
+        dir: &Path,
+        passphrase: &str,
+        pepper: Option<(&[u8; PEPPER_LENGTH], &str)>,
+    ) -> Result<Self> {
         if dir.join(VAULT_FILENAME).exists() || dir.join(LEGACY_IDENTITY_FILENAME).exists() {
             bail!("identity already exists: refusing to overwrite keys; use migrate-identity for v0.4");
         }
         private_directory(dir)?;
         let identity = Identity::generate();
-        let sealed = seal_identity(&identity, passphrase)?;
+        let sealed = match pepper {
+            None => seal_identity(&identity, passphrase)?,
+            Some((pepper, account)) => {
+                seal_identity_with_pepper(&identity, passphrase, pepper, account)?
+            }
+        };
         write_new(&dir.join(VAULT_FILENAME), &sealed)?;
         let profile = Self {
             dir: dir.to_path_buf(),
@@ -88,22 +128,33 @@ impl Profile {
 
     /// Explicitly unlock the encrypted identity on this device. No plaintext fallback.
     pub fn load(dir: &Path, passphrase: &str) -> Result<Self> {
-        // Protect the directory containing the encrypted vault and contact pins.
-        // A secure vault file inside a world-readable/symlinked profile is NOT
-        // a secure profile: contacts and database metadata are sensitive too.
-        check_private_directory(dir)?;
-        if dir.join("contacts").exists() {
-            check_private_directory(&dir.join("contacts"))?;
-        }
-        if dir.join(LEGACY_IDENTITY_FILENAME).exists() {
-            bail!("unencrypted identity.json is still present: migrate or securely remove it before unlocking this profile");
-        }
-        check_private_file(&dir.join(VAULT_FILENAME))?;
-        let sealed = fs::read(dir.join(VAULT_FILENAME))?;
-        if sealed.len() > MAX_VAULT_BYTES {
-            bail!("encrypted identity vault too large");
-        }
-        let identity = open_identity(&sealed, passphrase)?;
+        let sealed = read_sealed_vault(dir)?;
+        // Version-2 vaults need the Keychain pepper; anything unknown fails closed.
+        let pepper = match vault_info(&sealed)?.pepper_account {
+            None => None,
+            Some(account) => Some(keychain_pepper(&account)?),
+        };
+        Self::finish_load(dir, &sealed, passphrase, pepper.as_deref())
+    }
+
+    /// Unlock with an explicitly supplied pepper (tests and embedders that keep
+    /// the device secret elsewhere). v1 vaults ignore it.
+    pub fn load_with_pepper(
+        dir: &Path,
+        passphrase: &str,
+        pepper: Option<&[u8; PEPPER_LENGTH]>,
+    ) -> Result<Self> {
+        let sealed = read_sealed_vault(dir)?;
+        Self::finish_load(dir, &sealed, passphrase, pepper)
+    }
+
+    fn finish_load(
+        dir: &Path,
+        sealed: &[u8],
+        passphrase: &str,
+        pepper: Option<&[u8; PEPPER_LENGTH]>,
+    ) -> Result<Self> {
+        let identity = open_identity_with_pepper(sealed, passphrase, pepper)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             identity: Arc::new(identity),
@@ -329,6 +380,15 @@ pub fn wipe_profile(dir: &Path) -> Result<()> {
     if sealed.get("kdf").is_none() || sealed.get("ciphertext").is_none() {
         bail!("not an Aether profile (identity.vault is not a sealed vault); refusing to wipe");
     }
+    // Bound to the Keychain? Delete that item too (best effort); it is half the key.
+    #[cfg(target_os = "macos")]
+    if let Some(account) = fs::read(&vault)
+        .ok()
+        .and_then(|b| vault_info(&b).ok())
+        .and_then(|i| i.pepper_account)
+    {
+        let _ = aether_vault::keychain::delete_pepper(&account);
+    }
     let mut shredded = shred_file(&vault);
     let legacy = dir.join(LEGACY_IDENTITY_FILENAME);
     if fs::symlink_metadata(&legacy).is_ok_and(|m| m.file_type().is_file()) {
@@ -338,6 +398,38 @@ pub fn wipe_profile(dir: &Path) -> Result<()> {
     let removed = fs::remove_dir_all(dir).context("could not remove profile directory");
     shredded.context("could not overwrite identity.vault")?;
     removed
+}
+
+/// Profile-directory safety checks, then the raw vault bytes.
+fn read_sealed_vault(dir: &Path) -> Result<Vec<u8>> {
+    // Protect the directory containing the encrypted vault and contact pins.
+    // A secure vault file inside a world-readable/symlinked profile is NOT
+    // a secure profile: contacts and database metadata are sensitive too.
+    check_private_directory(dir)?;
+    if dir.join("contacts").exists() {
+        check_private_directory(&dir.join("contacts"))?;
+    }
+    if dir.join(LEGACY_IDENTITY_FILENAME).exists() {
+        bail!("unencrypted identity.json is still present: migrate or securely remove it before unlocking this profile");
+    }
+    check_private_file(&dir.join(VAULT_FILENAME))?;
+    let sealed = fs::read(dir.join(VAULT_FILENAME))?;
+    if sealed.len() > MAX_VAULT_BYTES {
+        bail!("encrypted identity vault too large");
+    }
+    Ok(sealed)
+}
+
+fn keychain_pepper(account: &str) -> Result<zeroize::Zeroizing<[u8; PEPPER_LENGTH]>> {
+    #[cfg(target_os = "macos")]
+    {
+        aether_vault::keychain::fetch_pepper(account)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = account;
+        bail!("this profile is bound to the macOS Keychain and cannot be unlocked on this OS")
+    }
 }
 
 fn check_private_directory(path: &Path) -> Result<()> {
@@ -3693,7 +3785,7 @@ mod tests {
         let after = std::fs::read(&alias).unwrap();
         assert_eq!(before.len(), after.len());
         assert_ne!(before, after);
-        assert!(open_identity(&after, pass).is_err());
+        assert!(aether_vault::open_identity(&after, pass).is_err());
         assert!(!String::from_utf8_lossy(&after).contains(&id));
     }
 
@@ -3719,5 +3811,36 @@ mod tests {
             assert!(wipe_profile(&link).is_err());
             assert!(real.join(VAULT_FILENAME).exists());
         }
+    }
+
+    #[test]
+    fn pepper_bound_profile_does_not_unlock_without_pepper() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("p");
+        let pass = "a sufficiently long test passphrase";
+        let pepper = [5u8; PEPPER_LENGTH];
+        let created = Profile::init_inner(&dir, pass, Some((&pepper, "test-account"))).unwrap();
+        let id = created.card().unwrap().id;
+        let again = Profile::load_with_pepper(&dir, pass, Some(&pepper)).unwrap();
+        assert_eq!(again.card().unwrap().id, id);
+        // "Copied profile without the Keychain item": no pepper / wrong pepper.
+        assert!(Profile::load_with_pepper(&dir, pass, None).is_err());
+        assert!(Profile::load_with_pepper(&dir, pass, Some(&[6u8; PEPPER_LENGTH])).is_err());
+        // The public load path needs the (absent) Keychain item for this account.
+        assert!(Profile::load(&dir, pass).is_err());
+        // Plain v1 profiles still load through both paths.
+        let plain = root.path().join("v1");
+        let v1 = Profile::init(&plain, pass).unwrap().card().unwrap().id;
+        assert_eq!(Profile::load(&plain, pass).unwrap().card().unwrap().id, v1);
+        assert_eq!(
+            Profile::load_with_pepper(&plain, pass, Some(&pepper))
+                .unwrap()
+                .card()
+                .unwrap()
+                .id,
+            v1
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(Profile::init_with_keychain(&root.path().join("k"), pass).is_err());
     }
 }

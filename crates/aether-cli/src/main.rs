@@ -39,6 +39,10 @@ enum Command {
     Init {
         #[arg(long)]
         dir: PathBuf,
+        /// macOS only: also bind the vault to a random pepper kept in the login
+        /// Keychain, so copied profile files cannot be unlocked elsewhere.
+        #[arg(long)]
+        keychain: bool,
     },
     /// Explicit, one-time conversion of an old unencrypted v0.4 identity.json.
     MigrateIdentity {
@@ -442,9 +446,13 @@ async fn main() -> Result<()> {
     } = Args::parse();
     let password_file = passphrase_file.as_deref();
     match command {
-        Command::Init { dir } => {
+        Command::Init { dir, keychain } => {
             let pass = ask_passphrase(password_file, true)?;
-            let profile = Profile::init(&dir, pass.as_str())?;
+            let profile = if keychain {
+                Profile::init_with_keychain(&dir, pass.as_str())?
+            } else {
+                Profile::init(&dir, pass.as_str())?
+            };
             println!("Created identity {}", profile.card()?.id);
             println!(
                 "Encrypted local database: {}",

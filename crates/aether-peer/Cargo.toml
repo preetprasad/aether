@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zeroize.workspace = true
 rand_core.workspace = true
 aether-metrics.workspace = true
 aether-core = { path = "../aether-core" }

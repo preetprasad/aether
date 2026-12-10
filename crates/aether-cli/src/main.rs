@@ -297,6 +297,18 @@ enum Command {
         /// Announce this device's signed endpoint periodically (milliseconds).
         #[arg(long, default_value_t = 5000)]
         announce_ms: u64,
+        /// Opt-in retention: periodically purge received/delivered messages older
+        /// than this many seconds (see `purge`). Off by default.
+        #[arg(long, value_name = "SECONDS")]
+        retention_secs: Option<u64>,
+    },
+    /// Disappearing messages: delete received and DELIVERED messages older than
+    /// N seconds (v1 and v2). Queued/undelivered items and ratchet sessions stay.
+    Purge {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, value_name = "SECONDS")]
+        older_than_secs: u64,
     },
     /// Accept and persist direct P2P messages, without a centralized relay.
     Listen {
@@ -882,6 +894,7 @@ async fn main() -> Result<()> {
             discovery_port,
             discovery_target,
             announce_ms,
+            retention_secs,
         } => {
             if !lan_discovery && discovery_target.is_some() {
                 bail!("--discovery-target requires --lan-discovery");
@@ -902,6 +915,29 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
+            if let Some(secs) = retention_secs {
+                let worker = profile.clone();
+                let every = Duration::from_secs(secs.clamp(5, 300));
+                println!(
+                    "Retention enabled: purging received/delivered messages older than {secs}s."
+                );
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(every).await;
+                        let p = worker.clone();
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            p.purge_older_than(Duration::from_secs(secs))
+                        })
+                        .await;
+                        match outcome {
+                            Ok(Ok(0)) => {}
+                            Ok(Ok(n)) => println!("Retention purge removed {n} row(s)."),
+                            Ok(Err(e)) => eprintln!("retention purge failed: {e:#}"),
+                            Err(e) => eprintln!("retention purge task failed: {e}"),
+                        }
+                    }
+                });
+            }
             println!("Local-first daemon: no central connection or central message storage.");
             println!("Polling both local v1 and ratcheted v2 outboxes every {poll_ms} ms. Press Ctrl+C to stop.");
             run_device_with_discovery(
@@ -912,6 +948,14 @@ async fn main() -> Result<()> {
                 discovery,
             )
             .await?;
+        }
+        Command::Purge {
+            dir,
+            older_than_secs,
+        } => {
+            let profile = load_profile(&dir, password_file)?;
+            let n = profile.purge_older_than(Duration::from_secs(older_than_secs))?;
+            println!("Purged {n} message row(s) older than {older_than_secs}s; queued and session state kept.");
         }
         Command::Flush { dir, to, peer } => {
             let profile = load_profile(&dir, password_file)?;

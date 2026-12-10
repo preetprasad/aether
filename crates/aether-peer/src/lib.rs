@@ -266,6 +266,18 @@ impl Profile {
         self.store()?.contacts()
     }
 
+    /// Disappearing messages: delete received messages and DELIVERED outgoing
+    /// ciphertext (v1 envelopes and v2 packets/plaintext) stored more than
+    /// `older_than` ago. Queued, undelivered items and ratchet session state
+    /// are never removed. Returns rows deleted.
+    pub fn purge_older_than(&self, older_than: Duration) -> Result<u64> {
+        let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        let cutoff = now.saturating_sub(u64::try_from(older_than.as_millis())?);
+        let v1 = self.store()?.purge_older_than(cutoff)?;
+        let v2 = RatchetStore::open(&self.dir, self.identity.as_ref())?.purge_older_than(cutoff)?;
+        Ok(v1 + v2)
+    }
+
     pub fn contact(&self, id: &str) -> Result<ContactCard> {
         if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
             bail!("contact fingerprint must be exactly 64 hexadecimal characters");

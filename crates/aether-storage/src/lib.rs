@@ -111,6 +111,8 @@ impl LocalStore {
         for (column, definition) in [
             ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
             ("next_attempt_ms", "INTEGER NOT NULL DEFAULT 0"),
+            // Local wall-clock time the row was stored (0 = unknown, stamped on first purge).
+            ("stored_at_ms", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let names = {
                 let mut stmt = db.prepare("PRAGMA table_info(envelopes)")?;
@@ -229,13 +231,14 @@ impl LocalStore {
     pub fn queue_outgoing(&self, envelope: &Envelope) -> Result<()> {
         aether_core::protocol::validate_envelope(envelope)?;
         self.db.execute(
-            "INSERT INTO envelopes(message_id,direction,peer_id,envelope_json,status,sent_at_ms)
-             VALUES (?1,'out',?2,?3,'queued',?4)",
+            "INSERT INTO envelopes(message_id,direction,peer_id,envelope_json,status,sent_at_ms,stored_at_ms)
+             VALUES (?1,'out',?2,?3,'queued',?4,?5)",
             params![
                 envelope.message_id,
                 envelope.to,
                 serde_json::to_string(envelope)?,
-                envelope.sent_at_ms
+                envelope.sent_at_ms,
+                i64::try_from(current_time_ms()?)?
             ],
         )?;
         Ok(())
@@ -246,9 +249,15 @@ impl LocalStore {
     pub fn accept_incoming(&self, envelope: &Envelope) -> Result<bool> {
         let serialized = serde_json::to_string(envelope)?;
         let inserted = self.db.execute(
-            "INSERT OR IGNORE INTO envelopes(message_id,direction,peer_id,envelope_json,status,sent_at_ms)
-             VALUES (?1,'in',?2,?3,'received',?4)",
-            params![envelope.message_id, envelope.from, serialized, envelope.sent_at_ms],
+            "INSERT OR IGNORE INTO envelopes(message_id,direction,peer_id,envelope_json,status,sent_at_ms,stored_at_ms)
+             VALUES (?1,'in',?2,?3,'received',?4,?5)",
+            params![
+                envelope.message_id,
+                envelope.from,
+                serialized,
+                envelope.sent_at_ms,
+                i64::try_from(current_time_ms()?)?
+            ],
         )?;
         if inserted == 1 {
             return Ok(true);
@@ -555,6 +564,25 @@ impl LocalStore {
         Ok(result)
     }
 
+    /// Delete received and DELIVERED outgoing envelopes stored before `cutoff_ms`
+    /// (local wall clock). Queued, undelivered envelopes are never touched.
+    /// Rows from before the `stored_at_ms` column existed are stamped "now" and
+    /// kept, so an upgrade can never purge history early. Returns rows deleted.
+    pub fn purge_older_than(&self, cutoff_ms: u64) -> Result<u64> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE envelopes SET stored_at_ms=?1 WHERE stored_at_ms=0",
+            params![i64::try_from(current_time_ms()?)?],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM envelopes WHERE stored_at_ms<?1
+               AND (direction='in' OR (direction='out' AND status='delivered'))",
+            params![i64::try_from(cutoff_ms)?],
+        )?;
+        tx.commit()?;
+        Ok(deleted as u64)
+    }
+
     pub fn counts(&self) -> Result<Counts> {
         let count = |direction: &str, status: &str| -> Result<u64> {
             Ok(self.db.query_row(
@@ -627,6 +655,48 @@ mod tests {
         store.mark_delivered(&e).unwrap();
         assert_eq!(store.counts().unwrap().delivered, 1);
         assert_eq!(store.counts().unwrap().queued, 0);
+    }
+
+    #[test]
+    fn purge_removes_only_old_read_and_delivered_rows() {
+        let temp = tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let bcard = bob.contact_card().unwrap();
+        let store = LocalStore::open(temp.path(), &alice).unwrap();
+        let delivered = encrypt_message(&alice, &bcard, "d").unwrap();
+        let queued = encrypt_message(&alice, &bcard, "q").unwrap();
+        store.queue_outgoing(&delivered).unwrap();
+        store.queue_outgoing(&queued).unwrap();
+        store.mark_delivered(&delivered).unwrap();
+        let from_bob = encrypt_message(&bob, &alice.contact_card().unwrap(), "in").unwrap();
+        store.accept_incoming(&from_bob).unwrap();
+        // secure_delete is on so freed pages are zeroed.
+        let sd: i64 = store
+            .db
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sd, 1);
+        // Nothing is older than a cutoff in the past.
+        assert_eq!(store.purge_older_than(1).unwrap(), 0);
+        let future = current_time_ms().unwrap() + 60_000;
+        assert_eq!(store.purge_older_than(future).unwrap(), 2);
+        let c = store.counts().unwrap();
+        assert_eq!((c.queued, c.delivered, c.received), (1, 0, 0));
+        assert_eq!(store.queued_for(&bcard.id).unwrap(), vec![queued]);
+        // Legacy rows with unknown age (0) are stamped, not purged.
+        let fresh = encrypt_message(&bob, &alice.contact_card().unwrap(), "in2").unwrap();
+        store.accept_incoming(&fresh).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE envelopes SET stored_at_ms=0 WHERE direction='in'",
+                [],
+            )
+            .unwrap();
+        let cutoff = current_time_ms().unwrap();
+        assert_eq!(store.purge_older_than(cutoff).unwrap(), 0);
+        assert_eq!(store.counts().unwrap().received, 1);
     }
 
     #[test]

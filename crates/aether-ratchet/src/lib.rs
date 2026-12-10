@@ -261,6 +261,24 @@ impl RatchetStore {
             if !names.contains("next_attempt_ms") {
                 tx.execute_batch("ALTER TABLE ratchet_outbox ADD COLUMN next_attempt_ms INTEGER NOT NULL DEFAULT 0")?;
             }
+            // Local wall-clock storage time for retention purges (0 = unknown).
+            if !names.contains("created_at_ms") {
+                tx.execute_batch("ALTER TABLE ratchet_outbox ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0")?;
+            }
+            let inbox_has_created = {
+                let mut stmt = tx.prepare("PRAGMA table_info(ratchet_inbox)")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                let mut found = false;
+                for name in rows {
+                    found |= name? == "created_at_ms";
+                }
+                found
+            };
+            if !inbox_has_created {
+                tx.execute_batch(
+                    "ALTER TABLE ratchet_inbox ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0",
+                )?;
+            }
             tx.execute_batch("CREATE INDEX IF NOT EXISTS due_ratchet_v2 ON ratchet_outbox(status, next_attempt_ms, peer_id)")?;
             tx.commit()?;
         }
@@ -767,8 +785,13 @@ impl RatchetStore {
         let commit_started = Instant::now();
         save_session(&tx, &from, &to, &session)?;
         tx.execute(
-            "INSERT INTO ratchet_outbox(message_id,peer_id,packet_json) VALUES (?1,?2,?3)",
-            params![packet.message_id, to, serde_json::to_string(&packet)?],
+            "INSERT INTO ratchet_outbox(message_id,peer_id,packet_json,created_at_ms) VALUES (?1,?2,?3,?4)",
+            params![
+                packet.message_id,
+                to,
+                serde_json::to_string(&packet)?,
+                wall_clock_ms()?
+            ],
         )?;
         tx.commit()?;
         let finished = Instant::now();
@@ -920,11 +943,42 @@ impl RatchetStore {
             bail!("internal error: decrypted message without recorded Olm session");
         }
         tx.execute(
-            "INSERT INTO ratchet_inbox(message_id,peer_id,packet_json,plaintext) VALUES (?1,?2,?3,?4)",
-            params![packet.message_id, packet.from, serialized, text],
+            "INSERT INTO ratchet_inbox(message_id,peer_id,packet_json,plaintext,created_at_ms) VALUES (?1,?2,?3,?4,?5)",
+            params![
+                packet.message_id,
+                packet.from,
+                serialized,
+                text,
+                wall_clock_ms()?
+            ],
         )?;
         tx.commit()?;
         Ok((text, true))
+    }
+
+    /// Delete received v2 plaintext and DELIVERED v2 ciphertext stored before
+    /// `cutoff_ms`. Queued (undelivered) packets and all Olm account/session
+    /// state are never touched. Rows of unknown age (0) are stamped "now" and
+    /// kept. Returns the number of rows deleted.
+    pub fn purge_older_than(&self, cutoff_ms: u64) -> Result<u64> {
+        let tx = self.db.unchecked_transaction()?;
+        for table in ["ratchet_inbox", "ratchet_outbox"] {
+            tx.execute(
+                &format!("UPDATE {table} SET created_at_ms=?1 WHERE created_at_ms=0"),
+                params![wall_clock_ms()?],
+            )?;
+        }
+        let cutoff = i64::try_from(cutoff_ms)?;
+        let mut deleted = tx.execute(
+            "DELETE FROM ratchet_inbox WHERE created_at_ms<?1",
+            params![cutoff],
+        )?;
+        deleted += tx.execute(
+            "DELETE FROM ratchet_outbox WHERE status='delivered' AND created_at_ms<?1",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok(deleted as u64)
     }
 
     pub fn queued_packet(&self, message_id: &str) -> Result<RatchetPacket> {
@@ -1346,6 +1400,15 @@ fn issue_prekey_in_tx(
     Ok(bundle)
 }
 
+/// Local wall-clock milliseconds, used only for retention bookkeeping.
+fn wall_clock_ms() -> Result<i64> {
+    Ok(i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?)
+}
+
 fn load_account(tx: &Transaction<'_>, id: &str) -> Result<Account> {
     let text: String = tx
         .query_row(
@@ -1394,6 +1457,48 @@ mod tests {
         }
         #[cfg(not(unix))]
         tempfile::tempdir()
+    }
+
+    #[test]
+    fn purge_deletes_old_plaintext_and_delivered_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let alice = Identity::generate();
+        let store = RatchetStore::open(dir.path(), &alice)?;
+        let now = wall_clock_ms()?;
+        let old = now - 10_000;
+        for (id, ts) in [("in-old", old), ("in-new", now)] {
+            store.db.execute(
+                "INSERT INTO ratchet_inbox(message_id,peer_id,packet_json,plaintext,created_at_ms) VALUES (?1,'p','{}','secret',?2)",
+                params![id, ts],
+            )?;
+        }
+        for (id, status, ts) in [
+            ("out-del-old", "delivered", old),
+            ("out-del-new", "delivered", now),
+            ("out-queued-old", "queued", old),
+            ("out-unknown-age", "delivered", 0),
+        ] {
+            store.db.execute(
+                "INSERT INTO ratchet_outbox(message_id,peer_id,packet_json,status,created_at_ms) VALUES (?1,'p','{}',?2,?3)",
+                params![id, status, ts],
+            )?;
+        }
+        store.db.execute(
+            "INSERT INTO ratchet_sessions(owner_id,peer_id,pickle_json) VALUES ('o','p','pickle')",
+            [],
+        )?;
+        assert_eq!(store.purge_older_than((now - 5_000) as u64)?, 2);
+        let ids = |sql: &str| -> Result<Vec<String>> {
+            let mut stmt = store.db.prepare(sql)?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        assert_eq!(ids("SELECT message_id FROM ratchet_inbox")?, ["in-new"]);
+        let mut left = ids("SELECT message_id FROM ratchet_outbox")?;
+        left.sort();
+        assert_eq!(left, ["out-del-new", "out-queued-old", "out-unknown-age"]);
+        assert_eq!(ids("SELECT peer_id FROM ratchet_sessions")?, ["p"]);
+        Ok(())
     }
 
     #[test]

@@ -125,5 +125,5 @@ Old packets with exact timestamps still verify.
 - `cargo fmt --all -- --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - `cargo test --workspace --all-targets`: 113 passed, 0 failed (includes the SOCKS5 integration test, padding, cover and jitter tests).
 - `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`: 3 passed.
-- `scripts/release_gate.py --native --smoke --validation-only`: every stage passed except one run in which `real_prekey_first_contact` hit its 900 s timeout because file reads on the build machine stalled; the same script (`mvp-1.9-auto-prekey-demo.sh`) passes when run directly. See the final report for the re-run.
+- `scripts/release_gate.py --native --smoke --validation-only`: exit 0, all 16 stages PASS. It still prints a lockfile note (`git` call timed out inside the script on the slow build machine; run alone, the lockfile check reports both lockfiles committed and unchanged).
 - `examples/*.sh` (no parallels scripts exist): all 22 pass.

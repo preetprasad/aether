@@ -310,6 +310,15 @@ enum Command {
         #[arg(long, value_name = "SECONDS")]
         older_than_secs: u64,
     },
+    /// PANIC WIPE: overwrite identity.vault with random bytes (crypto-shredding,
+    /// which also makes the SQLCipher DB unreadable), then delete the profile
+    /// directory. Needs no passphrase. IRREVERSIBLE; requires --yes.
+    Wipe {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Accept and persist direct P2P messages, without a centralized relay.
     Listen {
         #[arg(long)]
@@ -956,6 +965,14 @@ async fn main() -> Result<()> {
             let profile = load_profile(&dir, password_file)?;
             let n = profile.purge_older_than(Duration::from_secs(older_than_secs))?;
             println!("Purged {n} message row(s) older than {older_than_secs}s; queued and session state kept.");
+        }
+        Command::Wipe { dir, yes } => {
+            if !yes {
+                bail!("wipe is irreversible and destroys this profile: re-run with --yes");
+            }
+            aether_peer::wipe_profile(&dir)?;
+            println!("Profile wiped: identity.vault overwritten, directory removed.");
+            println!("NOTE: SSD wear-levelling, APFS snapshots and backups may keep old blocks; the destroyed identity key is the real protection.");
         }
         Command::Flush { dir, to, peer } => {
             let profile = load_profile(&dir, password_file)?;

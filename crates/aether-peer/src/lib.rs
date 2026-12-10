@@ -288,6 +288,58 @@ impl Profile {
     }
 }
 
+/// Overwrite `path` in place with random bytes (same length, no truncation) and
+/// fsync. Best effort only on SSDs/APFS/snapshots; see docs/PRIVACY_DEVICE_3_3.md.
+fn shred_file(path: &Path) -> Result<()> {
+    use rand_core::{OsRng, RngCore};
+    let len = fs::symlink_metadata(path)?.len();
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    let mut buf = vec![0u8; 8192];
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        OsRng.fill_bytes(&mut buf[..n]);
+        file.write_all(&buf[..n])?;
+        left -= n as u64;
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Panic wipe by crypto-shredding. The SQLCipher key is derived from the secrets
+/// sealed in `identity.vault`, so destroying the vault makes the database
+/// unreadable even if its blocks survive on flash. Order: overwrite + fsync the
+/// vault (and any legacy identity.json), then delete the whole profile.
+/// Refuses anything that does not look like an Aether profile. Needs no passphrase.
+pub fn wipe_profile(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("cannot inspect profile {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("wipe target must be a real directory, not a symlink or file");
+    }
+    let vault = dir.join(VAULT_FILENAME);
+    let vault_meta = fs::symlink_metadata(&vault)
+        .context("not an Aether profile (no identity.vault); refusing to wipe")?;
+    if !vault_meta.file_type().is_file() || vault_meta.len() > MAX_VAULT_BYTES as u64 {
+        bail!("not an Aether profile (identity.vault is not a plain vault file); refusing to wipe");
+    }
+    let sealed: serde_json::Value = serde_json::from_slice(&fs::read(&vault)?).context(
+        "not an Aether profile (identity.vault is not a sealed vault); refusing to wipe",
+    )?;
+    if sealed.get("kdf").is_none() || sealed.get("ciphertext").is_none() {
+        bail!("not an Aether profile (identity.vault is not a sealed vault); refusing to wipe");
+    }
+    let mut shredded = shred_file(&vault);
+    let legacy = dir.join(LEGACY_IDENTITY_FILENAME);
+    if fs::symlink_metadata(&legacy).is_ok_and(|m| m.file_type().is_file()) {
+        shredded = shredded.and(shred_file(&legacy));
+    }
+    // Remove even if shredding failed: leaving a profile behind is worse.
+    let removed = fs::remove_dir_all(dir).context("could not remove profile directory");
+    shredded.context("could not overwrite identity.vault")?;
+    removed
+}
+
 fn check_private_directory(path: &Path) -> Result<()> {
     // symlink_metadata does not follow a symlink: never place secrets or
     // contact pins under a directory redirected by another local user.
@@ -3623,5 +3675,49 @@ mod tests {
         let conflict = legacy_card_file(a.path(), &bob.id, &other);
         assert!(alice.pinned_contacts().is_err());
         assert!(conflict.exists());
+    }
+
+    #[test]
+    fn wipe_overwrites_vault_in_place_then_removes_profile() {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("profile");
+        let pass = "a sufficiently long test passphrase";
+        let profile = Profile::init(&dir, pass).unwrap();
+        let id = profile.card().unwrap().id;
+        // A hard link observes the SAME inode: proves in-place overwrite.
+        let alias = root.path().join("vault-alias");
+        std::fs::hard_link(dir.join(VAULT_FILENAME), &alias).unwrap();
+        let before = std::fs::read(&alias).unwrap();
+        wipe_profile(&dir).unwrap();
+        assert!(!dir.exists());
+        let after = std::fs::read(&alias).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert_ne!(before, after);
+        assert!(open_identity(&after, pass).is_err());
+        assert!(!String::from_utf8_lossy(&after).contains(&id));
+    }
+
+    #[test]
+    fn wipe_refuses_non_profiles_and_symlinks() {
+        let root = tempdir().unwrap();
+        let plain = root.path().join("not-a-profile");
+        std::fs::create_dir(&plain).unwrap();
+        std::fs::write(plain.join("keep.txt"), b"precious").unwrap();
+        assert!(wipe_profile(&plain).is_err());
+        assert!(plain.join("keep.txt").exists());
+        // A vault-named file that is not a sealed vault is refused too.
+        std::fs::write(plain.join(VAULT_FILENAME), b"nope").unwrap();
+        assert!(wipe_profile(&plain).is_err());
+        assert_eq!(std::fs::read(plain.join(VAULT_FILENAME)).unwrap(), b"nope");
+        assert!(wipe_profile(&root.path().join("missing")).is_err());
+        #[cfg(unix)]
+        {
+            let real = root.path().join("real");
+            Profile::init(&real, "a sufficiently long test passphrase").unwrap();
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(wipe_profile(&link).is_err());
+            assert!(real.join(VAULT_FILENAME).exists());
+        }
     }
 }

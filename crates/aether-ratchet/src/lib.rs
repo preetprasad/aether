@@ -149,6 +149,14 @@ struct InnerMessage {
     text: String,
 }
 
+/// Timestamps in newly created packets are rounded down to this granularity.
+pub const TIMESTAMP_GRANULARITY_MS: u64 = 60_000;
+
+/// Round a send time down to the minute.
+pub fn coarse_timestamp_ms(ms: u64) -> u64 {
+    ms - ms % TIMESTAMP_GRANULARITY_MS
+}
+
 impl RatchetPacket {
     pub fn sha256(&self) -> Result<String> {
         self.check()?;
@@ -743,12 +751,15 @@ impl RatchetStore {
                 )?
             }
         };
+        // Coarse send time (one minute) limits fine-grained timing metadata;
+        // ordering relies on queue rowids and message ids, never this field.
+        let sent_at_ms = coarse_timestamp_ms(now_ms);
         let inner = InnerMessage {
             domain: "AETHER_RATCHET_MESSAGE_V2".to_owned(),
             message_id: Uuid::new_v4().to_string(),
             from: from.clone(),
             to: to.clone(),
-            sent_at_ms: now_ms,
+            sent_at_ms,
             text: plaintext.into(),
         };
         let encoded_inner = serde_json::to_vec(&inner)?;
@@ -760,7 +771,7 @@ impl RatchetStore {
             message_id: inner.message_id,
             from: from.clone(),
             to: to.clone(),
-            sent_at_ms: now_ms,
+            sent_at_ms,
             olm_message,
         };
         packet.check()?;
@@ -2081,20 +2092,23 @@ mod tests {
         receiver.init_account(&bob)?;
         let bundle = receiver.create_prekey_bundle(&bob, 1_000)?;
         let packet =
-            sender.queue_outgoing(&alice, &bob.contact_card()?, &bundle, "secret body", 1_234)?;
+            sender.queue_outgoing(&alice, &bob.contact_card()?, &bundle, "secret body", 61_234)?;
         let outgoing = sender.recent_outbox_timeline(50)?;
         assert_eq!(outgoing.len(), 1);
         assert_eq!(outgoing[0].0, packet.message_id);
         assert_eq!(outgoing[0].1, bob.contact_card()?.id);
         assert_eq!(outgoing[0].2, "queued");
-        assert_eq!(outgoing[0].3, 1_234);
+        // Newly created packets carry a minute-granularity time.
+        assert_eq!(outgoing[0].3, 60_000);
+        assert_eq!(coarse_timestamp_ms(119_999), 60_000);
+        assert_eq!(coarse_timestamp_ms(120_000), 120_000);
         let alice_bundle = sender.create_prekey_bundle(&alice, 1_000)?;
         receiver.accept_incoming(&bob, &alice.contact_card()?, &alice_bundle, &packet, 1_300)?;
         let incoming = receiver.recent_inbox_timeline(50)?;
         assert_eq!(incoming.len(), 1);
         assert_eq!(incoming[0].1, alice.contact_card()?.id);
         assert_eq!(incoming[0].2, "secret body");
-        assert_eq!(incoming[0].3, 1_234);
+        assert_eq!(incoming[0].3, 60_000);
         // Corrupted row metadata must fail closed rather than mix conversations.
         receiver.db.execute(
             "UPDATE ratchet_inbox SET peer_id='incorrect' WHERE message_id=?1",

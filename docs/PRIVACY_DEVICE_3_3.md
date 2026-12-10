@@ -122,4 +122,8 @@ version and downgrade edits, key derivation; one `#[ignore]` real-Keychain test:
 scope, secure_delete). Scripts: `examples/pairwise-identities.sh`,
 `examples/privacy-device-3.3-smoke.sh`.
 
-RESULTS_PLACEHOLDER
+Verified on macOS with `scripts/release_gate.py --native --smoke --validation-only` (exit 0; source audit, desktop checks, rust compile, tests, clippy, format, Tauri check and tests, and the real two-peer, prekey and failover smokes all PASS; the report prints "NOT RELEASE READY" because validation-only skips release-only steps).
+
+- `cargo fmt --all -- --check`: clean. `cargo clippy -D warnings`: clean.
+- Workspace tests: 117 passed, 0 failed, 1 ignored (real Keychain test, run by hand with `--ignored`). Desktop tests: 3 passed.
+- Every `examples/*.sh` except the two Parallels scripts exits 0, including `privacy-device-3.3-smoke.sh` and `pairwise-identities.sh`.

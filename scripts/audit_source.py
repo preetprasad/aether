@@ -63,7 +63,7 @@ def run() -> None:
     # All sample imports must model the new fail-closed CLI pinning requirement.
     for p in sorted((ROOT / 'examples').glob('*.sh')):
         for line in p.read_text().splitlines():
-            if ' add-contact ' in line and not line.lstrip().startswith('#') and '--expect-fingerprint' not in line:
+            if ' add-contact ' in line and not line.lstrip().startswith('#') and '--expect-fingerprint' not in line and '--expect-safety-number' not in line:
                 # Explicit negative case is valid only in the verification smoke test.
                 if p.name != 'mvp-2.1-contact-verification-smoke.sh':
                     fail(f'demo imports contact without independent fingerprint argument: {p.name}')

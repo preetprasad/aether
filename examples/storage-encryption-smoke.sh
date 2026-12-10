@@ -43,6 +43,9 @@ db.execute('INSERT INTO peer_routes VALUES (?, ?, ?, ?, ?)',(peer,'legacy', 'tcp
 db.commit(); db.close()
 PY
 chmod 600 "$ROOT/alice/messages.sqlite3"
+# Contacts now live inside the database; a v0.5 profile kept them as plaintext files.
+mkdir -p "$ROOT/alice/contacts"; chmod 700 "$ROOT/alice/contacts"
+cp "$ROOT/bob.json" "$ROOT/alice/contacts/$ID.json"; chmod 600 "$ROOT/alice/contacts/$ID.json"
 if "$CLI" --passphrase-file "$ROOT/test.pass" routes --dir "$ROOT/alice" --to "$ID" > "$ROOT/unsafe.log" 2>&1; then
   echo 'FAIL: older plaintext database accepted by normal CLI' >&2; exit 1
 fi

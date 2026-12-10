@@ -758,22 +758,29 @@ This repository replays every package, 0.1 to 3.2, as ordered Git history with t
 - **Lint and tooling.** Clippy and rustfmt clean-ups, and committed lockfiles for both workspaces.
 - **Demo script fixes.** One kind of bug left an orphaned listener running, so an "offline" peer still received messages. Another was a SIGPIPE false failure under `pipefail`.
 
-The commits after the `v3.2` tag hold these fixes, and [section 13](#13-verification-status) lists the results. Still open: class E across two separate machines, and class A.
+The commits after the `v3.2` tag hold these fixes, and [section 13](#13-verification-status) lists the results. Class E was then reached across virtual machines (macOS host, Ubuntu VM, Windows VM); still open: class E across physically separate machines on a real network, and class A.
 
 ---
 
 ## 13. Verification status
 
-Checked on macOS (Apple silicon) in December 2026, all on one machine over loopback:
+Checked on macOS (Apple silicon) in December 2026, on one machine over loopback:
 
 - All 16 release-gate checks pass: build, Clippy, format, source audits.
 - 103 Rust tests and 3 Tauri tests pass.
 - All 22 end-to-end demo scripts pass. They run two separate identities and processes talking over real TCP and UDP sockets.
 - 27 Python tooling tests pass.
 
+Checked across machines on 10 December 2026: a macOS host, an Ubuntu 24.04 aarch64 VM and a Windows 11 ARM64 VM (Parallels), each with its own identity and encrypted storage, talking over the Parallels virtual network (IPv6) with no relay:
+
+- `aether-cli` builds in release mode on Ubuntu and on Windows (MSVC).
+- macOS to Ubuntu and macOS to Windows pass both ways: a message sent while the other device is offline stays queued, then is delivered with a signed receipt once it comes online ([`examples/cross-vm-parallels.sh`](examples/cross-vm-parallels.sh)).
+- A three-device mesh passes: each device sends to the other two, 6 of 6 messages delivered with signed receipts ([`examples/three-way-parallels.sh`](examples/three-way-parallels.sh)).
+- Finding: a prekey bundle handed to two contacts works for only the first, because its one-time key is single-use. Each contact needs its own bundle (`prekey-export --rotate`).
+
 Details: [`docs/VERIFICATION_3_2_NATIVE_MACOS.md`](docs/VERIFICATION_3_2_NATIVE_MACOS.md).
 
-**Not yet verified:** messaging between two physically or virtually separate machines; Linux and Windows builds; the desktop GUI used by a person end to end; fuzzing; any external security review.
+**Not yet verified:** messaging between physically separate machines over a real network (the VMs share one host and a virtual switch); NAT traversal; the full test suite, release gate and desktop app on Linux and Windows (only the CLI was built and run there); the desktop GUI used by a person end to end; fuzzing; any external security review.
 
 ---
 

@@ -27,8 +27,8 @@ BDISC="${AETHER_BOB_DISC_PORT:-19572}"
 printf 'local demo passphrase alice\n' > "$ROOT/alice.pass"
 printf 'local demo passphrase bob\n' > "$ROOT/bob.pass"
 chmod 600 "$ROOT/alice.pass" "$ROOT/bob.pass"
-alice() { "$CLI" --passphrase-file "$ROOT/alice.pass" "$@"; }
-bob() { "$CLI" --passphrase-file "$ROOT/bob.pass" "$@"; }
+alice() { "$CLI" --passphrase-file "$ROOT/alice.pass" --allow-legacy-v1 "$@"; }
+bob() { "$CLI" --passphrase-file "$ROOT/bob.pass" --allow-legacy-v1 "$@"; }
 
 alice init --dir "$ROOT/alice"
 bob init --dir "$ROOT/bob"
@@ -44,12 +44,12 @@ alice routes --dir "$ROOT/alice" --to "$BOB_ID"
 
 # Both peer daemons broadcast per-contact rotating signed beacons to the opposite discovery
 # listener via loopback UDP. The ordinary LAN mode uses IPv4 multicast instead.
-"$CLI" --passphrase-file "$ROOT/bob.pass" run --dir "$ROOT/bob" --bind "127.0.0.1:$BTCP" --poll-ms 200 \
+"$CLI" --passphrase-file "$ROOT/bob.pass" --allow-legacy-v1 run --dir "$ROOT/bob" --bind "127.0.0.1:$BTCP" --poll-ms 200 \
   --lan-discovery --discovery-port "$BDISC" \
   --discovery-target "127.0.0.1:$ADISC" --announce-ms 2000 \
   > "$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
-"$CLI" --passphrase-file "$ROOT/alice.pass" run --dir "$ROOT/alice" --bind "127.0.0.1:$ATCP" --poll-ms 200 \
+"$CLI" --passphrase-file "$ROOT/alice.pass" --allow-legacy-v1 run --dir "$ROOT/alice" --bind "127.0.0.1:$ATCP" --poll-ms 200 \
   --lan-discovery --discovery-port "$ADISC" \
   --discovery-target "127.0.0.1:$BDISC" --announce-ms 2000 \
   > "$ROOT/alice.log" 2>&1 &

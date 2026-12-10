@@ -24,8 +24,8 @@ CLI="$(pwd)/target/debug/aether-cli"
 printf 'aether demo passphrase for Alice only\n' >"$ROOT/alice.pass"
 printf 'aether demo passphrase for Bob only\n' >"$ROOT/bob.pass"
 chmod 600 "$ROOT/alice.pass" "$ROOT/bob.pass"
-alice() { "$CLI" --passphrase-file "$ROOT/alice.pass" "$@"; }
-bob() { "$CLI" --passphrase-file "$ROOT/bob.pass" "$@"; }
+alice() { "$CLI" --passphrase-file "$ROOT/alice.pass" --allow-legacy-v1 "$@"; }
+bob() { "$CLI" --passphrase-file "$ROOT/bob.pass" --allow-legacy-v1 "$@"; }
 alice init --dir "$ROOT/alice"
 bob init --dir "$ROOT/bob"
 alice card --dir "$ROOT/alice" --output "$ROOT/alice.json"
@@ -41,7 +41,7 @@ alice add-route --dir "$ROOT/alice" --to "$BOB_ID" --name backup-udp \
 alice routes --dir "$ROOT/alice" --to "$BOB_ID"
 
 printf '\n[1] Alice starts and queues a message while Bob is offline.\n'
-"$CLI" --passphrase-file "$ROOT/alice.pass" run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
+"$CLI" --passphrase-file "$ROOT/alice.pass" --allow-legacy-v1 run --dir "$ROOT/alice" --bind "127.0.0.1:$ALICE_PORT" --poll-ms 200 >"$ROOT/alice.log" 2>&1 &
 ALICE_PID="$!"
 sleep 0.5
 kill -0 "$ALICE_PID"
@@ -50,7 +50,7 @@ sleep 0.7
 alice status --dir "$ROOT/alice"
 
 printf '\n[2] Bob starts a direct UDP listener while the TCP primary stays offline.\n'
-"$CLI" --passphrase-file "$ROOT/bob.pass" run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_TCP_PORT" \
+"$CLI" --passphrase-file "$ROOT/bob.pass" --allow-legacy-v1 run --dir "$ROOT/bob" --bind "127.0.0.1:$BOB_TCP_PORT" \
   --udp-bind "127.0.0.1:$BOB_UDP_PORT" --poll-ms 200 >"$ROOT/bob.log" 2>&1 &
 BOB_PID="$!"
 kill -0 "$BOB_PID"

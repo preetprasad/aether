@@ -192,6 +192,7 @@ dependencies = [
  "aether-session",
  "anyhow",
  "futures-util",
+ "rand_core 0.6.4",
  "serde_json",
  "tokio",
  "tokio-util",

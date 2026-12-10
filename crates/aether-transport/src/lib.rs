@@ -4,6 +4,8 @@
 //! decrypt it, advance key material or decide whether a message was delivered:
 //! success means only that a recipient-signed acknowledgement was verified.
 //! TCP and UDP are examples, not a claim of internet-wide connectivity.
+pub mod proxy;
+
 use aether_core::{verify_receipt, ContactCard, Envelope, Identity, PeerFrame};
 use aether_session::EncryptedSession;
 use anyhow::{bail, Context, Result};
@@ -15,17 +17,47 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{
-    net::{TcpStream, UdpSocket},
-    sync::Mutex,
-    time::timeout,
-};
+use tokio::{net::UdpSocket, sync::Mutex, time::timeout};
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(4);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Conserve headroom for ordinary IPv6/IPv4 MTUs. Bigger packets need framing,
 /// segmentation/reassembly and congestion control before using datagram radios.
 pub const MAX_UDP_DATAGRAM: usize = 1_200;
+
+static UDP_FORBIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Refuse every outbound v1/UDP datagram in this process (plaintext headers).
+/// The CLI calls this unless `--allow-legacy-v1` is given.
+pub fn forbid_legacy_udp() {
+    UDP_FORBIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+static SEND_JITTER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// OS randomness for jitter and cover-traffic choices (not key material).
+pub fn random_u64() -> u64 {
+    use rand_core::{OsRng, RngCore};
+    OsRng.next_u64()
+}
+
+/// Opt-in: wait a random 0..=`max_ms` before every outbound delivery attempt.
+pub fn set_send_jitter_ms(max_ms: u64) {
+    SEND_JITTER_MS.store(max_ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Pure so the bound is testable: result is always `<= max_ms`.
+pub fn jitter_delay(max_ms: u64, random: u64) -> Duration {
+    Duration::from_millis(random % max_ms.saturating_add(1))
+}
+
+/// Sleep for the configured send jitter (no-op while it is 0, the default).
+pub async fn send_jitter() {
+    let max = SEND_JITTER_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if max > 0 {
+        tokio::time::sleep(jitter_delay(max, random_u64())).await;
+    }
+}
 
 pub type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
@@ -148,10 +180,7 @@ impl TcpTransport {
             session.take();
         }
         if session.is_none() {
-            let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
-                .await
-                .context("TCP dial timed out")?
-                .with_context(|| format!("TCP dial failed: {address}"))?;
+            let tcp = proxy::connect(address, CONNECT_TIMEOUT).await?;
             *session = Some(CachedSession {
                 channel: EncryptedSession::initiate(tcp, sender, recipient).await?,
                 opened: Instant::now(),
@@ -234,10 +263,7 @@ pub async fn send_tcp(
     if envelope.from != sender.contact_card()?.id {
         bail!("TCP: sender identity mismatch");
     }
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
-        .await
-        .context("TCP dial timed out")?
-        .with_context(|| format!("TCP dial failed: {address}"))?;
+    let tcp = proxy::connect(address, CONNECT_TIMEOUT).await?;
     let mut session = EncryptedSession::initiate(tcp, sender, recipient).await?;
     session
         .send(&PeerFrame::Envelope {
@@ -253,6 +279,12 @@ pub async fn send_tcp(
 pub async fn send_udp(address: &str, envelope: &Envelope, recipient: &ContactCard) -> Result<()> {
     if envelope.to != recipient.id {
         bail!("UDP: recipient fingerprint mismatch");
+    }
+    if UDP_FORBIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+        bail!("legacy v1/UDP is disabled (plaintext from/to/time headers); pass --allow-legacy-v1");
+    }
+    if proxy::tor_proxy().is_some() {
+        bail!("UDP would bypass the SOCKS5 proxy and expose your IP; refused");
     }
     let remote: SocketAddr = address.parse().context("UDP requires a numeric IP:port")?;
     if remote.port() == 0 {
@@ -312,6 +344,21 @@ mod tests {
             start,
             start + Duration::from_secs(600)
         ));
+    }
+
+    #[test]
+    fn jitter_never_exceeds_its_bound() {
+        assert_eq!(jitter_delay(0, 12345), Duration::ZERO);
+        for r in [0, 1, 999, 1000, 1001, u64::MAX] {
+            assert!(jitter_delay(1000, r) <= Duration::from_millis(1000));
+        }
+        assert_eq!(jitter_delay(1000, 1000), Duration::from_millis(1000));
+        assert!(jitter_delay(u64::MAX, u64::MAX) <= Duration::from_millis(u64::MAX));
+        let max = (0..200)
+            .map(|_| jitter_delay(50, random_u64()))
+            .max()
+            .unwrap();
+        assert!(max <= Duration::from_millis(50));
     }
 
     #[test]

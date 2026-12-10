@@ -574,6 +574,7 @@ pub async fn send_over_routes(
     }
     let mut errors = Vec::new();
     for route in routes {
+        aether_transport::send_jitter().await;
         let result = match registry.get(&route.scheme) {
             Some(adapter) => {
                 adapter
@@ -706,6 +707,9 @@ pub async fn receive_connection(tcp: TcpStream, profile: &Profile) -> Result<()>
                 )?;
                 session.send(&PeerFrame::RatchetReceipt { receipt }).await?;
             }
+            // Cover traffic: authenticated, then dropped. Nothing is stored or
+            // acknowledged, but it still counts toward the session limits.
+            PeerFrame::Cover => {}
             _ => bail!("unexpected control frame inside Noise session"),
         }
         accepted += 1;
@@ -816,12 +820,9 @@ pub async fn fetch_prekey_direct(
     if expected != *pinned {
         bail!("prekey refresh contact not pinned on this device");
     }
-    let address: SocketAddr = address
-        .parse()
-        .context("prekey fetch requires a numeric direct TCP address")?;
-    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address))
+    let tcp = aether_transport::proxy::connect(address, Duration::from_secs(3))
         .await
-        .context("direct peer prekey TCP connection timed out")??;
+        .context("direct peer prekey TCP connection failed")?;
     let mut session = EncryptedSession::initiate(tcp, profile.identity(), pinned).await?;
     session
         .send(&PeerFrame::PrekeyRequest {
@@ -892,13 +893,11 @@ async fn send_ratchet_direct_timed(
         bail!("ratchet route, sender bundle and pinned identities disagree");
     }
     sender_bundle.verify(&sender.contact_card()?, sender_bundle.issued_at_ms)?;
-    let address: SocketAddr = address
-        .parse()
-        .context("v2 needs a numeric direct TCP address")?;
+    aether_transport::send_jitter().await;
     let connected_at = Instant::now();
-    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(address))
+    let tcp = aether_transport::proxy::connect(address, Duration::from_secs(3))
         .await
-        .context("direct v2 TCP connection timed out")??;
+        .context("direct v2 TCP connection failed")?;
     let tcp_connect_us = as_microseconds(connected_at.elapsed());
     let handshake_started = Instant::now();
     let mut session = EncryptedSession::initiate(tcp, sender, pinned_recipient).await?;
@@ -936,6 +935,56 @@ async fn send_ratchet_direct_timed(
             receipt_verification_us: as_microseconds(verification_started.elapsed()),
         },
     ))
+}
+
+/// Send one payload-free Cover frame inside a fresh authenticated Noise
+/// session and hang up. No reply is expected or stored.
+pub async fn send_cover(
+    address: &str,
+    sender: &Identity,
+    pinned_recipient: &ContactCard,
+) -> Result<()> {
+    aether_transport::send_jitter().await;
+    let tcp = aether_transport::proxy::connect(address, Duration::from_secs(3)).await?;
+    let mut session = EncryptedSession::initiate(tcp, sender, pinned_recipient).await?;
+    session.send(&PeerFrame::Cover).await
+}
+
+/// Next cover delay: uniformly within +-50% of `base_ms` (mean `base_ms`).
+pub fn cover_delay(base_ms: u64, random: u64) -> Duration {
+    let low = base_ms / 2;
+    Duration::from_millis(low + random % (base_ms + 1))
+}
+
+/// Opt-in cover traffic: about every `base_ms`, send one Cover frame to a random
+/// pinned contact that has a TCP route. Failures are ignored by design.
+pub async fn cover_loop(profile: Profile, base_ms: u64) -> Result<()> {
+    if base_ms == 0 {
+        bail!("cover interval must be positive");
+    }
+    loop {
+        tokio::time::sleep(cover_delay(base_ms, aether_transport::random_u64())).await;
+        let targets: Vec<(ContactCard, String)> = profile
+            .pinned_contacts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|card| {
+                let route = profile
+                    .store()
+                    .ok()?
+                    .routes_for(&card.id)
+                    .ok()?
+                    .into_iter()
+                    .find(|r| r.scheme == "tcp")?;
+                Some((card, route.address))
+            })
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        let (card, address) = &targets[aether_transport::random_u64() as usize % targets.len()];
+        let _ = send_cover(address, profile.identity(), card).await;
+    }
 }
 
 /// Cross-process, device-local v2 outbound lease. Drop releases after both
@@ -1574,9 +1623,9 @@ pub async fn authenticate_discovered_peer(
     recipient: &ContactCard,
     address: SocketAddr,
 ) -> Result<()> {
-    let tcp = timeout(Duration::from_secs(2), TcpStream::connect(address))
+    let tcp = aether_transport::proxy::connect(&address.to_string(), Duration::from_secs(2))
         .await
-        .context("discovery proof connection timed out")??;
+        .context("discovery proof connection failed")?;
     let mut stream = Framed::new(tcp, codec());
     let request = sign_discovery_challenge(profile.identity(), recipient, unix_time_ms()?)?;
     send_frame(
@@ -3842,5 +3891,77 @@ mod tests {
         );
         #[cfg(not(target_os = "macos"))]
         assert!(Profile::init_with_keychain(&root.path().join("k"), pass).is_err());
+    }
+
+    #[test]
+    fn cover_delay_stays_within_fifty_percent_of_base() {
+        for r in [0, 1, 777, u64::MAX] {
+            let d = cover_delay(1000, r);
+            assert!(d >= Duration::from_millis(500) && d <= Duration::from_millis(1500));
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticated_cover_frames_are_dropped_without_receipt_or_storage() {
+        let alice_dir = tempdir().unwrap();
+        let bob_dir = tempdir().unwrap();
+        let alice = Profile::init(alice_dir.path(), "cover alice test passphrase").unwrap();
+        let bob = Profile::init(bob_dir.path(), "cover bob test passphrase").unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let envelope =
+            encrypt_message(alice.identity(), &bob.card().unwrap(), "after cover").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_profile = bob.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            receive_connection(tcp, &server_profile).await.unwrap();
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut session = EncryptedSession::initiate(tcp, alice.identity(), &bob.card().unwrap())
+            .await
+            .unwrap();
+        session.send(&PeerFrame::Cover).await.unwrap();
+        session.send(&PeerFrame::Cover).await.unwrap();
+        // Nothing came back for the cover frames: the FIRST reply is the
+        // receipt for the real envelope sent afterwards.
+        session
+            .send(&PeerFrame::Envelope {
+                envelope: envelope.clone(),
+            })
+            .await
+            .unwrap();
+        match session.recv().await.unwrap() {
+            Some(PeerFrame::Receipt { receipt }) => {
+                assert_eq!(receipt.message_id, envelope.message_id)
+            }
+            other => panic!("expected the envelope receipt, got {other:?}"),
+        }
+        drop(session);
+        server.await.unwrap();
+        assert_eq!(bob.store().unwrap().counts().unwrap().received, 1);
+    }
+
+    #[tokio::test]
+    async fn send_cover_reaches_a_pinned_listener_and_stores_nothing() {
+        let alice_dir = tempdir().unwrap();
+        let bob_dir = tempdir().unwrap();
+        let alice = Profile::init(alice_dir.path(), "cover2 alice test passphrase").unwrap();
+        let bob = Profile::init(bob_dir.path(), "cover2 bob test passphrase").unwrap();
+        alice.add_contact(&bob.card().unwrap()).unwrap();
+        bob.add_contact(&alice.card().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server_profile = bob.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            receive_connection(tcp, &server_profile).await
+        });
+        send_cover(&addr, alice.identity(), &bob.card().unwrap())
+            .await
+            .unwrap();
+        server.await.unwrap().unwrap();
+        assert_eq!(bob.store().unwrap().counts().unwrap().received, 0);
     }
 }

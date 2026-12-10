@@ -26,6 +26,51 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 pub const INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HANDSHAKE_BYTES: usize = 1024;
 const MAX_PLAINTEXT_BYTES: usize = 32 * 1024;
+/// Noise transport plaintexts are padded to one of these sizes (including the
+/// 2-byte length prefix) so ciphertext length reveals only a coarse size class.
+const PAD_BUCKETS: [usize; 4] = [512, 2048, 8192, 32768];
+const LEN_PREFIX: usize = 2;
+/// Fallback for payloads that do not fit the largest bucket; still far below
+/// Noise's 65535-byte message limit even with the 16-byte tag.
+const PAD_MAX: usize = MAX_PLAINTEXT_BYTES + LEN_PREFIX;
+
+fn padded_len(payload: usize) -> usize {
+    PAD_BUCKETS
+        .into_iter()
+        .find(|bucket| payload + LEN_PREFIX <= *bucket)
+        .unwrap_or(PAD_MAX)
+}
+
+/// `u16` big-endian length || payload || zero padding up to the bucket size.
+fn pad(payload: &[u8]) -> Result<Vec<u8>> {
+    if payload.len() > MAX_PLAINTEXT_BYTES {
+        bail!("Noise application frame too large");
+    }
+    let mut out = vec![0u8; padded_len(payload.len())];
+    out[..LEN_PREFIX].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+    out[LEN_PREFIX..LEN_PREFIX + payload.len()].copy_from_slice(payload);
+    Ok(out)
+}
+
+/// Reject any record whose length is not exactly the bucket its declared
+/// payload requires, or whose padding is not all zero.
+fn unpad(padded: &[u8]) -> Result<&[u8]> {
+    if padded.len() < LEN_PREFIX {
+        bail!("Noise plaintext shorter than its length prefix");
+    }
+    let declared = u16::from_be_bytes([padded[0], padded[1]]) as usize;
+    if declared > MAX_PLAINTEXT_BYTES
+        || padded.len() != padded_len(declared)
+        || LEN_PREFIX + declared > padded.len()
+    {
+        bail!("Noise plaintext length/padding inconsistent");
+    }
+    let (payload, padding) = padded[LEN_PREFIX..].split_at(declared);
+    if padding.iter().any(|b| *b != 0) {
+        bail!("Noise plaintext padding is not zero");
+    }
+    Ok(payload)
+}
 type Frames = Framed<TcpStream, LengthDelimitedCodec>;
 
 fn peer_static(card: &ContactCard) -> Result<[u8; 32]> {
@@ -154,11 +199,8 @@ impl EncryptedSession {
     }
 
     pub async fn send(&mut self, frame: &PeerFrame) -> Result<()> {
-        let payload = serde_json::to_vec(frame)?;
-        if payload.len() > MAX_PLAINTEXT_BYTES {
-            bail!("Noise application frame too large");
-        }
-        // Worst case is payload + a 16-byte authentication tag.
+        let payload = pad(&serde_json::to_vec(frame)?)?;
+        // Worst case is padded payload + a 16-byte authentication tag.
         let mut encrypted = vec![0u8; payload.len() + 16];
         let len = self.cipher.write_message(&payload, &mut encrypted)?;
         put(&mut self.frames, &encrypted[..len]).await
@@ -180,12 +222,12 @@ impl EncryptedSession {
         let Some(encrypted) = take_with_timeout(&mut self.frames, deadline).await? else {
             return Ok(None);
         };
-        if encrypted.len() < 16 || encrypted.len() > MAX_PLAINTEXT_BYTES + 16 {
+        if encrypted.len() < 16 || encrypted.len() > PAD_MAX + 16 {
             bail!("Noise ciphertext length outside accepted range");
         }
         let mut plaintext = vec![0u8; encrypted.len()];
         let n = self.cipher.read_message(&encrypted, &mut plaintext)?;
-        Ok(Some(serde_json::from_slice(&plaintext[..n])?))
+        Ok(Some(serde_json::from_slice(unpad(&plaintext[..n])?)?))
     }
 }
 
@@ -246,6 +288,77 @@ mod tests {
                 .is_err(),
             "bit flips must not authenticate"
         );
+    }
+
+    #[test]
+    fn padding_hides_size_within_a_bucket_and_rejects_inconsistent_lengths() {
+        // Different sizes in one bucket pad to identical lengths.
+        for (a, b, bucket) in [(1, 400, 512), (510, 100, 512), (600, 2000, 2048)] {
+            let (pa, pb) = (pad(&vec![7; a]).unwrap(), pad(&vec![9; b]).unwrap());
+            assert_eq!((pa.len(), pb.len()), (bucket, bucket));
+            assert_eq!(unpad(&pa).unwrap(), &vec![7; a][..]);
+        }
+        assert_eq!(pad(&vec![1; 3000]).unwrap().len(), 8192);
+        assert_eq!(pad(&vec![1; 9000]).unwrap().len(), 32768);
+        assert_eq!(pad(&vec![1; MAX_PLAINTEXT_BYTES]).unwrap().len(), PAD_MAX);
+        const { assert!(PAD_MAX + 16 <= 65535) };
+        assert!(pad(&vec![1; MAX_PLAINTEXT_BYTES + 1]).is_err());
+        // Wrong bucket, truncated, non-zero padding, oversized declaration.
+        let good = pad(b"hello").unwrap();
+        assert!(unpad(&good[..511]).is_err());
+        assert!(unpad(&[0u8]).is_err());
+        let mut dirty = good.clone();
+        *dirty.last_mut().unwrap() = 1;
+        assert!(unpad(&dirty).is_err());
+        let mut lying = good.clone();
+        lying[..2].copy_from_slice(&600u16.to_be_bytes());
+        assert!(unpad(&lying).is_err());
+        let mut grown = good;
+        grown.resize(2048, 0);
+        assert!(unpad(&grown).is_err());
+    }
+
+    #[tokio::test]
+    async fn ciphertext_length_is_identical_for_payloads_in_one_bucket() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let alice_card = alice.contact_card().unwrap();
+        let bob_card = bob.contact_card().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut frames = Framed::new(tcp, codec());
+            let first = take(&mut frames).await.unwrap().unwrap();
+            let (mut session, _) =
+                EncryptedSession::respond_to_first(frames, &first, &bob, &[alice_card])
+                    .await
+                    .unwrap();
+            let mut lens = Vec::new();
+            for _ in 0..3 {
+                let encrypted = take(&mut session.frames).await.unwrap().unwrap();
+                lens.push(encrypted.len());
+                let mut out = vec![0u8; encrypted.len()];
+                let n = session.cipher.read_message(&encrypted, &mut out).unwrap();
+                unpad(&out[..n]).unwrap();
+            }
+            lens
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut sender = EncryptedSession::initiate(tcp, &alice, &bob_card)
+            .await
+            .unwrap();
+        for id in ["a", &"b".repeat(300), &"c".repeat(100)] {
+            let receipt = aether_core::DeliveryReceipt {
+                version: 1,
+                message_id: id.into(),
+                from: "a".into(),
+                to: "b".into(),
+                signature: "c".into(),
+            };
+            sender.send(&PeerFrame::Receipt { receipt }).await.unwrap();
+        }
+        assert_eq!(accept.await.unwrap(), vec![512 + 16; 3]);
     }
 
     #[tokio::test]

@@ -233,6 +233,9 @@ pub enum PeerFrame {
     DiscoveryProof {
         proof: DiscoveryProof,
     },
+    /// Traffic-analysis cover: no payload. Only meaningful INSIDE an
+    /// authenticated Noise session, where receivers silently drop it.
+    Cover,
 }
 
 pub fn codec() -> LengthDelimitedCodec {

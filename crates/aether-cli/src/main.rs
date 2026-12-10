@@ -29,6 +29,14 @@ struct Args {
     /// For unattended demos/tests only; prefer a hidden interactive prompt.
     #[arg(long, global = true, value_name = "PATH")]
     passphrase_file: Option<PathBuf>,
+    /// Send ALL outbound TCP through this SOCKS5 proxy (e.g. Tor at 127.0.0.1:9050),
+    /// never directly; enables `.onion` routes. Env: AETHER_TOR_PROXY.
+    #[arg(long, global = true, value_name = "IP:PORT")]
+    tor_proxy: Option<SocketAddr>,
+    /// Allow the legacy v1 path (UDP datagrams and v1 `send`/`flush`), whose
+    /// envelopes carry plaintext from/to/timestamp headers. Off by default.
+    #[arg(long, global = true)]
+    allow_legacy_v1: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -301,6 +309,14 @@ enum Command {
         /// Announce this device's signed endpoint periodically (milliseconds).
         #[arg(long, default_value_t = 5000)]
         announce_ms: u64,
+        /// Opt-in cover traffic: about every N ms (+-50%) send one payload-free
+        /// frame to a random pinned contact that has a TCP route.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(100..=3_600_000))]
+        cover_ms: Option<u64>,
+        /// Opt-in timing obfuscation: wait a random 0..N ms before each outbound
+        /// delivery attempt.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=60_000))]
+        send_jitter_ms: Option<u64>,
         /// Opt-in retention: periodically purge received/delivered messages older
         /// than this many seconds (see `purge`). Off by default.
         #[arg(long, value_name = "SECONDS")]
@@ -433,6 +449,18 @@ fn ui_snapshot_json(
     })
 }
 
+/// v1 envelopes over UDP expose from/to/timestamp in plaintext: opt-in only.
+fn require_legacy_v1(allowed: bool, what: &str) -> Result<()> {
+    if !allowed {
+        bail!(
+            "{what} uses the legacy v1/UDP path, whose envelopes carry plaintext \
+             from/to/timestamp headers; use the v2 commands (send-ratchet, flush-ratchet) \
+             or pass --allow-legacy-v1 to accept the metadata exposure"
+        );
+    }
+    Ok(())
+}
+
 fn load_profile(dir: &Path, passphrase_file: Option<&Path>) -> Result<Profile> {
     let pass = ask_passphrase(passphrase_file, false)?;
     Profile::load(dir, pass.as_str())
@@ -442,8 +470,24 @@ fn load_profile(dir: &Path, passphrase_file: Option<&Path>) -> Result<Profile> {
 async fn main() -> Result<()> {
     let Args {
         passphrase_file,
+        tor_proxy,
+        allow_legacy_v1,
         command,
     } = Args::parse();
+    let tor_proxy = match tor_proxy {
+        Some(addr) => Some(addr),
+        None => std::env::var("AETHER_TOR_PROXY")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse().context("AETHER_TOR_PROXY must be IP:PORT"))
+            .transpose()?,
+    };
+    if let Some(proxy) = tor_proxy {
+        aether_transport::proxy::set_tor_proxy(proxy)?;
+    }
+    if !allow_legacy_v1 {
+        aether_transport::forbid_legacy_udp();
+    }
     let password_file = passphrase_file.as_deref();
     match command {
         Command::Init { dir, keychain } => {
@@ -593,6 +637,7 @@ async fn main() -> Result<()> {
             stdin,
             peer,
         } => {
+            require_legacy_v1(allow_legacy_v1, "send")?;
             let plaintext = if stdin {
                 let mut input = String::new();
                 std::io::stdin().take(2049).read_to_string(&mut input)?;
@@ -847,6 +892,7 @@ async fn main() -> Result<()> {
             );
         }
         Command::SetPeer { dir, to, address } => {
+            aether_transport::proxy::check_tcp_route(&address)?;
             let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?; // only persist routes for a pinned identity
             profile.store()?.set_peer_endpoint(&to, &address)?;
@@ -863,6 +909,11 @@ async fn main() -> Result<()> {
             address,
             priority,
         } => {
+            match transport.as_str() {
+                "udp" => require_legacy_v1(allow_legacy_v1, "a udp:// route")?,
+                "tcp" => aether_transport::proxy::check_tcp_route(&address)?,
+                _ => {}
+            }
             let profile = load_profile(&dir, password_file)?;
             profile.contact(&to)?;
             profile
@@ -911,10 +962,20 @@ async fn main() -> Result<()> {
             discovery_port,
             discovery_target,
             announce_ms,
+            cover_ms,
+            send_jitter_ms,
             retention_secs,
         } => {
             if !lan_discovery && discovery_target.is_some() {
                 bail!("--discovery-target requires --lan-discovery");
+            }
+            if udp_bind.is_some() {
+                require_legacy_v1(allow_legacy_v1, "run --udp-bind")?;
+            }
+            if lan_discovery && tor_proxy.is_some() {
+                bail!(
+                    "--lan-discovery sends local multicast and cannot be combined with --tor-proxy"
+                );
             }
             let profile = load_profile(&dir, password_file)?;
             let discovery = if lan_discovery {
@@ -957,14 +1018,26 @@ async fn main() -> Result<()> {
             }
             println!("Local-first daemon: no central connection or central message storage.");
             println!("Polling both local v1 and ratcheted v2 outboxes every {poll_ms} ms. Press Ctrl+C to stop.");
-            run_device_with_discovery(
-                profile,
+            if let Some(max) = send_jitter_ms {
+                aether_transport::set_send_jitter_ms(max);
+            }
+            let cover = async {
+                match cover_ms {
+                    Some(ms) => aether_peer::cover_loop(profile.clone(), ms).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let device = run_device_with_discovery(
+                profile.clone(),
                 &bind,
                 udp_bind.as_deref(),
                 Duration::from_millis(poll_ms),
                 discovery,
-            )
-            .await?;
+            );
+            tokio::select! {
+                result = device => result?,
+                result = cover => result?,
+            }
         }
         Command::Purge {
             dir,
@@ -983,6 +1056,7 @@ async fn main() -> Result<()> {
             println!("NOTE: SSD wear-levelling, APFS snapshots and backups may keep old blocks; the destroyed identity key is the real protection.");
         }
         Command::Flush { dir, to, peer } => {
+            require_legacy_v1(allow_legacy_v1, "flush")?;
             let profile = load_profile(&dir, password_file)?;
             let recipient = profile.contact(&to)?;
             let routes = match peer {
@@ -1032,6 +1106,7 @@ async fn main() -> Result<()> {
             listen(profile, &bind).await?;
         }
         Command::ListenUdp { dir, bind } => {
+            require_legacy_v1(allow_legacy_v1, "listen-udp")?;
             let profile = load_profile(&dir, password_file)?;
             listen_udp(profile, &bind).await?;
         }

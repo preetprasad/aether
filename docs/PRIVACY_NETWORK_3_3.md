@@ -44,7 +44,30 @@ Test: `crates/aether-peer/tests/tor_socks.rs` runs a fake SOCKS5 server on
 `.onion` name (prekey fetch plus message) is delivered and the signed receipt
 verified; the proxy sees only the hostname, and even a loopback address is
 dialed through the proxy. Unit tests cover the handshake bytes and fail-closed
-behaviour. Tor itself was not run.
+behaviour.
+
+### Real Tor test (Ubuntu 24.04 VM, Tor 0.4.9.11, two v3 onion services)
+
+`scripts/vm/tor-onion-real-test.sh` runs as root in a VM where `torrc` has
+`HiddenServiceDir /var/lib/tor/aether-alice/` (port 7878 to 127.0.0.1:17878)
+and `aether-bob/` (7878 to 127.0.0.1:27878). Alice and Bob each listen only on
+loopback; every message crosses the live Tor network to the other's onion.
+Result on 2026-12-14: 11 passed, 0 failed.
+
+- `.onion` without `--tor-proxy` is refused before any network I/O.
+- Alice to Bob's onion: delivered with a verified signed receipt (about 5-6 s
+  on a fresh circuit); Bob decrypts it.
+- `strace -e trace=connect` on Alice's process: the only IPv4 connects are to
+  `127.0.0.1:9050` (the Tor SOCKS port); no direct and no IPv6 connections.
+- Bob replies to Alice's onion: delivered.
+- Bob offline: Alice's message is queued; Bob back: `flush-ratchet` delivers it.
+- Bob's listener log contains no non-loopback address (he only sees Tor).
+- v1 `send` is refused without `--allow-legacy-v1`.
+
+The first run found a real bug: callers passed 2-3 s dial deadlines (fine on a
+LAN), so the first contact with any onion always timed out while Tor built the
+circuit. `proxy::connect` now gives every proxied dial at least
+`PROXY_DIAL_TIMEOUT` (45 s); unit test `proxied_dials_get_a_tor_sized_deadline`.
 
 ## 2. Legacy v1/UDP is opt-in
 

@@ -54,10 +54,25 @@ pub fn check_tcp_route(address: &str) -> Result<()> {
     Ok(())
 }
 
-/// Dial `address` (host:port) within `deadline`: through the configured proxy,
+/// Minimum dial deadline through a proxy. Building a fresh Tor circuit to an
+/// onion service routinely takes 5-30 s; the 2-3 s LAN deadlines callers pass
+/// made every first onion contact fail (seen in the real-Tor VM test).
+pub const PROXY_DIAL_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn dial_deadline(requested: Duration, proxied: bool) -> Duration {
+    if proxied {
+        requested.max(PROXY_DIAL_TIMEOUT)
+    } else {
+        requested
+    }
+}
+
+/// Dial `address` (host:port) within `deadline` (at least
+/// [`PROXY_DIAL_TIMEOUT`] through a proxy): through the configured proxy,
 /// else directly. `.onion` without a proxy is refused.
 pub async fn connect(address: &str, deadline: Duration) -> Result<TcpStream> {
     let (host, port) = split_host_port(address)?;
+    let deadline = dial_deadline(deadline, tor_proxy().is_some());
     let dial = async {
         match tor_proxy() {
             Some(proxy) => socks5_connect(proxy, host, port).await,
@@ -113,6 +128,15 @@ pub async fn socks5_connect(proxy: SocketAddr, host: &str, port: u16) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxied_dials_get_a_tor_sized_deadline() {
+        let lan = Duration::from_secs(3);
+        assert_eq!(dial_deadline(lan, false), lan);
+        assert_eq!(dial_deadline(lan, true), PROXY_DIAL_TIMEOUT);
+        let long = Duration::from_secs(90);
+        assert_eq!(dial_deadline(long, true), long);
+    }
 
     #[test]
     fn onion_detection_and_fail_closed_without_proxy() {

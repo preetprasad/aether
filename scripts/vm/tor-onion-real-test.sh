@@ -5,7 +5,9 @@ cd /opt/aether
 B="$(pwd)/target/release/aether-cli"
 T=127.0.0.1:9050
 ROOT="$(mktemp -d)"; PIDS=()
-trap 'for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "$ROOT"' EXIT
+# strace detaches on kill, so also kill by binary path (leftovers would hold the ports)
+pkill -f "$B" 2>/dev/null; sleep 1
+trap 'for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; pkill -f "$B" 2>/dev/null; rm -rf "$ROOT"' EXIT
 AON="$(cat /var/lib/tor/aether-alice/hostname):7878"
 BON="$(cat /var/lib/tor/aether-bob/hostname):7878"
 pass=0; fail=0
@@ -53,9 +55,24 @@ c alice --tor-proxy $T flush-ratchet --dir "$ROOT/alice" --to "$BO" --peer "$BON
 c alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 2 delivered' && ok "flush after Bob returned: delivered" || no "flush: $(c alice status-ratchet --dir "$ROOT/alice") / $(tail -1 "$ROOT/s4.log")"
 c bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'sent while Bob offline' && ok "Bob received queued message" || no "Bob missing queued message"
 
-# 5. Bob only ever saw loopback peers (Tor), never Alice's address
-VMIP=$(hostname -I | awk '{print $1}')
-grep -q "$VMIP" "$ROOT/bob.log" && no "Bob's log contains a non-loopback address" || ok "Bob's listener log has no non-loopback address"
+# 5. documented path: add-route .onion + `run` with cover traffic over Tor
+kill "$BPID"; wait "$BPID" 2>/dev/null
+c alice --tor-proxy $T add-route --dir "$ROOT/alice" --to "$BO" --name onion --transport tcp --address "$BON" >"$ROOT/ar.log" 2>&1 && ok "add-route accepted .onion with proxy" || no "add-route .onion failed: $(tr '\n' ' ' < "$ROOT/ar.log")"
+c bob --tor-proxy $T add-route --dir "$ROOT/bob" --to "$A" --name onion --transport tcp --address "$AON" >"$ROOT/ar2.log" 2>&1 || echo "   bob add-route: $(tr '\n' ' ' < "$ROOT/ar2.log")"
+if c alice add-route --dir "$ROOT/alice" --to "$BO" --name bad --transport tcp --address "$BON" >/dev/null 2>&1; then no "add-route .onion accepted WITHOUT proxy"; else ok "add-route .onion refused without proxy"; fi
+strace -f -qq -e trace=connect -o "$ROOT/bobrun.strace" "$B" --passphrase-file "$ROOT/bob.pass" --tor-proxy $T run --dir "$ROOT/bob" --bind 127.0.0.1:27878 --cover-ms 1500 >"$ROOT/bobrun.log" 2>&1 & BPID=$!; PIDS+=($BPID); sleep 2
+printf 'via stored onion route' | c alice --tor-proxy $T send-ratchet --dir "$ROOT/alice" --to "$BO" >"$ROOT/s5.log" 2>&1
+# send-ratchet without --peer only queues; flush uses the stored .onion route
+c alice --tor-proxy $T flush-ratchet --dir "$ROOT/alice" --to "$BO" >>"$ROOT/s5.log" 2>&1
+c bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'via stored onion route' && ok "send via stored add-route onion (Bob under run)" || no "stored-route send: $(tail -1 "$ROOT/s5.log")"
+before=$(c alice inbox-ratchet --dir "$ROOT/alice" | wc -l); sleep 20
+after=$(c alice inbox-ratchet --dir "$ROOT/alice" | wc -l)
+NTOR=$(grep -c 'htons(9050)' "$ROOT/bobrun.strace"); NOTHER=$(grep 'sa_family=AF_INET' "$ROOT/bobrun.strace" | grep -vc 'htons(9050), sin_addr=inet_addr("127.0.0.1")')
+echo "   Bob (run --cover-ms 1500) in ~20 s: $NTOR connects to Tor, $NOTHER other inet connects"
+[ "$NTOR" -ge 5 ] && [ "$NOTHER" -eq 0 ] && ok "cover traffic flows only through Tor ($NTOR streams in ~20 s)" || no "cover: tor=$NTOR other=$NOTHER"
+[ "$before" = "$after" ] && ok "cover frames over Tor stored nothing in Alice's inbox" || no "Alice inbox changed under cover traffic"
+# NOTE: both peers share one VM and one Tor daemon: this is a functional test of
+# the Tor path, not an anonymity measurement. IP hiding evidence = the strace check.
 
 # 6. legacy v1 refused without --allow-legacy-v1
 if printf x | c alice send --dir "$ROOT/alice" --to "$BO" --peer 127.0.0.1:27878 >"$ROOT/v1.log" 2>&1; then no "v1 send accepted without flag"; else ok "v1 refused: $(tail -1 "$ROOT/v1.log" | cut -c1-100)"; fi

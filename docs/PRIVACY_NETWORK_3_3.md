@@ -52,22 +52,33 @@ behaviour.
 `HiddenServiceDir /var/lib/tor/aether-alice/` (port 7878 to 127.0.0.1:17878)
 and `aether-bob/` (7878 to 127.0.0.1:27878). Alice and Bob each listen only on
 loopback; every message crosses the live Tor network to the other's onion.
-Result on 2026-12-14: 11 passed, 0 failed.
+Both peers share one VM and one Tor daemon, so this is a functional test of
+the Tor path, not an anonymity measurement; the IP-hiding evidence is the
+`strace` check. Final result on 2026-12-14: 15 passed, 0 failed.
 
 - `.onion` without `--tor-proxy` is refused before any network I/O.
-- Alice to Bob's onion: delivered with a verified signed receipt (about 5-6 s
-  on a fresh circuit); Bob decrypts it.
+- Alice to Bob's onion: delivered with a verified signed receipt (5-14 s on a
+  fresh circuit); Bob decrypts it.
 - `strace -e trace=connect` on Alice's process: the only IPv4 connects are to
   `127.0.0.1:9050` (the Tor SOCKS port); no direct and no IPv6 connections.
 - Bob replies to Alice's onion: delivered.
 - Bob offline: Alice's message is queued; Bob back: `flush-ratchet` delivers it.
-- Bob's listener log contains no non-loopback address (he only sees Tor).
+- `add-route` stores a `.onion` route with a proxy and refuses it without one;
+  `flush-ratchet --to` (no `--peer`) delivers over the stored onion route.
+- Bob under `run --cover-ms 1500`: about 8 connects to the Tor SOCKS port in
+  20 s and no other connects; Alice's inbox is unchanged by cover frames.
 - v1 `send` is refused without `--allow-legacy-v1`.
 
-The first run found a real bug: callers passed 2-3 s dial deadlines (fine on a
-LAN), so the first contact with any onion always timed out while Tor built the
-circuit. `proxy::connect` now gives every proxied dial at least
-`PROXY_DIAL_TIMEOUT` (45 s); unit test `proxied_dials_get_a_tor_sized_deadline`.
+The live runs found three real bugs, all fixed with tests:
+
+1. Callers passed 2-3 s dial deadlines (fine on a LAN), so the first contact
+   with any onion timed out while Tor built the circuit. `proxy::connect` now
+   gives every proxied dial at least `PROXY_DIAL_TIMEOUT` (45 s).
+2. The 8 s prekey-fetch timeout and the 60 s per-attempt cap wrapped that dial
+   and would still cancel a slow circuit; `proxy::with_proxy_allowance` adds a
+   full proxied dial to both (a fresh-boot run took 14 s).
+3. `add-route` rejected every non-numeric address, so stored `.onion` routes
+   (the setup documented above) never worked; tcp routes now accept host:port.
 
 ## 2. Legacy v1/UDP is opt-in
 
@@ -182,10 +193,9 @@ locally. UDP routes remain numeric.
   recipient (and to anyone who can read the packet, which only the recipient
   and the sender's device can).
 
-## Test results
+## Test results (HEAD after the batch-1 fixes)
 
 - `cargo fmt --all -- --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
-- `cargo test --workspace --all-targets`: 113 passed, 0 failed (includes the SOCKS5 integration test, padding, cover and jitter tests).
-- `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`: 3 passed.
-- `scripts/release_gate.py --native --smoke --validation-only`: exit 0, all 16 stages PASS. It still prints a lockfile note (`git` call timed out inside the script on the slow build machine; run alone, the lockfile check reports both lockfiles committed and unchanged).
-- `examples/*.sh` (no parallels scripts exist): all 22 pass.
+- `cargo test --workspace --all-targets`: 135 passed, 0 failed.
+- `examples/*.sh` (Parallels scripts skipped): 24 passed.
+- Real Tor test above: 15 passed, 0 failed.

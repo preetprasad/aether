@@ -245,12 +245,13 @@ Honesty about limits is part of the design. From [`docs/SECURITY.md`](docs/SECUR
 
 | Exposure | Status |
 |---|---|
-| Your IP address, port, and the timing and size of traffic | **Visible** to the networks between the devices and to the contact |
-| That two IP addresses are talking (traffic analysis) | **Not hidden.** Aether is not an anonymity network like Tor. |
-| Linking two delivery attempts of the same message | Retries reuse identical inner bytes. Per-route re-wrapping (TISM) is **not built**. |
+| Your IP address | **Hidden from the contact over Tor:** with `--tor-proxy` every outbound connection goes through Tor and contacts are reached at `.onion` addresses. Without a proxy, internet (public/DNS) dials are refused unless `--allow-direct-internet`; LAN paths stay direct and show your LAN address. ([`docs/PRIVACY_NETWORK_3_3.md`](docs/PRIVACY_NETWORK_3_3.md)) |
+| Timing and size of traffic | **Partly hidden.** Sizes are padded to 512/2048/8192/32768-byte buckets; opt-in send jitter and sparse cover traffic. A global observer can still correlate timing. |
+| That two people are talking (traffic analysis) | **Reduced, not eliminated.** Tor hides who connects to whom from local observers, but Tor is not a mixnet: an adversary watching both ends can correlate. |
+| Linking two delivery attempts of the same message | Each attempt runs in a fresh Noise session, so retries share no wire bytes (tested). Per-route inner re-wrapping (TISM) is not built. |
 | v1 envelope headers (`from`, `to`, timestamp) on experimental **UDP** | Signed and AEAD-bound, but **not encrypted** on the wire. Use v2/TCP. |
 | v1 messages if the recipient's long-term key is later stolen | **No forward secrecy** for v1 |
-| Contact card files on disk | Public keys only, but **not encrypted** and stored next to the database |
+| Contacts on disk | Stored inside the encrypted SQLCipher database (legacy card files are migrated in). |
 | A device that is unlocked, or malware running on it | **Not protected.** Plaintext is visible on screen and in memory. |
 | An attacker with both your database files and your passphrase | Can read your stored history |
 | Old OS snapshots and backups made before encryption | Not retroactively protected |
@@ -779,6 +780,8 @@ Checked across machines on 10 December 2026: a macOS host, an Ubuntu 24.04 aarch
 - Finding: a prekey bundle handed to two contacts works for only the first, because its one-time key is single-use. Each contact needs its own bundle (`prekey-export --rotate`).
 
 Details: [`docs/VERIFICATION_3_2_NATIVE_MACOS.md`](docs/VERIFICATION_3_2_NATIVE_MACOS.md).
+
+Checked over the live Tor network on 14 December 2026 (Ubuntu 24.04 VM, Tor 0.4.9.11, Alice and Bob each behind their own v3 onion service): [`scripts/vm/tor-onion-real-test.sh`](scripts/vm/tor-onion-real-test.sh) passes 15 of 15. Messages and replies are delivered onion to onion with signed receipts, an offline message is queued and later flushed, `strace` shows the sender connects only to the local Tor SOCKS port, and cover traffic goes only through Tor. The runs found and fixed three real bugs (dial and outer timeouts too short for Tor circuits; stored `.onion` routes rejected). Both peers share one Tor daemon, so this tests the Tor path, not anonymity. Details: [`docs/PRIVACY_NETWORK_3_3.md`](docs/PRIVACY_NETWORK_3_3.md).
 
 **Not yet verified:** messaging between physically separate machines over a real network (the VMs share one host and a virtual switch); NAT traversal; the full test suite, release gate and desktop app on Linux and Windows (only the CLI was built and run there); the desktop GUI used by a person end to end; fuzzing; any external security review.
 

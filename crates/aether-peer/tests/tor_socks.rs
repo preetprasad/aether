@@ -105,10 +105,29 @@ async fn v2_message_with_signed_receipt_is_delivered_through_socks5_proxy() -> R
         "prekey fetch + message both proxied"
     );
 
+    // A stored hostname tcp route (no override) is dialled through the proxy:
+    // the route table accepts host:port and prekey bootstrap reads it from there.
+    // Carol has no cached prekey, so alice must dial; the fake proxy forwards to
+    // bob, so the handshake fails - only the requested name matters here.
+    let carol_dir = tempdir()?;
+    let carol_card = Profile::init(carol_dir.path(), "tor carol passphrase")?.card()?;
+    alice.add_verified_contact(&carol_card, &carol_card.id)?;
+    let stored = "storedhiddenservice.onion:7878";
+    proxy::check_tcp_route(stored)?;
+    alice
+        .store()?
+        .upsert_route(&carol_card.id, "onion", "tcp", stored, 10)?;
+    let before = seen.lock().unwrap().len();
+    let _ = prepare_ratchet_prekeys(&alice, &carol_card, None).await;
+    assert!(seen.lock().unwrap()[before..]
+        .iter()
+        .any(|n| n == "storedhiddenservice.onion"));
+
     // With a proxy configured there is no direct path: even a loopback address
     // is dialled through the proxy (the recorded count grows) - never directly.
+    let n = seen.lock().unwrap().len();
     let _ = connect_numeric(&bob_addr).await;
-    assert_eq!(seen.lock().unwrap().len(), 3);
+    assert_eq!(seen.lock().unwrap().len(), n + 1);
     assert!(
         aether_transport::send_udp("127.0.0.1:9", &packet_env(&bob_card)?, &bob_card)
             .await

@@ -141,6 +141,27 @@ fresh Noise IK session (new ephemeral keys), so two attempts share no wire bytes
 approximate size bucket are still visible to an observer, and the receiver sees the same
 message id, so retries are linkable by the recipient.
 
+## Fail-closed internet dialing
+
+Without `--tor-proxy`, `aether_transport::proxy::connect` now dials directly only to
+loopback, private/LAN (10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10) and
+CGNAT (100.64/10) IP literals. Any public IP and any DNS name is refused with an error that
+names `--tor-proxy` and `--allow-direct-internet` (env `AETHER_ALLOW_DIRECT_INTERNET=1`).
+`.onion` stays refused without a proxy. `add-route`/`set-peer` apply the same rule when a
+route is saved, so a bad route fails at save time, not at the first retry. The flag is per
+process. With the flag your IP is visible to the peer and the network path, as before.
+The desktop app does not set the flag: it cannot dial public addresses or names.
+Limits: a DNS name that resolves to a LAN address is still refused (names are never
+resolved to classify them); a private IP literal may still be a VPN or hostile LAN host.
+
+## Hostname routes (`.onion`)
+
+`add-route --transport tcp` now accepts `host:port` (not only `IP:port`); storage only checks
+the syntax and `check_tcp_route` applies the proxy policy above. Stored hostname routes are
+used by `send-ratchet --to`, the `run` retry loop, prekey bootstrap and cover traffic, all
+through `proxy::connect`, so they go via the SOCKS5 proxy and the name is never resolved
+locally. UDP routes remain numeric.
+
 ## Residual risks
 
 - Tor is third-party volunteer infrastructure. Exit/guard compromise and
@@ -151,12 +172,12 @@ message id, so retries are linkable by the recipient.
   to one contact, and does not mimic real traffic patterns. Hiding presence
   would need constant-rate cover to every contact.
 - Padding and cover cost bandwidth, battery and, on Tor, load on the network.
-- Without `--tor-proxy`, peers still see your IP, and `--lan-discovery` still
+- Without `--tor-proxy` (and with `--allow-direct-internet`), peers still see your IP, and `--lan-discovery` still
   leaks presence on the local network.
 - A listener on a hidden service accepts connections from anyone; only pinned
   Noise keys get further.
-- The proxy setting is per process. A desktop build does not read it and
-  connects directly.
+- The proxy setting is per process. A desktop build does not read it; it now
+  refuses public/DNS dials instead of connecting directly.
 - Minute-rounded times still reveal the minute a message was sent to its
   recipient (and to anyone who can read the packet, which only the recipient
   and the sender's device can).

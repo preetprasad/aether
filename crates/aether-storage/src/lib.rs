@@ -382,13 +382,18 @@ impl LocalStore {
         if priority > 100_000 {
             bail!("priority must be 0..=100000");
         }
-        let socket: SocketAddr = address
-            .parse()
-            .context("route must be numeric IP:port (or [IPv6]:port)")?;
-        if socket.port() == 0 {
-            bail!("route port cannot be zero");
-        }
-        let address = socket.to_string();
+        let address = if scheme == "tcp" {
+            normalize_tcp_address(address)?
+        } else {
+            let socket: SocketAddr = address
+                .parse()
+                .context("route must be numeric IP:port (or [IPv6]:port)")?;
+            if socket.port() == 0 {
+                bail!("route port cannot be zero");
+            }
+            socket.to_string()
+        };
+        let address = address.as_str();
         let previous: Option<(String, String, u32, i64)> = self.db.query_row(
             "SELECT scheme,address,priority,expires_at_ms FROM peer_routes WHERE peer_id=?1 AND name=?2",
             params![peer_id,name], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
@@ -665,6 +670,33 @@ impl LocalStore {
     }
 }
 
+/// TCP routes may be a numeric `IP:port` or `hostname:port` (e.g. `.onion`).
+/// Whether a host may be dialed is decided by the transport's proxy policy.
+fn normalize_tcp_address(address: &str) -> Result<String> {
+    if let Ok(socket) = address.parse::<SocketAddr>() {
+        if socket.port() == 0 {
+            bail!("route port cannot be zero");
+        }
+        return Ok(socket.to_string());
+    }
+    let (host, port) = address
+        .rsplit_once(':')
+        .context("route must be IP:port or hostname:port")?;
+    let port: u16 = port.parse().context("invalid route port")?;
+    if port == 0 {
+        bail!("route port cannot be zero");
+    }
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'.')
+    {
+        bail!("route host must be an IP or a DNS name (letters, digits, - and .)");
+    }
+    Ok(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
 fn validate_route_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 40
@@ -763,6 +795,26 @@ mod tests {
         let cutoff = current_time_ms().unwrap();
         assert_eq!(store.purge_older_than(cutoff).unwrap(), 0);
         assert_eq!(store.counts().unwrap().received, 1);
+    }
+
+    #[test]
+    fn tcp_routes_accept_hostnames_but_udp_stays_numeric() {
+        let temp = tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate().contact_card().unwrap();
+        let store = LocalStore::open(temp.path(), &alice).unwrap();
+        let onion = "abcdefghijklmnop.onion:7878";
+        store
+            .upsert_route(&bob.id, "onion", "tcp", onion, 10)
+            .unwrap();
+        assert_eq!(store.routes_for(&bob.id).unwrap()[0].address, onion);
+        assert!(store
+            .upsert_route(&bob.id, "x", "tcp", "bad host:1", 10)
+            .is_err());
+        assert!(store
+            .upsert_route(&bob.id, "x", "tcp", "a.onion:0", 10)
+            .is_err());
+        assert!(store.upsert_route(&bob.id, "u", "udp", onion, 10).is_err());
     }
 
     #[test]

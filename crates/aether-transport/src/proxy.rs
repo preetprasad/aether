@@ -59,6 +59,20 @@ pub fn check_tcp_route(address: &str) -> Result<()> {
 /// made every first onion contact fail (seen in the real-Tor VM test).
 pub const PROXY_DIAL_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Stretch an outer budget that wraps a dial (prekey fetch, whole delivery
+/// attempt) so a slow Tor circuit is not cancelled by the outer timer.
+pub fn with_proxy_allowance(budget: Duration) -> Duration {
+    allowance(budget, tor_proxy().is_some())
+}
+
+fn allowance(budget: Duration, proxied: bool) -> Duration {
+    if proxied {
+        budget + PROXY_DIAL_TIMEOUT
+    } else {
+        budget
+    }
+}
+
 fn dial_deadline(requested: Duration, proxied: bool) -> Duration {
     if proxied {
         requested.max(PROXY_DIAL_TIMEOUT)
@@ -136,6 +150,9 @@ mod tests {
         assert_eq!(dial_deadline(lan, true), PROXY_DIAL_TIMEOUT);
         let long = Duration::from_secs(90);
         assert_eq!(dial_deadline(long, true), long);
+        // Outer budgets grow by a full proxied dial so they never cancel it.
+        assert_eq!(allowance(lan, false), lan);
+        assert!(allowance(Duration::from_secs(8), true) > PROXY_DIAL_TIMEOUT);
     }
 
     #[test]

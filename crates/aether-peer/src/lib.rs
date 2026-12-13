@@ -775,7 +775,7 @@ pub async fn prepare_ratchet_prekeys(
     for address in addresses.into_iter().take(MAX_RATCHET_ROUTES_PER_ATTEMPT) {
         // A malicious or unreachable peer must not block a CLI indefinitely.
         match timeout(
-            Duration::from_secs(8),
+            aether_transport::proxy::with_proxy_allowance(Duration::from_secs(8)),
             fetch_prekey_direct(profile, pinned, &address),
         )
         .await
@@ -1055,17 +1055,25 @@ pub async fn flush_ratchet_for(
         let Some(packet) = packet else {
             break;
         };
-        let receipt = tokio::time::timeout(MAX_RATCHET_NETWORK_ATTEMPT, async {
-            for address in &addresses {
-                if let Ok(proof) =
-                    send_ratchet_direct(address, profile.identity(), &packet, &bundle, recipient)
-                        .await
-                {
-                    return Some(proof);
+        let receipt = tokio::time::timeout(
+            aether_transport::proxy::with_proxy_allowance(MAX_RATCHET_NETWORK_ATTEMPT),
+            async {
+                for address in &addresses {
+                    if let Ok(proof) = send_ratchet_direct(
+                        address,
+                        profile.identity(),
+                        &packet,
+                        &bundle,
+                        recipient,
+                    )
+                    .await
+                    {
+                        return Some(proof);
+                    }
                 }
-            }
-            None
-        })
+                None
+            },
+        )
         .await
         .ok()
         .flatten();
@@ -1129,22 +1137,25 @@ pub async fn benchmark_one_ratchet_delivery(
     let own_card = profile.card()?;
     let sender_bundle =
         RatchetStore::open(profile.dir(), profile.identity())?.cached_signed_prekey(&own_card)?;
-    let network = tokio::time::timeout(MAX_RATCHET_NETWORK_ATTEMPT, async {
-        for address in addresses {
-            if let Ok(outcome) = send_ratchet_direct_timed(
-                &address,
-                profile.identity(),
-                &packet,
-                &sender_bundle,
-                recipient,
-            )
-            .await
-            {
-                return Some(outcome);
+    let network = tokio::time::timeout(
+        aether_transport::proxy::with_proxy_allowance(MAX_RATCHET_NETWORK_ATTEMPT),
+        async {
+            for address in addresses {
+                if let Ok(outcome) = send_ratchet_direct_timed(
+                    &address,
+                    profile.identity(),
+                    &packet,
+                    &sender_bundle,
+                    recipient,
+                )
+                .await
+                {
+                    return Some(outcome);
+                }
             }
-        }
-        None
-    })
+            None
+        },
+    )
     .await
     .ok()
     .flatten();
@@ -1227,35 +1238,38 @@ async fn attempt_due_ratchet_packet(
         return Ok(RatchetAttempt::NoRoute);
     }
 
-    let attempt = tokio::time::timeout(MAX_RATCHET_NETWORK_ATTEMPT, async {
-        let sender_bundle = RatchetStore::open(profile.dir(), profile.identity())?
-            .cached_signed_prekey(&profile.card()?)?;
-        let mut last_error = None;
-        for route in routes.into_iter().take(MAX_RATCHET_ROUTES_PER_ATTEMPT) {
-            match send_ratchet_direct(
-                &route.address,
-                profile.identity(),
-                packet,
-                &sender_bundle,
-                &pinned,
-            )
-            .await
-            {
-                Ok(proof) => {
-                    // The reply was already cryptographically verified in the
-                    // transport operation, and is verified AGAIN against the
-                    // immutable locally queued packet before the DB update.
-                    RatchetStore::open(profile.dir(), profile.identity())?
-                        .accept_delivery_receipt(&packet.message_id, &pinned, &proof)?;
-                    return Ok::<(), anyhow::Error>(());
-                }
-                Err(error) => {
-                    last_error = Some(error);
+    let attempt = tokio::time::timeout(
+        aether_transport::proxy::with_proxy_allowance(MAX_RATCHET_NETWORK_ATTEMPT),
+        async {
+            let sender_bundle = RatchetStore::open(profile.dir(), profile.identity())?
+                .cached_signed_prekey(&profile.card()?)?;
+            let mut last_error = None;
+            for route in routes.into_iter().take(MAX_RATCHET_ROUTES_PER_ATTEMPT) {
+                match send_ratchet_direct(
+                    &route.address,
+                    profile.identity(),
+                    packet,
+                    &sender_bundle,
+                    &pinned,
+                )
+                .await
+                {
+                    Ok(proof) => {
+                        // The reply was already cryptographically verified in the
+                        // transport operation, and is verified AGAIN against the
+                        // immutable locally queued packet before the DB update.
+                        RatchetStore::open(profile.dir(), profile.identity())?
+                            .accept_delivery_receipt(&packet.message_id, &pinned, &proof)?;
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
+                    }
                 }
             }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no usable v2 TCP route")))
-    })
+            Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no usable v2 TCP route")))
+        },
+    )
     .await;
 
     match attempt {
@@ -1269,7 +1283,7 @@ async fn attempt_due_ratchet_packet(
         other => {
             let error = match other {
                 Ok(Err(error)) => error,
-                Err(_) => anyhow::anyhow!("v2 peer delivery exceeded 60-second deadline"),
+                Err(_) => anyhow::anyhow!("v2 peer delivery exceeded its network deadline"),
                 Ok(Ok(())) => unreachable!(),
             };
             // Use failure time, not the start time: a network timeout must not

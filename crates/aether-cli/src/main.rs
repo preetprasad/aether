@@ -33,6 +33,11 @@ struct Args {
     /// never directly; enables `.onion` routes. Env: AETHER_TOR_PROXY.
     #[arg(long, global = true, value_name = "IP:PORT")]
     tor_proxy: Option<SocketAddr>,
+    /// Allow direct (non-Tor) TCP to public IPs and DNS names, exposing your IP.
+    /// Without this or --tor-proxy only loopback/LAN/CGNAT IPs are dialed.
+    /// Env: AETHER_ALLOW_DIRECT_INTERNET=1.
+    #[arg(long, global = true)]
+    allow_direct_internet: bool,
     /// Allow the legacy v1 path (UDP datagrams and v1 `send`/`flush`), whose
     /// envelopes carry plaintext from/to/timestamp headers. Off by default.
     #[arg(long, global = true)]
@@ -471,9 +476,14 @@ async fn main() -> Result<()> {
     let Args {
         passphrase_file,
         tor_proxy,
+        allow_direct_internet,
         allow_legacy_v1,
         command,
     } = Args::parse();
+    aether_transport::proxy::set_allow_direct_internet(
+        allow_direct_internet
+            || std::env::var("AETHER_ALLOW_DIRECT_INTERNET").is_ok_and(|v| v == "1"),
+    );
     let tor_proxy = match tor_proxy {
         Some(addr) => Some(addr),
         None => std::env::var("AETHER_TOR_PROXY")

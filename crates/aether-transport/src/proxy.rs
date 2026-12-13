@@ -3,8 +3,19 @@
 //! Every outbound TCP connection in Aether goes through [`connect`]. Once a
 //! proxy is configured there is no direct fallback, and `.onion` names are
 //! never resolved locally: without a proxy they fail closed.
+//!
+//! Without a proxy, direct dials are fail-closed too: only loopback, private/LAN
+//! and CGNAT IP literals are allowed. Public IPs and DNS names are refused
+//! unless the user opted in with `--allow-direct-internet`.
 use anyhow::{bail, Context, Result};
-use std::{net::SocketAddr, sync::OnceLock, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -12,6 +23,54 @@ use tokio::{
 };
 
 static PROXY: OnceLock<SocketAddr> = OnceLock::new();
+static ALLOW_DIRECT_INTERNET: AtomicBool = AtomicBool::new(false);
+
+/// Opt in to direct (non-Tor) dials to public IPs and DNS names. Process-wide.
+pub fn set_allow_direct_internet(allow: bool) {
+    ALLOW_DIRECT_INTERNET.store(allow, Ordering::Relaxed);
+}
+
+pub fn allow_direct_internet() -> bool {
+    ALLOW_DIRECT_INTERNET.load(Ordering::Relaxed)
+}
+
+/// Loopback, RFC1918, link-local, ULA (fc00::/7), fe80::/10 and CGNAT 100.64.0.0/10.
+pub fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_local_v4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_local_v4(v4),
+            None => is_local_v6(v6),
+        },
+    }
+}
+
+fn is_local_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (o[0] == 100 && (64..128).contains(&o[1]))
+}
+
+fn is_local_v6(ip: Ipv6Addr) -> bool {
+    let first = ip.segments()[0];
+    ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+}
+
+/// Policy for dialing without a proxy: IP literals on this machine or LAN are
+/// fine; anything that would reach the internet directly needs the opt-in.
+fn check_direct(host: &str) -> Result<()> {
+    let local = host.parse::<IpAddr>().is_ok_and(is_local_or_private_ip);
+    if local || allow_direct_internet() {
+        return Ok(());
+    }
+    bail!(
+        "refusing direct internet connection to {host}: it would expose your IP address. \
+         Use --tor-proxy IP:PORT (or AETHER_TOR_PROXY), or pass --allow-direct-internet \
+         (AETHER_ALLOW_DIRECT_INTERNET=1) to accept that"
+    )
+}
 
 /// Route all outbound TCP through this SOCKS5 proxy (no authentication).
 /// May be set once per process; a conflicting second value is an error.
@@ -42,16 +101,20 @@ pub fn is_onion(address: &str) -> bool {
     split_host_port(address).is_ok_and(|(host, _)| host.to_ascii_lowercase().ends_with(".onion"))
 }
 
-/// Validate a TCP route address when it is saved. `.onion` needs a proxy.
+/// Validate a TCP route address when it is saved. `.onion` needs a proxy;
+/// without a proxy the same direct-dial policy as [`connect`] applies.
 pub fn check_tcp_route(address: &str) -> Result<()> {
-    split_host_port(address)?;
-    if is_onion(address) && tor_proxy().is_none() {
+    let (host, _) = split_host_port(address)?;
+    if tor_proxy().is_some() {
+        return Ok(());
+    }
+    if is_onion(address) {
         bail!(
             ".onion routes need a SOCKS5 proxy: pass --tor-proxy IP:PORT or set AETHER_TOR_PROXY \
              (refusing to resolve .onion names through DNS)"
         );
     }
-    Ok(())
+    check_direct(host)
 }
 
 /// Minimum dial deadline through a proxy. Building a fresh Tor circuit to an
@@ -93,9 +156,12 @@ pub async fn connect(address: &str, deadline: Duration) -> Result<TcpStream> {
             None if is_onion(address) => {
                 bail!("refusing to dial .onion address without a SOCKS5 proxy (--tor-proxy)")
             }
-            None => Ok(TcpStream::connect(address)
-                .await
-                .with_context(|| format!("TCP dial failed: {address}"))?),
+            None => {
+                check_direct(host)?;
+                Ok(TcpStream::connect(address)
+                    .await
+                    .with_context(|| format!("TCP dial failed: {address}"))?)
+            }
         }
     };
     timeout(deadline, dial)
@@ -167,6 +233,70 @@ mod tests {
         assert!(tor_proxy().is_none());
         assert!(check_tcp_route("abcdefghijklmnop.onion:7878").is_err());
         assert!(check_tcp_route("127.0.0.1:7878").is_ok());
+    }
+
+    #[test]
+    fn ip_classifier_allows_only_local_private_and_cgnat() {
+        for ok in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "::1",
+            "fc00::1",
+            "fd12::1",
+            "fe80::1",
+            "febf::1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(is_local_or_private_ip(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.32.0.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "11.0.0.1",
+            "2001:4860:4860::8888",
+            "fec0::1",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_local_or_private_ip(bad.parse().unwrap()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn direct_policy_refuses_public_ips_and_names_without_opt_in() {
+        assert!(tor_proxy().is_none());
+        for bad in [
+            "8.8.8.8:80",
+            "example.com:443",
+            "localhost:80",
+            "[2001:db8::1]:80",
+        ] {
+            let e = check_tcp_route(bad).unwrap_err().to_string();
+            assert!(
+                e.contains("--tor-proxy") && e.contains("--allow-direct-internet"),
+                "{e}"
+            );
+        }
+        for ok in ["192.168.0.5:1", "[::1]:9", "[fe80::1]:9", "100.64.1.1:5"] {
+            assert!(check_tcp_route(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_refuses_public_ip_and_hostname_before_dialing() {
+        let d = Duration::from_millis(200);
+        for bad in ["8.8.8.8:80", "example.com:80"] {
+            let e = connect(bad, d).await.unwrap_err().to_string();
+            assert!(e.contains("--allow-direct-internet"), "{e}");
+        }
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ use aether_vault::{
 use anyhow::{bail, Context, Result};
 use futures_util::{stream, SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
@@ -189,6 +190,55 @@ impl Profile {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Sub-profile directory for persona `name`: `<dir>/personas/<32 hex>`,
+    /// a keyed hash of the name under this (default) identity's local key. The
+    /// name is stored nowhere; without the passphrase the directory name does
+    /// not reveal or confirm it.
+    pub fn persona_dir(&self, name: &str) -> Result<PathBuf> {
+        if name.is_empty() || name.len() > 128 {
+            bail!("persona name must be 1..=128 bytes");
+        }
+        let key = self.identity.local_database_key()?;
+        let mut h = Sha256::new();
+        h.update(b"AETHER_PERSONA_DIR_V1");
+        h.update(&key[..]);
+        h.update((name.len() as u32).to_be_bytes());
+        h.update(name.as_bytes());
+        Ok(self
+            .dir
+            .join("personas")
+            .join(hex::encode(&h.finalize()[..16])))
+    }
+
+    /// New independent identity (own keys, vault and database) under this
+    /// profile directory, sealed with `passphrase` via the normal `init`.
+    pub fn create_persona(&self, name: &str, passphrase: &str) -> Result<Profile> {
+        let path = self.persona_dir(name)?;
+        if let Some(parent) = path.parent() {
+            private_directory(parent)?;
+        }
+        Self::init(&path, passphrase)
+    }
+
+    /// Unlock an existing persona; it shares nothing with `self` but the
+    /// directory it lives in.
+    pub fn open_persona(&self, name: &str, passphrase: &str) -> Result<Profile> {
+        let path = self.persona_dir(name)?;
+        Self::load(&path, passphrase).with_context(|| "no such persona or wrong passphrase")
+    }
+
+    /// Number of persona sub-profiles on disk (names are not stored).
+    pub fn persona_count(&self) -> Result<usize> {
+        let dir = self.dir.join("personas");
+        if fs::symlink_metadata(&dir).is_err() {
+            return Ok(0);
+        }
+        Ok(fs::read_dir(dir)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join(VAULT_FILENAME).exists())
+            .count())
     }
     pub fn identity(&self) -> &Identity {
         &self.identity
@@ -415,6 +465,15 @@ pub fn wipe_profile(dir: &Path) -> Result<()> {
         let _ = aether_vault::keychain::delete_pepper(&account);
     }
     let mut shredded = shred_file(&vault);
+    // Persona sub-profiles hold their own vaults: shred those too.
+    if let Ok(entries) = fs::read_dir(dir.join("personas")) {
+        for entry in entries.flatten() {
+            let persona_vault = entry.path().join(VAULT_FILENAME);
+            if fs::symlink_metadata(&persona_vault).is_ok_and(|m| m.file_type().is_file()) {
+                shredded = shredded.and(shred_file(&persona_vault));
+            }
+        }
+    }
     let legacy = dir.join(LEGACY_IDENTITY_FILENAME);
     if fs::symlink_metadata(&legacy).is_ok_and(|m| m.file_type().is_file()) {
         shredded = shredded.and(shred_file(&legacy));
@@ -2840,6 +2899,55 @@ mod tests {
         assert!(alice
             .add_contact_with_safety_number(&acard, &seen_by_alice)
             .is_err());
+    }
+
+    #[test]
+    fn personas_are_independent_identities_in_one_directory() {
+        let d = tempdir().unwrap();
+        let pass = "device passphrase for personas";
+        let default = Profile::init(d.path(), pass).unwrap();
+        let bob_only = default.create_persona("bob-only", pass).unwrap();
+        let carol_only = default.create_persona("carol-only", pass).unwrap();
+        let ids = [
+            default.card().unwrap().id,
+            bob_only.card().unwrap().id,
+            carol_only.card().unwrap().id,
+        ];
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+        assert_eq!(default.persona_count().unwrap(), 2);
+        // Name is deterministic under the default key, stored nowhere on disk.
+        assert_eq!(bob_only.dir(), default.persona_dir("bob-only").unwrap());
+        assert!(!bob_only.dir().to_string_lossy().contains("bob-only"));
+        let reopened = default.open_persona("bob-only", pass).unwrap();
+        assert_eq!(reopened.card().unwrap().id, ids[1]);
+        assert!(default.open_persona("nobody", pass).is_err());
+        assert!(default.create_persona("bob-only", pass).is_err());
+        assert!(default.persona_dir("").is_err());
+        // No shared rows: a contact pinned by the default is unknown to personas.
+        let other = tempdir().unwrap();
+        let friend = Profile::init(other.path(), "friend passphrase 123456").unwrap();
+        default.add_contact(&friend.card().unwrap()).unwrap();
+        assert!(bob_only.contact(&friend.card().unwrap().id).is_err());
+        assert!(bob_only.pinned_contacts().unwrap().is_empty());
+        // Vaults are distinct sealed files (fresh salt/nonce even with one passphrase).
+        let v = |p: &Profile| std::fs::read(p.dir().join(VAULT_FILENAME)).unwrap();
+        assert!(v(&default) != v(&bob_only) && v(&bob_only) != v(&carol_only));
+    }
+
+    #[test]
+    fn wipe_also_shreds_persona_vaults() {
+        let d = tempdir().unwrap();
+        let keep = tempdir().unwrap();
+        let pass = "device passphrase for personas";
+        let default = Profile::init(d.path(), pass).unwrap();
+        let persona = default.create_persona("p", pass).unwrap();
+        // A hard link outlives remove_dir_all and shows what the inode holds.
+        let link = keep.path().join("vault-copy");
+        std::fs::hard_link(persona.dir().join(VAULT_FILENAME), &link).unwrap();
+        wipe_profile(d.path()).unwrap();
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&link).unwrap()).is_err()
+        );
     }
 
     #[test]

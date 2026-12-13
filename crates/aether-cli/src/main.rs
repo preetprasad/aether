@@ -42,8 +42,30 @@ struct Args {
     /// envelopes carry plaintext from/to/timestamp headers. Off by default.
     #[arg(long, global = true)]
     allow_legacy_v1: bool,
+    /// Act as the named persona of the profile in --dir (see `persona new`)
+    /// instead of its default identity. Same device passphrase; the name is
+    /// never stored on disk or put in a card.
+    #[arg(long, global = true, value_name = "NAME")]
+    persona: Option<String>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Subcommand)]
+enum PersonaCommand {
+    /// Create an extra, fully independent identity inside an existing profile
+    /// directory (own keys, prekeys and database in `<dir>/personas/<hash>`).
+    New {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    /// Count persona sub-profiles on disk. Names are not stored, so none are listed.
+    List {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -67,6 +89,11 @@ enum Command {
     MigrateStorage {
         #[arg(long)]
         dir: PathBuf,
+    },
+    /// Manage personas: separate identities sharing one profile directory.
+    Persona {
+        #[command(subcommand)]
+        action: PersonaCommand,
     },
     /// Display a shareable PUBLIC contact card, or write a JSON file.
     Card {
@@ -386,6 +413,53 @@ enum Command {
     },
 }
 
+impl Command {
+    /// The profile directory every command works on (`None` for `persona`).
+    fn dir_mut(&mut self) -> Option<&mut PathBuf> {
+        use Command::*;
+        match self {
+            Init { dir, .. }
+            | MigrateIdentity { dir }
+            | MigrateStorage { dir }
+            | Card { dir, .. }
+            | AddContact { dir, .. }
+            | SafetyNumber { dir, .. }
+            | Send { dir, .. }
+            | PrekeyExport { dir, .. }
+            | PrekeyStatus { dir }
+            | PrekeyImport { dir, .. }
+            | PrekeyFetch { dir, .. }
+            | SendRatchet { dir, .. }
+            | FlushRatchet { dir, .. }
+            | InboxRatchet { dir }
+            | StatusRatchet { dir, .. }
+            | Doctor { dir, .. }
+            | Snapshot { dir }
+            | SetPeer { dir, .. }
+            | AddRoute { dir, .. }
+            | RemoveRoute { dir, .. }
+            | BenchPeer { dir, .. }
+            | BenchQueue { dir, .. }
+            | BenchDelivery { dir, .. }
+            | Routes { dir, .. }
+            | Peer { dir, .. }
+            | Flush { dir, .. }
+            | Run { dir, .. }
+            | Purge { dir, .. }
+            | Wipe { dir, .. }
+            | Listen { dir, .. }
+            | ListenUdp { dir, .. }
+            | Inbox { dir }
+            | Status { dir } => Some(dir),
+            Persona { .. } => None,
+        }
+    }
+}
+
+/// Passphrase already read to resolve --persona, so there is one prompt.
+// ponytail: process-lifetime static, not zeroized on exit; thread it through if that matters.
+static CACHED_PASSPHRASE: std::sync::OnceLock<Zeroizing<String>> = std::sync::OnceLock::new();
+
 /// Avoid leaking a private key-unlock passphrase through argv or shell history.
 fn ask_passphrase(path: Option<&Path>, new_identity: bool) -> Result<Zeroizing<String>> {
     if let Some(path) = path {
@@ -413,6 +487,11 @@ fn ask_passphrase(path: Option<&Path>, new_identity: bool) -> Result<Zeroizing<S
             text.pop();
         }
         return Ok(text);
+    }
+    if !new_identity {
+        if let Some(pass) = CACHED_PASSPHRASE.get() {
+            return Ok(pass.clone());
+        }
     }
     let pass = Zeroizing::new(rpassword::prompt_password(if new_identity {
         "Create device passphrase: "
@@ -494,7 +573,8 @@ async fn main() -> Result<()> {
         tor_proxy,
         allow_direct_internet,
         allow_legacy_v1,
-        command,
+        persona,
+        mut command,
     } = Args::parse();
     aether_transport::proxy::set_allow_direct_internet(
         allow_direct_internet
@@ -515,7 +595,35 @@ async fn main() -> Result<()> {
         aether_transport::forbid_legacy_udp();
     }
     let password_file = passphrase_file.as_deref();
+    if let Some(name) = persona {
+        if matches!(
+            command,
+            Command::Init { .. } | Command::MigrateIdentity { .. } | Command::MigrateStorage { .. }
+        ) {
+            bail!("--persona cannot be used with init/migrate; use `persona new`");
+        }
+        let Some(dir) = command.dir_mut() else {
+            bail!("--persona cannot be combined with the persona command");
+        };
+        let pass = ask_passphrase(password_file, false)?;
+        *dir = Profile::load(dir, pass.as_str())?.persona_dir(&name)?;
+        let _ = CACHED_PASSPHRASE.set(pass);
+    }
     match command {
+        Command::Persona { action } => match action {
+            PersonaCommand::New { dir, name } => {
+                let pass = ask_passphrase(password_file, false)?;
+                let persona =
+                    Profile::load(&dir, pass.as_str())?.create_persona(&name, pass.as_str())?;
+                println!("Created persona identity {}", persona.card()?.id);
+                println!("Use it with --persona <name>; the name is stored nowhere on disk.");
+            }
+            PersonaCommand::List { dir } => {
+                let pass = ask_passphrase(password_file, false)?;
+                let n = Profile::load(&dir, pass.as_str())?.persona_count()?;
+                println!("{n} persona sub-profile(s) on disk (names are not stored).");
+            }
+        },
         Command::Init { dir, keychain } => {
             let pass = ask_passphrase(password_file, true)?;
             let profile = if keychain {

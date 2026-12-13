@@ -62,6 +62,43 @@ the network level. `examples/pairwise-identities.sh` demonstrates two Alice prof
 v2 messages to Bob and Carol, differing fingerprints, and that neither contact's profile
 contains the other Alice fingerprint.
 
+### 2b. Personas: several identities in ONE profile directory
+
+```
+aether-cli init --dir D                              # default persona, unchanged
+aether-cli persona new --dir D --name bob-only       # extra independent identity
+aether-cli --persona bob-only card --dir D           # any command, any persona
+aether-cli --persona bob-only run --dir D --bind 127.0.0.1:7801
+aether-cli persona list --dir D                      # count only; names are not stored
+```
+
+- **Design.** A persona is a normal profile (`Profile::init`/`load`: own Ed25519/X25519
+  keys, own prekeys and ratchet sessions, own SQLCipher database, own sealed vault) living in
+  `D/personas/<32 hex>/`. The global `--persona NAME` flag only rewrites `--dir` to that
+  sub-profile before the command runs, so every command works unchanged. No key material or
+  database row is shared with the default or with another persona; each vault has its own
+  random salt and nonce even though the same device passphrase is used.
+- **Name.** The directory name is `SHA-256("AETHER_PERSONA_DIR_V1" || default identity's local
+  key || name)[..16]`. The name is not written anywhere, not in the card, not in any
+  database, and the directory name does not confirm a guess without the passphrase. There is
+  no index: you must remember names. A wrong or unknown name fails with "no such persona".
+- **Requirements.** `D` must already hold a default identity (the persona key is derived from
+  it, so `--persona` and `persona new` unlock the default vault first; the passphrase is read
+  once). Personas always use passphrase-only vaults (no Keychain pepper). `init` and
+  `migrate-*` refuse `--persona`.
+- **Wipe.** `wipe --dir D` overwrites every persona vault as well as the default one before
+  deleting the tree. `--persona NAME wipe` removes only that persona.
+- **What the disk still reveals** to someone who seizes the device (even without the
+  passphrase): that this is an Aether profile, and the number of personas, which equals
+  the number of subdirectories of `personas/`, plus file sizes and timestamps. This is not a
+  hidden or deniable profile and does not try to be; with the passphrase, all personas and
+  their contacts are readable, so one compelled passphrase exposes all of them. If personas
+  must be separable under coercion, keep them in separate `--dir`s with different passphrases.
+- **Network layer.** Same as separate profiles: give each persona its own listen port and,
+  with Tor, its own onion address; a shared IP, port or onion links personas to each other.
+- `examples/personas.sh` runs two personas (bob-only, carol-only) from one directory against
+  two contacts and asserts neither contact's profile contains any other Alice fingerprint.
+
 ## 3. Contact cards inside encrypted storage
 
 Pinned cards used to be `contacts/<fingerprint>.json` plaintext files (a readable contact
@@ -133,6 +170,8 @@ prompts.
 - Safety numbers only help if the comparison channel is trusted and independent of the
   card channel; 60 digits still need to be compared in full, not "the first few".
 - Separate profiles do not hide the network layer: same IP/port/onion links them.
+- Personas in one directory are visible as a count on disk and fall together under one
+  compelled passphrase (see 2b).
 - Retention removes local copies only; the other party keeps theirs.
 
 ## Verification

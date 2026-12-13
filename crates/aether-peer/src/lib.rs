@@ -853,6 +853,10 @@ pub async fn fetch_prekey_direct(
 }
 
 /// Transmit exactly one stored Olm packet through authenticated direct TCP.
+/// Every call (so every retry of the same queued packet) opens a fresh Noise IK
+/// session with new ephemeral keys, so the wire bytes of two attempts share
+/// nothing even though the stored packet is identical
+/// (see `tests/retry_wire.rs`).
 /// Only v2 works here. There is deliberately no v1/UDP fallback.
 /// Returns a *verified* v2 receipt; the caller commits delivery locally.
 pub async fn send_ratchet_direct(

@@ -133,6 +133,14 @@ acceptance window, so after 400 days a replay would be stored again. v2 was not 
 a test shows Olm rejects a replayed prekey message and a later message after the inbox row
 is purged.
 
+## Retries are not linkable by bytes
+
+A queued v2 packet is stored once and re-sent unchanged, but each delivery attempt opens a
+fresh Noise IK session (new ephemeral keys), so two attempts share no wire bytes (test:
+`crates/aether-peer/tests/retry_wire.rs`). Limits: the retry timing, the sender IP and the
+approximate size bucket are still visible to an observer, and the receiver sees the same
+message id, so retries are linkable by the recipient.
+
 ## Residual risks
 
 - Tor is third-party volunteer infrastructure. Exit/guard compromise and

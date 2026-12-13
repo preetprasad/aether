@@ -123,6 +123,16 @@ message ids; the desktop timeline passes the value through and the UI only
 uses it to sort contacts by recent activity (minute granularity is fine).
 Old packets with exact timestamps still verify.
 
+## Replay of purged messages (v1 and v2)
+
+A v1 message id used to be forgotten on purge, so replaying the identical envelope stored
+it again. Purge now writes a tombstone per purged received id: SHA-256 over a key derived
+from the device key plus the id (the raw id is not stored), kept 400 days, then removed at
+the next purge. The receive path checks tombstones first. The protocol has no envelope
+acceptance window, so after 400 days a replay would be stored again. v2 was not affected:
+a test shows Olm rejects a replayed prekey message and a later message after the inbox row
+is purged.
+
 ## Residual risks
 
 - Tor is third-party volunteer infrastructure. Exit/guard compromise and

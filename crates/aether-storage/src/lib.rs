@@ -5,6 +5,7 @@ use aether_core::{ContactCard, Envelope, Identity};
 use anyhow::{bail, Context, Result};
 pub use cipher::migrate_storage;
 use rusqlite::{params, Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
 use std::{
     net::SocketAddr,
     path::Path,
@@ -13,7 +14,14 @@ use std::{
 
 pub struct LocalStore {
     db: Connection,
+    /// Per-profile secret for purge tombstones (derived from the device key).
+    tombstone_key: zeroize::Zeroizing<[u8; 32]>,
 }
+
+/// A purged message id stays rejected this long. The protocol has no envelope
+/// acceptance window, so this is a bound, not a proof: a replay after expiry
+/// would be stored again.
+const TOMBSTONE_TTL_MS: u64 = 400 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
@@ -103,6 +111,10 @@ impl LocalStore {
              );
              CREATE INDEX IF NOT EXISTS peer_route_order
                 ON peer_routes(peer_id, priority, name);
+             CREATE TABLE IF NOT EXISTS purged_ids (
+                 tag BLOB PRIMARY KEY,
+                 expires_at_ms INTEGER NOT NULL
+             );
              CREATE INDEX IF NOT EXISTS outgoing_queue
                ON envelopes(direction, status, peer_id, sent_at_ms);",
         )?;
@@ -145,7 +157,12 @@ impl LocalStore {
              CREATE INDEX IF NOT EXISTS due_outgoing
               ON envelopes(direction, status, next_attempt_ms, sent_at_ms);",
         )?;
-        Ok(Self { db })
+        // Domain-separated from the SQLCipher key so the tag key is not the DB key.
+        let mut h = Sha256::new();
+        h.update(b"AETHER_PURGE_TOMBSTONE_V1");
+        h.update(&identity.local_database_key()?[..]);
+        let tombstone_key = zeroize::Zeroizing::new(<[u8; 32]>::from(h.finalize()));
+        Ok(Self { db, tombstone_key })
     }
 
     /// Pin a verified contact card inside the encrypted database. Re-pinning an
@@ -247,6 +264,9 @@ impl LocalStore {
     /// Called only AFTER decrypting and authenticating using a pinned contact.
     /// Duplicate deliveries are acknowledged without storing a second copy.
     pub fn accept_incoming(&self, envelope: &Envelope) -> Result<bool> {
+        if self.is_tombstoned(&envelope.message_id)? {
+            return Ok(false); // purged earlier: a replay, not a new message
+        }
         let serialized = serde_json::to_string(envelope)?;
         let inserted = self.db.execute(
             "INSERT OR IGNORE INTO envelopes(message_id,direction,peer_id,envelope_json,status,sent_at_ms,stored_at_ms)
@@ -574,6 +594,30 @@ impl LocalStore {
             "UPDATE envelopes SET stored_at_ms=?1 WHERE stored_at_ms=0",
             params![i64::try_from(current_time_ms()?)?],
         )?;
+        // Keep a keyed-hash tombstone per purged received id so replays stay rejected.
+        let now = current_time_ms()?;
+        let ids = {
+            let mut stmt = tx.prepare(
+                "SELECT message_id FROM envelopes WHERE stored_at_ms<?1 AND direction='in'",
+            )?;
+            let rows = stmt.query_map(params![i64::try_from(cutoff_ms)?], |r| {
+                r.get::<_, String>(0)
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in ids {
+            tx.execute(
+                "INSERT OR REPLACE INTO purged_ids(tag,expires_at_ms) VALUES (?1,?2)",
+                params![
+                    self.tombstone_tag(&id),
+                    i64::try_from(now + TOMBSTONE_TTL_MS)?
+                ],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM purged_ids WHERE expires_at_ms<?1",
+            params![i64::try_from(now)?],
+        )?;
         let deleted = tx.execute(
             "DELETE FROM envelopes WHERE stored_at_ms<?1
                AND (direction='in' OR (direction='out' AND status='delivered'))",
@@ -581,6 +625,28 @@ impl LocalStore {
         )?;
         tx.commit()?;
         Ok(deleted as u64)
+    }
+
+    fn tombstone_tag(&self, message_id: &str) -> Vec<u8> {
+        let mut h = Sha256::new();
+        h.update(&self.tombstone_key[..]);
+        h.update(message_id.as_bytes());
+        h.finalize().to_vec()
+    }
+
+    fn is_tombstoned(&self, message_id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT 1 FROM purged_ids WHERE tag=?1 AND expires_at_ms>=?2",
+                params![
+                    self.tombstone_tag(message_id),
+                    i64::try_from(current_time_ms()?)?
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     pub fn counts(&self) -> Result<Counts> {
@@ -697,6 +763,31 @@ mod tests {
         let cutoff = current_time_ms().unwrap();
         assert_eq!(store.purge_older_than(cutoff).unwrap(), 0);
         assert_eq!(store.counts().unwrap().received, 1);
+    }
+
+    #[test]
+    fn replay_after_purge_is_not_stored_again() {
+        let temp = tempdir().unwrap();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let store = LocalStore::open(temp.path(), &bob).unwrap();
+        let e = encrypt_message(&alice, &bob.contact_card().unwrap(), "hello").unwrap();
+        assert!(store.accept_incoming(&e).unwrap());
+        let future = current_time_ms().unwrap() + 60_000;
+        assert_eq!(store.purge_older_than(future).unwrap(), 1);
+        assert!(store.inbox().unwrap().is_empty());
+        assert!(!store.accept_incoming(&e).unwrap());
+        assert!(store.inbox().unwrap().is_empty());
+        // Raw id is not stored in the tombstone table.
+        let raw: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM purged_ids WHERE CAST(tag AS TEXT)=?1",
+                params![e.message_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw, 0);
     }
 
     #[test]

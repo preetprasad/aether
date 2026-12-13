@@ -1790,6 +1790,42 @@ mod tests {
         Ok(())
     }
 
+    /// After a purge forgets the message id, a replayed packet must not be
+    /// stored again (Olm rejects the already-consumed message key / one-time key).
+    #[test]
+    fn replay_after_purge_is_rejected() -> Result<()> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let (da, db) = (tempdir()?, tempdir()?);
+        let mut a = RatchetStore::open(da.path(), &alice)?;
+        let mut b = RatchetStore::open(db.path(), &bob)?;
+        a.init_account(&alice)?;
+        b.init_account(&bob)?;
+        let alice_bundle = a.create_prekey_bundle(&alice, 100)?;
+        let bob_bundle = b.create_prekey_bundle(&bob, 100)?;
+        let (alice_card, bob_card) = (alice.contact_card()?, bob.contact_card()?);
+        let msg = a.queue_outgoing(&alice, &bob_card, &bob_bundle, "one", 200)?;
+        b.accept_incoming(&bob, &alice_card, &alice_bundle, &msg, 200)?;
+        let far_future = (wall_clock_ms()? + 60_000) as u64;
+        assert_eq!(b.purge_older_than(far_future)?, 1);
+        assert_eq!(b.inbox_count()?, 0);
+        assert!(b
+            .accept_incoming(&bob, &alice_card, &alice_bundle, &msg, 300)
+            .is_err());
+        assert_eq!(b.inbox_count()?, 0);
+        // Same for a later (non-prekey) message in the established session.
+        let reply = b.queue_outgoing(&bob, &alice_card, &alice_bundle, "r", 400)?;
+        a.accept_incoming(&alice, &bob_card, &bob_bundle, &reply, 400)?;
+        let next = a.queue_outgoing(&alice, &bob_card, &bob_bundle, "two", 500)?;
+        b.accept_incoming(&bob, &alice_card, &alice_bundle, &next, 500)?;
+        assert_eq!(b.purge_older_than(far_future)?, 1);
+        assert!(b
+            .accept_incoming(&bob, &alice_card, &alice_bundle, &next, 600)
+            .is_err());
+        assert_eq!(b.inbox_count()?, 0);
+        Ok(())
+    }
+
     #[test]
     fn ciphertext_metadata_substitution_fails() -> Result<()> {
         let alice = Identity::generate();

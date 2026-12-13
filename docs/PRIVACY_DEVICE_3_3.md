@@ -70,8 +70,9 @@ first purge, never deleted early). `PRAGMA secure_delete=ON` is set on every SQL
 connection so freed pages are zeroed. `run --retention-secs N` (opt-in, off by default)
 runs the same purge periodically (every min(max(N,5),300) s).
 
-Limits: the peer's copy is not touched; a purged v1 envelope's id is forgotten, so a
-replayed old v1 ciphertext could be stored again (v2 replays fail in the ratchet).
+Limits: the peer's copy is not touched. Purging a received v1 envelope leaves a tombstone
+(SHA-256 of a per-profile secret and the id, not the raw id) so a replayed copy is not stored
+again; tombstones expire after 400 days (bounded, not forever). v2 replays fail in the ratchet.
 
 ## 5. Panic wipe (crypto-shredding)
 

@@ -74,6 +74,11 @@ enum Command {
         dir: PathBuf,
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Sign a v3 onion address (`<56 chars>.onion:PORT`) into the card so
+        /// contacts can reach you over Tor. Repeatable (max 4). Use ONE onion
+        /// per identity: sharing it across identities lets contacts link them.
+        #[arg(long, value_name = "HOST.onion:PORT")]
+        onion: Vec<String>,
     },
     /// Import contact only after verifying its fingerprint through a separate trusted channel.
     AddContact {
@@ -600,8 +605,10 @@ async fn main() -> Result<()> {
                 benchmark_one_ratchet_delivery(&profile, &pinned, peer.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&timings)?);
         }
-        Command::Card { dir, output } => {
-            let card = load_profile(&dir, password_file)?.card()?;
+        Command::Card { dir, output, onion } => {
+            let card = load_profile(&dir, password_file)?
+                .identity()
+                .contact_card_with_hints(&onion)?;
             let json = serde_json::to_string_pretty(&card)?;
             if let Some(path) = output {
                 use std::{fs::OpenOptions, io::Write};
@@ -630,6 +637,19 @@ async fn main() -> Result<()> {
                 _ => bail!("provide exactly one of --expect-fingerprint or --expect-safety-number"),
             }
             println!("Verified and pinned contact {}", card.id);
+            for hint in &card.hints {
+                if tor_proxy.is_none() {
+                    println!("Ignored signed onion hint {hint}: no --tor-proxy was given.");
+                    continue;
+                }
+                aether_transport::proxy::check_tcp_route(hint)?;
+                profile
+                    .store()?
+                    .upsert_route(&card.id, "onion-hint", "tcp", hint, 50)?;
+                RatchetStore::open(&dir, profile.identity())?
+                    .wake_peer(&card.id, aether_peer::unix_time_ms()?)?;
+                println!("Stored signed onion hint as tcp route onion-hint: {hint}");
+            }
         }
         Command::SafetyNumber { dir, to, file } => {
             let profile = load_profile(&dir, password_file)?;

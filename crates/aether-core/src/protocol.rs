@@ -4,6 +4,10 @@ use tokio_util::codec::LengthDelimitedCodec;
 use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u8 = 1;
+/// Contact-card format that also signs reachability hints (`.onion` addresses).
+/// Cards without hints stay version 1 and are byte-for-byte unchanged.
+pub const CONTACT_CARD_V2: u8 = 2;
+pub const MAX_CARD_HINTS: usize = 4;
 pub const MAX_FRAME_BYTES: usize = 65_536;
 pub const MAX_PLAINTEXT_BYTES: usize = 2_048;
 pub const MAX_CIPHERTEXT_BYTES: usize = MAX_PLAINTEXT_BYTES + 16;
@@ -16,6 +20,10 @@ pub struct ContactCard {
     pub signing_public: String,
     pub encryption_public: String,
     pub signature: String,
+    /// Optional signed reachability hints, e.g. `<56 chars>.onion:7878`.
+    /// Empty (and omitted from JSON) for version-1 cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
 }
 
 /// Only ciphertext and visible routing metadata are transmitted or persisted.

@@ -1,6 +1,6 @@
 use crate::protocol::{
     decode_array, header_bytes, lan_beacon_bytes, receipt_bytes, DeliveryReceipt, Envelope,
-    LanBeacon, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION,
+    LanBeacon, CONTACT_CARD_V2, MAX_CARD_HINTS, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use chacha20poly1305::{
@@ -87,15 +87,32 @@ impl Identity {
     }
 
     pub fn contact_card(&self) -> Result<ContactCard> {
+        self.contact_card_with_hints(&[])
+    }
+
+    /// Like `contact_card`, but also signs reachability hints (v3 `.onion`
+    /// `host:port` only). No hints gives the unchanged version-1 card.
+    pub fn contact_card_with_hints(&self, hints: &[String]) -> Result<ContactCard> {
+        if hints.len() > MAX_CARD_HINTS {
+            bail!("at most {MAX_CARD_HINTS} hints per card");
+        }
+        for hint in hints {
+            validate_onion_hint(hint)?;
+        }
         let signing = self.signing_key()?;
         let signing_public = signing.verifying_key().to_bytes();
         let encryption_public = X25519PublicKey::from(&self.encryption_key()?).to_bytes();
         let mut card = ContactCard {
-            version: PROTOCOL_VERSION,
+            version: if hints.is_empty() {
+                PROTOCOL_VERSION
+            } else {
+                CONTACT_CARD_V2
+            },
             id: hex::encode(Sha256::digest(signing_public)),
             signing_public: hex::encode(signing_public),
             encryption_public: hex::encode(encryption_public),
             signature: String::new(),
+            hints: hints.to_vec(),
         };
         card.signature = hex::encode(signing.sign(&card_binding_bytes(&card)?).to_bytes());
         Ok(card)
@@ -105,18 +122,65 @@ impl Identity {
 fn card_binding_bytes(card: &ContactCard) -> Result<Vec<u8>> {
     let signing_public: [u8; 32] = decode_array(&card.signing_public)?;
     let encryption_public: [u8; 32] = decode_array(&card.encryption_public)?;
-    let mut bytes = b"AETHER_CONTACT_V1".to_vec();
+    // Distinct domains: a v2 signature can never pass as v1 (hint stripping)
+    // and a v1 card cannot gain hints.
+    let mut bytes = if card.version == CONTACT_CARD_V2 {
+        b"AETHER_CONTACT_V2".to_vec()
+    } else {
+        b"AETHER_CONTACT_V1".to_vec()
+    };
     bytes.extend_from_slice(&signing_public);
     bytes.extend_from_slice(&encryption_public);
+    if card.version == CONTACT_CARD_V2 {
+        bytes.push(u8::try_from(card.hints.len())?);
+        for hint in &card.hints {
+            bytes.extend_from_slice(&u16::try_from(hint.len())?.to_be_bytes());
+            bytes.extend_from_slice(hint.as_bytes());
+        }
+    }
     Ok(bytes)
+}
+
+/// Accept only `<56 base32 chars>.onion:<port>` whose decoded address ends in
+/// the v3 version byte 0x03. (The 2-byte checksum is not recomputed: Tor does.)
+pub fn validate_onion_hint(hint: &str) -> Result<()> {
+    let bad = || anyhow::anyhow!("hint must be <56-char v3 onion>.onion:<port>");
+    let (host, port) = hint.rsplit_once(':').ok_or_else(bad)?;
+    let label = host.strip_suffix(".onion").ok_or_else(bad)?;
+    if label.len() != 56
+        || !label
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+    {
+        return Err(bad());
+    }
+    if port.is_empty()
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.starts_with('0')
+        || port.parse::<u16>().is_err()
+    {
+        return Err(bad());
+    }
+    // Last base32 char holds the low 5 bits of the final byte, the one before
+    // it the top 3 bits: 0x03 = 000 00011.
+    let val = |b: u8| if b >= b'a' { b - b'a' } else { b - b'2' + 26 };
+    let bytes = label.as_bytes();
+    if val(bytes[55]) | ((val(bytes[54]) & 7) << 5) != 3 {
+        bail!("not a v3 onion address (version byte)");
+    }
+    Ok(())
 }
 
 impl ContactCard {
     /// Checks integrity and the signing-to-encryption-key binding, but NOT
     /// whether this card actually belongs to the person you intend to talk to.
     pub fn verify(&self) -> Result<()> {
-        if self.version != PROTOCOL_VERSION {
-            bail!("unsupported contact version");
+        match self.version {
+            PROTOCOL_VERSION if self.hints.is_empty() => {}
+            CONTACT_CARD_V2 if !self.hints.is_empty() && self.hints.len() <= MAX_CARD_HINTS => {
+                self.hints.iter().try_for_each(|h| validate_onion_hint(h))?;
+            }
+            _ => bail!("unsupported contact version"),
         }
         let signing_bytes: [u8; 32] = decode_array(&self.signing_public)?;
         let expected_id = hex::encode(Sha256::digest(signing_bytes));
@@ -637,6 +701,64 @@ pub fn verify_olm_prekey(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn onion(first: char) -> String {
+        format!("{first}{}d.onion:7878", "a".repeat(54))
+    }
+
+    #[test]
+    fn card_without_hints_is_unchanged_v1() {
+        let card = Identity::generate().contact_card().unwrap();
+        assert_eq!(card.version, 1);
+        let json = serde_json::to_string(&card).unwrap();
+        assert!(!json.contains("hints"));
+        let back: ContactCard = serde_json::from_str(&json).unwrap();
+        back.verify().unwrap();
+    }
+
+    #[test]
+    fn signed_onion_hint_cannot_be_swapped_stripped_or_added() {
+        let id = Identity::generate();
+        let card = id.contact_card_with_hints(&[onion('a')]).unwrap();
+        assert_eq!(card.version, 2);
+        card.verify().unwrap();
+        let back: ContactCard =
+            serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
+        back.verify().unwrap();
+        let mut swapped = card.clone();
+        swapped.hints = vec![onion('b')];
+        assert!(swapped.verify().is_err());
+        let mut stripped = card.clone();
+        stripped.hints.clear();
+        assert!(stripped.verify().is_err());
+        stripped.version = 1;
+        assert!(stripped.verify().is_err());
+        let mut added = id.contact_card().unwrap();
+        added.hints = vec![onion('a')];
+        assert!(added.verify().is_err());
+        added.version = 2;
+        assert!(added.verify().is_err());
+    }
+
+    #[test]
+    fn onion_hint_validation() {
+        assert!(validate_onion_hint(&onion('a')).is_ok());
+        for bad in [
+            "example.com:80".to_string(),
+            "abc.onion:80".to_string(),
+            format!("{}.onion", "a".repeat(55) + "d"),
+            format!("{}.onion:0", "a".repeat(55) + "d"),
+            format!("{}.onion:65536", "a".repeat(55) + "d"),
+            format!("{}.onion:80", "a".repeat(56)),
+            format!("{}.onion:80", "A".repeat(55) + "d"),
+            format!("{}.onion:80", "1".repeat(55) + "d"),
+        ] {
+            assert!(validate_onion_hint(&bad).is_err(), "{bad}");
+        }
+        assert!(Identity::generate()
+            .contact_card_with_hints(&["evil.com:1".into()])
+            .is_err());
+    }
 
     #[test]
     fn signed_lan_beacon_requires_existing_identity_and_fresh_fields() {

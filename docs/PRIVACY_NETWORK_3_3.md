@@ -173,6 +173,32 @@ used by `send-ratchet --to`, the `run` retry loop, prekey bootstrap and cover tr
 through `proxy::connect`, so they go via the SOCKS5 proxy and the name is never resolved
 locally. UDP routes remain numeric.
 
+## Onion address inside the signed contact card
+
+`card --onion <56chars>.onion:PORT` (repeatable, max 4) signs reachability hints into the card.
+
+- **Format.** Cards without hints are unchanged: version 1, no `hints` field in the JSON,
+  signature domain `AETHER_CONTACT_V1`. Cards with hints are version 2 and are signed under
+  the separate domain `AETHER_CONTACT_V2`, which also covers the hint count and each hint
+  (length-prefixed). A hint swapped after signing, a hint stripped (with or without
+  lowering the version) and a hint added to a v1 card all fail `ContactCard::verify`.
+  Old clients refuse v2 cards ("unsupported contact version"): only create one when you
+  want it; a hint-free card is accepted by every version.
+- **Validation.** Only `<56 base32 chars>.onion:<port>` with the v3 version byte (0x03) is
+  accepted, on both creation and verification. The 2-byte checksum is not recomputed here.
+- **Import.** `add-contact` still needs `--expect-fingerprint`/`--expect-safety-number`.
+  After pinning, a verified hint is stored as the tcp route `onion-hint` (priority 50)
+  only if `--tor-proxy`/`AETHER_TOR_PROXY` is set. Otherwise nothing is stored and it prints
+  that the hint was ignored (no failure; re-run `add-contact` with the proxy later, re-pinning
+  the identical card is a no-op).
+- **One onion per identity.** The onion address is a stable identifier. Putting the same
+  onion in the cards of two pairwise identities lets those contacts link them by comparing
+  addresses. Run a separate onion service per identity. The CLI does not track onions you
+  already issued and so does not warn about reuse.
+- A signed hint proves the card owner chose the address, not that it is reachable or
+  not run by someone else. A later card with a different hint for the same identity is
+  refused as a different card ("different keys"); remove the contact to re-pin.
+
 ## Residual risks
 
 - Tor is third-party volunteer infrastructure. Exit/guard compromise and

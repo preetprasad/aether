@@ -6,7 +6,7 @@
 //! the same digits. It proves nothing by itself; the comparison channel must
 //! be independent of the one that delivered the contact card.
 use anyhow::{bail, Result};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 
 const DOMAIN: &[u8] = b"AETHER_SAFETY_NUMBER_V1";
 const ITERATIONS: u32 = 5200;
@@ -81,6 +81,37 @@ pub fn safety_number_matches(a: &str, b: &str, expected: &str) -> Result<bool> {
     Ok(safety_number(a, b)?.replace(' ', "") == expected)
 }
 
+const PAIRING_DOMAIN: &[u8] = b"AETHER_PAIRING_CODE_V1";
+
+/// Short in-person check: 12 digits (about 39.9 bits) as `NNNN NNNN NNNN`,
+/// the SHA-256 of the full safety number reduced mod 10^12. Symmetric like the
+/// safety number. An attacker who can substitute BOTH cards live needs about
+/// 2^20 candidate identities (birthday) to make the two sides show the same
+/// code; each costs a few ms of safety-number stretching. Use the 60-digit
+/// safety number whenever the channel is not face to face.
+pub fn pairing_code(a: &str, b: &str) -> Result<String> {
+    let digits = safety_number(a, b)?.replace(' ', "");
+    let mut h = Sha256::new();
+    h.update(PAIRING_DOMAIN);
+    h.update(digits.as_bytes());
+    let n = u64::from_be_bytes(h.finalize()[..8].try_into()?) % 1_000_000_000_000;
+    let d = format!("{n:012}");
+    Ok(format!("{} {} {}", &d[..4], &d[4..8], &d[8..]))
+}
+
+/// True only when `expected` (spaces/dashes ignored, exactly 12 digits) equals
+/// the computed pairing code.
+pub fn pairing_code_matches(a: &str, b: &str, expected: &str) -> Result<bool> {
+    let digits: String = expected
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if digits.len() != 12 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("pairing code must contain exactly 12 digits (spaces ignored)");
+    }
+    Ok(pairing_code(a, b)?.replace(' ', "") == digits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +147,21 @@ mod tests {
         assert!(safety_number_matches(&a, &b, "123").is_err());
         assert!(safety_number(&a, &a).is_err());
         assert!(safety_number(&a, "zz").is_err());
+    }
+
+    #[test]
+    fn pairing_code_is_short_symmetric_and_checked() {
+        let (a, b, c) = (id(), id(), id());
+        let code = pairing_code(&a, &b).unwrap();
+        assert_eq!(code, pairing_code(&b, &a).unwrap());
+        assert_eq!(code.len(), 14);
+        assert!(code.split(' ').all(|g| g.len() == 4));
+        assert_ne!(code, pairing_code(&a, &c).unwrap());
+        assert!(pairing_code_matches(&a, &b, &code).unwrap());
+        assert!(pairing_code_matches(&b, &a, &code.replace(' ', "-")).unwrap());
+        let wrong = if code.starts_with('0') { "1" } else { "0" }.to_string() + &code[1..];
+        assert!(!pairing_code_matches(&a, &b, &wrong).unwrap());
+        assert!(pairing_code_matches(&a, &b, "1234").is_err());
+        assert!(pairing_code(&a, &a).is_err());
     }
 }

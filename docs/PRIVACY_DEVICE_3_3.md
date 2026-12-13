@@ -23,6 +23,26 @@ Workflow: exchange cards over any channel, run `safety-number --file` on both de
 read the digits to each other over a DIFFERENT, trusted channel (in person, a call you
 recognise), then `add-contact --expect-safety-number`.
 
+### 1b. In-person pairing: terminal QR and a short pairing code
+
+- `aether-cli card --dir D --qr` prints the (compact JSON) public card as a terminal QR code
+  after the usual JSON. Rendering uses the `qrcode` crate (pure Rust, no network,
+  default features off so no image decoder is pulled in). Nothing secret is in it; saving the
+  scanned text to a file and running `add-contact --file` reads it back. A QR carries the card
+  only: it proves nothing about whose card it is.
+- `aether-cli safety-number --dir D --file card.json --short` (or `--to <fp>`) prints a
+  12-digit pairing code `NNNN NNNN NNNN` for both parties, and
+  `add-contact --expect-pairing-code "NNNN NNNN NNNN"` pins only on a match (exactly one of
+  `--expect-fingerprint`, `--expect-safety-number`, `--expect-pairing-code`).
+- Derivation: SHA-256(`AETHER_PAIRING_CODE_V1` || the 60 safety-number digits), first 8 bytes
+  mod 10^12. It is symmetric.
+- Security level, honestly: 12 digits is about 39.9 bits. A passive observer learns
+  nothing useful, but an attacker who can swap BOTH cards in real time only needs the two codes
+  to collide: roughly 2^20 candidate identities (birthday bound, not 2^40), each costing a few
+  ms of safety-number stretching, i.e. minutes to hours of CPU, not infeasible. Use the code
+  only face to face, where such an attacker is hard to be. For any remote channel, or against
+  a capable adversary, compare the full 60-digit safety number, which stays the strong check.
+
 ## 2. Unlinkable per-contact identities
 
 No engine change: every profile directory is an independent identity (own keys, own
@@ -108,6 +128,8 @@ prompts.
 - Malware or a hostile process on an unlocked device sees everything the app sees.
 - Coercion: a passphrase can be compelled; `wipe` must be run before, not after.
 - SSD/APFS/backup remanence (see 3 and 5); purge and wipe cannot reach copies elsewhere.
+- The 12-digit pairing code is a convenience check (about 40 bits, ~2^20 work for a live
+  double-substitution attacker); the 60-digit safety number is the strong one.
 - Safety numbers only help if the comparison channel is trusted and independent of the
   card channel; 60 digits still need to be compared in full, not "the first few".
 - Separate profiles do not hide the network layer: same IP/port/onion links them.

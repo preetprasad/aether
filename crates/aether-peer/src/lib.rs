@@ -305,6 +305,31 @@ impl Profile {
         self.add_contact(card)
     }
 
+    /// Pairing code (12 digits) for this device and `card`; see
+    /// `aether_core::safety::pairing_code` for its (weaker) security level.
+    pub fn pairing_code_for(&self, card: &ContactCard) -> Result<String> {
+        card.verify()?;
+        aether_core::safety::pairing_code(&self.card()?.id, &card.id)
+    }
+
+    /// Like `add_contact_with_safety_number`, but with the short in-person
+    /// pairing code. Weaker than the 60-digit safety number: face to face only.
+    pub fn add_contact_with_pairing_code(
+        &self,
+        card: &ContactCard,
+        expected_pairing_code: &str,
+    ) -> Result<()> {
+        card.verify()?;
+        let own = self.card()?.id;
+        if card.id == own {
+            bail!("cannot import own identity as a contact");
+        }
+        if !aether_core::safety::pairing_code_matches(&own, &card.id, expected_pairing_code)? {
+            bail!("pairing code does not match this contact card");
+        }
+        self.add_contact(card)
+    }
+
     /// Internal persistence method used after an explicit trust decision, and
     /// by crate-local trusted fixture tests. Not available to external callers.
     pub(crate) fn add_contact(&self, card: &ContactCard) -> Result<()> {
@@ -2815,6 +2840,26 @@ mod tests {
         assert!(alice
             .add_contact_with_safety_number(&acard, &seen_by_alice)
             .is_err());
+    }
+
+    #[test]
+    fn pairing_code_is_symmetric_and_gates_contact_import() {
+        let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+        let alice = Profile::init(a.path(), "alice test passphrase 1234").unwrap();
+        let bob = Profile::init(b.path(), "bob test passphrase 12345").unwrap();
+        let (acard, bcard) = (alice.card().unwrap(), bob.card().unwrap());
+        let code = alice.pairing_code_for(&bcard).unwrap();
+        assert_eq!(code, bob.pairing_code_for(&acard).unwrap());
+        let wrong = if code.starts_with('0') { "1" } else { "0" }.to_string() + &code[1..];
+        assert!(alice.add_contact_with_pairing_code(&bcard, &wrong).is_err());
+        assert!(alice.add_contact_with_pairing_code(&bcard, "1234").is_err());
+        assert!(alice.contact(&bcard.id).is_err());
+        let mut forged = bcard.clone();
+        forged.encryption_public = "00".repeat(32);
+        assert!(alice.add_contact_with_pairing_code(&forged, &code).is_err());
+        assert!(alice.add_contact_with_pairing_code(&acard, &code).is_err());
+        alice.add_contact_with_pairing_code(&bcard, &code).unwrap();
+        assert_eq!(alice.contact(&bcard.id).unwrap(), bcard);
     }
 
     #[test]

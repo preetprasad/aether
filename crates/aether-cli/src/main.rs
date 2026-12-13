@@ -79,6 +79,9 @@ enum Command {
         /// per identity: sharing it across identities lets contacts link them.
         #[arg(long, value_name = "HOST.onion:PORT")]
         onion: Vec<String>,
+        /// Also print the card as a terminal QR code (for in-person scanning).
+        #[arg(long)]
+        qr: bool,
     },
     /// Import contact only after verifying its fingerprint through a separate trusted channel.
     AddContact {
@@ -90,13 +93,17 @@ enum Command {
         #[arg(
             long,
             value_name = "FINGERPRINT",
-            conflicts_with = "expect_safety_number"
+            conflicts_with_all = ["expect_safety_number", "expect_pairing_code"]
         )]
         expect_fingerprint: Option<String>,
         /// Independently verified 60-digit safety number (spaces ignored); alternative
-        /// to --expect-fingerprint. Exactly one of the two is required.
-        #[arg(long, value_name = "DIGITS")]
+        /// to --expect-fingerprint. Exactly one of the three is required.
+        #[arg(long, value_name = "DIGITS", conflicts_with = "expect_pairing_code")]
         expect_safety_number: Option<String>,
+        /// Short 12-digit pairing code read aloud face to face (`safety-number
+        /// --short`). About 40 bits: weaker than the safety number; in person only.
+        #[arg(long, value_name = "DIGITS")]
+        expect_pairing_code: Option<String>,
     },
     /// Print the 60-digit safety number for a pinned contact (--to) or an
     /// unimported card file (--file). Compare it over a trusted channel.
@@ -107,6 +114,10 @@ enum Command {
         to: Option<String>,
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Print the short 12-digit pairing code instead (about 40 bits; for
+        /// confirming out loud next to each other, never over a remote channel).
+        #[arg(long)]
+        short: bool,
     },
     /// Encrypt and persist locally. Optional --peer attempts immediate P2P delivery.
     Send {
@@ -605,7 +616,12 @@ async fn main() -> Result<()> {
                 benchmark_one_ratchet_delivery(&profile, &pinned, peer.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&timings)?);
         }
-        Command::Card { dir, output, onion } => {
+        Command::Card {
+            dir,
+            output,
+            onion,
+            qr,
+        } => {
             let card = load_profile(&dir, password_file)?
                 .identity()
                 .contact_card_with_hints(&onion)?;
@@ -620,21 +636,43 @@ async fn main() -> Result<()> {
             } else {
                 println!("{json}");
             }
+            if qr {
+                // Compact JSON keeps the code small; `add-contact --file` reads it back.
+                let compact = serde_json::to_string(&card)?;
+                let code = qrcode::QrCode::with_error_correction_level(
+                    compact.as_bytes(),
+                    qrcode::EcLevel::L,
+                )
+                .context("card too large for a QR code")?;
+                println!(
+                    "{}",
+                    code.render::<qrcode::render::unicode::Dense1x2>()
+                        .quiet_zone(true)
+                        .build()
+                );
+                println!(
+                    "QR holds the public card only. Verify the safety number or pairing code too."
+                );
+            }
         }
         Command::AddContact {
             dir,
             file,
             expect_fingerprint,
             expect_safety_number,
+            expect_pairing_code,
         } => {
             let profile = load_profile(&dir, password_file)?;
             let card: aether_core::ContactCard = read_json(&file)?;
             // Fail closed: never store a newly encountered identity without an
             // explicit expected value from an independently trusted channel.
-            match (expect_fingerprint, expect_safety_number) {
-                (Some(fp), None) => profile.add_verified_contact(&card, &fp)?,
-                (None, Some(sn)) => profile.add_contact_with_safety_number(&card, &sn)?,
-                _ => bail!("provide exactly one of --expect-fingerprint or --expect-safety-number"),
+            match (expect_fingerprint, expect_safety_number, expect_pairing_code) {
+                (Some(fp), None, None) => profile.add_verified_contact(&card, &fp)?,
+                (None, Some(sn), None) => profile.add_contact_with_safety_number(&card, &sn)?,
+                (None, None, Some(pc)) => profile.add_contact_with_pairing_code(&card, &pc)?,
+                _ => bail!(
+                    "provide exactly one of --expect-fingerprint, --expect-safety-number or --expect-pairing-code"
+                ),
             }
             println!("Verified and pinned contact {}", card.id);
             for hint in &card.hints {
@@ -651,14 +689,23 @@ async fn main() -> Result<()> {
                 println!("Stored signed onion hint as tcp route onion-hint: {hint}");
             }
         }
-        Command::SafetyNumber { dir, to, file } => {
+        Command::SafetyNumber {
+            dir,
+            to,
+            file,
+            short,
+        } => {
             let profile = load_profile(&dir, password_file)?;
             let card = match (to, file) {
                 (Some(id), None) => profile.contact(&id)?,
                 (None, Some(path)) => read_json(&path)?,
                 _ => bail!("provide exactly one of --to or --file"),
             };
-            println!("{}", profile.safety_number_for(&card)?);
+            if short {
+                println!("{}", profile.pairing_code_for(&card)?);
+            } else {
+                println!("{}", profile.safety_number_for(&card)?);
+            }
         }
         Command::Send {
             dir,

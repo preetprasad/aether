@@ -1054,14 +1054,19 @@ pub fn pmset_on_ac(output: &str) -> bool {
 }
 
 /// Linux: `(type, online)` file contents of each /sys/class/power_supply entry.
-/// `None` when no Mains supply exists (cannot tell).
+/// No battery at all (desktop, server, VM) counts as mains power. `None` when a
+/// battery exists but no Mains supply reports its state (cannot tell).
 pub fn sysfs_mains_online(entries: &[(String, String)]) -> Option<bool> {
     let mains: Vec<bool> = entries
         .iter()
         .filter(|(kind, _)| kind.trim() == "Mains")
         .map(|(_, online)| online.trim() == "1")
         .collect();
-    (!mains.is_empty()).then(|| mains.contains(&true))
+    if !mains.is_empty() {
+        return Some(mains.contains(&true));
+    }
+    let has_battery = entries.iter().any(|(kind, _)| kind.trim() == "Battery");
+    (!has_battery).then_some(true)
 }
 
 /// Best-effort "unmetered" check: on AC power. `None` means unknown, which the
@@ -4058,6 +4063,7 @@ mod tests {
         );
         assert_eq!(sysfs_mains_online(&[e("Mains\n", "0\n")]), Some(false));
         assert_eq!(sysfs_mains_online(&[e("Battery\n", "")]), None);
+        assert_eq!(sysfs_mains_online(&[]), Some(true));
     }
 
     #[test]

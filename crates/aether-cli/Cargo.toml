@@ -12,6 +12,7 @@ aether-discovery = { path = "../aether-discovery" }
 aether-peer = { path = "../aether-peer" }
 aether-storage = { path = "../aether-storage" }
 aether-transport = { path = "../aether-transport" }
+aether-session = { path = "../aether-session" }
 anyhow.workspace = true
 rpassword.workspace = true
 zeroize.workspace = true

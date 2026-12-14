@@ -24,7 +24,10 @@ use libcrux_ml_kem::mlkem768::{
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use snow::{Builder, HandshakeState, TransportState};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use zeroize::Zeroizing;
@@ -180,6 +183,28 @@ fn to_transport(handshake: HandshakeState) -> Result<TransportState> {
     Ok(handshake.into_transport_mode()?)
 }
 
+static ALLOW_CLASSIC: AtomicBool = AtomicBool::new(false);
+
+/// Opt in to the classical (non-post-quantum) Noise IK handshake. Process-wide.
+/// Off by default: v1/v2 contact cards then cannot open or accept sessions.
+pub fn set_allow_classic_transport(allow: bool) {
+    ALLOW_CLASSIC.store(allow, Ordering::Relaxed);
+}
+
+pub fn allow_classic_transport() -> bool {
+    ALLOW_CLASSIC.load(Ordering::Relaxed)
+}
+
+fn require_classic(why: &str) -> Result<()> {
+    if !allow_classic_transport() {
+        bail!(
+            "{why}; classical (non-post-quantum) transport is off by default: \
+             pass --allow-classic-transport (or AETHER_ALLOW_CLASSIC_TRANSPORT=1) to accept it"
+        );
+    }
+    Ok(())
+}
+
 /// An authenticated, session-encrypted direct TCP channel. A session can carry
 /// multiple envelopes and acknowledgements without repeating the handshake.
 /// Access is sequential: the Noise transport state manages per-direction nonces.
@@ -198,6 +223,9 @@ impl EncryptedSession {
         if peer.is_pq() {
             Self::initiate_pq(tcp, identity, peer).await
         } else {
+            require_classic(
+                "this contact's card is v1/v2 (no post-quantum key): re-import their v3 card",
+            )?;
             Self::initiate_classic(tcp, identity, peer).await
         }
     }
@@ -312,6 +340,9 @@ impl EncryptedSession {
         if first.len() > MAX_HANDSHAKE_BYTES {
             bail!("Noise IK handshake too long");
         }
+        require_classic(
+            "refusing a classical first frame: the initiator uses a v1/v2 card, ask for their v3 card",
+        )?;
         let private = identity.noise_static_secret()?;
         let mut noise = Builder::new(PATTERN.parse()?)
             .prologue(PROLOGUE)?
@@ -929,6 +960,7 @@ mod tests {
 
     #[tokio::test]
     async fn classical_handshake_from_pq_pinned_contact_is_rejected() {
+        set_allow_classic_transport(true);
         let (alice, bob) = (Identity::generate(), Identity::generate());
         let (alice_v3, bob_v3) = (alice.contact_card().unwrap(), bob.contact_card().unwrap());
         let alice_classic = alice.contact_card_classic(&[]).unwrap();
@@ -967,6 +999,7 @@ mod tests {
 
     #[tokio::test]
     async fn classic_peers_and_mixed_pinning_interoperate() {
+        set_allow_classic_transport(true);
         let (alice, bob) = (Identity::generate(), Identity::generate());
         let bob_classic = bob.contact_card_classic(&[]).unwrap();
         let (alice_classic, alice_v3) = (
@@ -1039,6 +1072,7 @@ mod tests {
 
     #[tokio::test]
     async fn demux_never_confuses_pq_and_classical_first_frames() {
+        set_allow_classic_transport(true);
         let bob = Identity::generate();
         let alice = Identity::generate();
         let contacts = [alice.contact_card().unwrap()];

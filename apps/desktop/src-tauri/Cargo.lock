@@ -92,6 +92,7 @@ dependencies = [
  "aether-metrics",
  "aether-peer",
  "aether-ratchet",
+ "aether-session",
  "aether-transport",
  "serde",
  "serde_json",

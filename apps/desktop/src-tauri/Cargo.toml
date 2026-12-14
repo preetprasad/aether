@@ -21,6 +21,7 @@ aether-metrics = { path = "../../../crates/aether-metrics" }
 aether-ratchet = { path = "../../../crates/aether-ratchet" }
 aether-core = { path = "../../../crates/aether-core" }
 aether-transport = { path = "../../../crates/aether-transport" }
+aether-session = { path = "../../../crates/aether-session" }
 serde_json = "1"
 tokio = { version = "1", features = ["net", "sync", "time", "rt"] }
 

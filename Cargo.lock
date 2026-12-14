@@ -67,6 +67,7 @@ dependencies = [
  "aether-metrics",
  "aether-peer",
  "aether-ratchet",
+ "aether-session",
  "aether-storage",
  "aether-transport",
  "anyhow",

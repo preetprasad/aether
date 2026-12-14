@@ -47,6 +47,11 @@ struct Args {
     /// Env: AETHER_ALLOW_DIRECT_INTERNET=1.
     #[arg(long, global = true)]
     allow_direct_internet: bool,
+    /// Allow the classical (non-post-quantum) Noise IK transport, needed only for
+    /// contacts whose card is v1/v2. Off by default: re-import their v3 card.
+    /// Env: AETHER_ALLOW_CLASSIC_TRANSPORT=1.
+    #[arg(long, global = true)]
+    allow_classic_transport: bool,
     /// Allow the legacy v1 path (UDP datagrams and v1 `send`/`flush`), whose
     /// envelopes carry plaintext from/to/timestamp headers. Off by default.
     #[arg(long, global = true)]
@@ -598,6 +603,7 @@ async fn main() -> Result<()> {
         passphrase_file,
         tor_proxy,
         allow_direct_internet,
+        allow_classic_transport,
         allow_legacy_v1,
         persona,
         mut command,
@@ -605,6 +611,10 @@ async fn main() -> Result<()> {
     aether_transport::proxy::set_allow_direct_internet(
         allow_direct_internet
             || std::env::var("AETHER_ALLOW_DIRECT_INTERNET").is_ok_and(|v| v == "1"),
+    );
+    aether_session::set_allow_classic_transport(
+        allow_classic_transport
+            || std::env::var("AETHER_ALLOW_CLASSIC_TRANSPORT").is_ok_and(|v| v == "1"),
     );
     let tor_proxy = match tor_proxy {
         Some(addr) => Some(addr),

@@ -122,8 +122,13 @@ path, whose first frame is exactly 96 bytes. A classical first frame starts with
 ephemeral key and can begin with 0xA3 (1/256), which is why the magic byte alone is not used
 to route; a test covers a 96-byte frame starting with 0xA3.
 
-* Initiator: v3 card, PQ handshake always. v1/v2 card: classical.
-* Responder: still accepts classical IK, but after authenticating the initiator's static key
+* The classical path is **off by default**. The global flag `--allow-classic-transport`
+  (env `AETHER_ALLOW_CLASSIC_TRANSPORT=1`; the desktop app reads only the env variable) turns it
+  on. Without it the initiator refuses a v1/v2 card before dialing out of the handshake, and the
+  responder refuses a 96-byte classical first frame before parsing it. Both errors name the
+  flag and say to re-import the contact's v3 card.
+* Initiator: v3 card, PQ handshake always. v1/v2 card: classical, only with the flag.
+* Responder: with the flag it accepts classical IK, but after authenticating the initiator's static key
   it **rejects** the connection (before sending any reply) when that contact's stored card
   is v3. Accepts the PQ handshake from a contact stored as v1/v2 (the connection is
   still hybrid, so nothing is weakened).
@@ -188,7 +193,9 @@ Limits:
 sends a classical frame to a v3 peer; tampered `ct_s` (several offsets) fails on both sides;
 tampered `ct_e` / msg2 fails the initiator; stripped, truncated, oversized and invalid `ek_e`
 fail; an initiator that does not hold `dk_e` fails; a classical handshake from a PQ-pinned
-contact is rejected while one from a classically pinned contact still works; responder with the
+contact is rejected while one from a classically pinned contact still works (with the
+switch on); `tests/classic_gate.rs`: classical refused on both sides without the switch,
+accepted with it; responder with the
 correct X25519 secret but wrong KEM key fails; demux cases. `aether-core`: KEM key determinism
 and per-identity difference; v3 signature covers `kem_public` and hints. `aether-storage` and
 `aether-peer`: v1/v2 import over a PQ pin refused, v1 to v3 upgrade allowed.

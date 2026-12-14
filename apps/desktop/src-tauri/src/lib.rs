@@ -726,6 +726,9 @@ pub fn run() {
     if let Some(proxy) = proxy {
         aether_transport::proxy::set_tor_proxy(proxy).expect("cannot set Tor proxy");
     }
+    aether_session::set_allow_classic_transport(
+        std::env::var("AETHER_ALLOW_CLASSIC_TRANSPORT").is_ok_and(|v| v == "1"),
+    );
     tauri::Builder::default()
         .manage(SessionState::default())
         .invoke_handler(tauri::generate_handler![

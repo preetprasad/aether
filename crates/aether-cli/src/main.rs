@@ -115,7 +115,8 @@ enum Command {
         /// per identity: sharing it across identities lets contacts link them.
         #[arg(long, value_name = "HOST.onion:PORT")]
         onion: Vec<String>,
-        /// Also print the card as a terminal QR code (for in-person scanning).
+        /// Also print a terminal QR code of the fingerprint (`aether-fp:<id>`) for
+        /// in-person pairing; the full v3 card is too large for a QR.
         #[arg(long)]
         qr: bool,
     },
@@ -770,13 +771,18 @@ async fn main() -> Result<()> {
                 println!("{json}");
             }
             if qr {
-                // Compact JSON keeps the code small; `add-contact --file` reads it back.
-                let compact = serde_json::to_string(&card)?;
+                // A v3 card carries a 1184-byte ML-KEM key (about 2.8 KB as compact
+                // JSON): a QR holding it would be version 40 (177x177 modules), too
+                // dense to scan, and overflows with 3+ onion hints. The QR therefore
+                // carries only the fingerprint, which is what in-person pairing
+                // needs: scan it, use it as `add-contact --expect-fingerprint`, and
+                // fetch the (self-signed) card file over any channel.
+                let payload = format!("aether-fp:{}", card.id);
                 let code = qrcode::QrCode::with_error_correction_level(
-                    compact.as_bytes(),
-                    qrcode::EcLevel::L,
+                    payload.as_bytes(),
+                    qrcode::EcLevel::M,
                 )
-                .context("card too large for a QR code")?;
+                .context("fingerprint too large for a QR code")?;
                 println!(
                     "{}",
                     code.render::<qrcode::render::unicode::Dense1x2>()
@@ -784,7 +790,9 @@ async fn main() -> Result<()> {
                         .build()
                 );
                 println!(
-                    "QR holds the public card only. Verify the safety number or pairing code too."
+                    "QR holds only the fingerprint ({payload}); the card is too large for a QR. \
+                     Exchange the card file separately, then pin it with --expect-fingerprint, \
+                     or compare the safety number / pairing code."
                 );
             }
         }

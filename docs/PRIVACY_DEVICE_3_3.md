@@ -25,11 +25,14 @@ recognise), then `add-contact --expect-safety-number`.
 
 ### 1b. In-person pairing: terminal QR and a short pairing code
 
-- `aether-cli card --dir D --qr` prints the (compact JSON) public card as a terminal QR code
-  after the usual JSON. Rendering uses the `qrcode` crate (pure Rust, no network,
-  default features off so no image decoder is pulled in). Nothing secret is in it; saving the
-  scanned text to a file and running `add-contact --file` reads it back. A QR carries the card
-  only: it proves nothing about whose card it is.
+- `aether-cli card --dir D --qr` prints a terminal QR code that carries ONLY the fingerprint
+  (`aether-fp:<64 hex>`) after the usual card JSON. Since contact cards v3 carry a
+  1184-byte ML-KEM-768 key (about 2.8 KB compact JSON), a card QR would be a 177x177 version-40
+  code that is impractical to scan and overflows with 3 or more onion hints, so the QR no
+  longer holds the card. Scan or read the fingerprint, exchange the self-signed card file over
+  any channel, and pin with `add-contact --expect-fingerprint`. Rendering uses the `qrcode`
+  crate (pure Rust, no network, default features off so no image decoder is pulled in).
+  Nothing secret is in it.
 - `aether-cli safety-number --dir D --file card.json --short` (or `--to <fp>`) prints a
   12-digit pairing code `NNNN NNNN NNNN` for both parties, and
   `add-contact --expect-pairing-code "NNNN NNNN NNNN"` pins only on a match (exactly one of

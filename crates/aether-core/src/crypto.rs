@@ -1,6 +1,7 @@
 use crate::protocol::{
     decode_array, header_bytes, lan_beacon_bytes, receipt_bytes, DeliveryReceipt, Envelope,
-    LanBeacon, CONTACT_CARD_V2, CONTACT_CARD_V3, KEM_PUBLIC_BYTES, MAX_CARD_HINTS, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION,
+    LanBeacon, CONTACT_CARD_V2, CONTACT_CARD_V3, KEM_PUBLIC_BYTES, MAX_CARD_HINTS,
+    MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use chacha20poly1305::{
@@ -9,12 +10,12 @@ use chacha20poly1305::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
+pub use libcrux_ml_kem::mlkem768::MlKem768KeyPair as KemKeypair;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-pub use libcrux_ml_kem::mlkem768::MlKem768KeyPair as KemKeypair;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -878,7 +879,10 @@ mod tests {
         // Works end to end: encaps to pk, decaps with the derived private key.
         let kp = a.kem_keypair().unwrap();
         let (ct, ss) = libcrux_ml_kem::mlkem768::encapsulate(kp.public_key(), [7u8; 32]);
-        assert_eq!(libcrux_ml_kem::mlkem768::decapsulate(kp.private_key(), &ct), ss);
+        assert_eq!(
+            libcrux_ml_kem::mlkem768::decapsulate(kp.private_key(), &ct),
+            ss
+        );
         // Changing either secret changes the KEM key (both feed the seed).
         let mut c = Identity::generate();
         c.signing_secret = a.signing_secret.clone();

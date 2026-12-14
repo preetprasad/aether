@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# In-person first contact: terminal QR of the card plus a short pairing code
+# In-person first contact: terminal QR of the fingerprint plus a short pairing code
 # both people read aloud (about 40 bits; the 60-digit safety number is stronger).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,8 +16,11 @@ cli bob card --dir "$ROOT/bob" --output "$ROOT/bob.json" >/dev/null
 cli alice card --dir "$ROOT/alice" --output "$ROOT/alice.json" >/dev/null
 BOB="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$ROOT/bob.json")"
 
-# QR is printed with block characters, then the public card only.
-cli bob card --dir "$ROOT/bob" --qr | grep -q '[▀▄█]' || { echo "FAIL: no QR printed"; exit 1; }
+# QR is printed with block characters and carries only the fingerprint (the v3
+# card with its ML-KEM key is too large for a scannable QR).
+QROUT="$(cli bob card --dir "$ROOT/bob" --qr)"
+grep -q '[▀▄█]' <<<"$QROUT" || { echo "FAIL: no QR printed"; exit 1; }
+grep -q "aether-fp:$BOB" <<<"$QROUT" || { echo "FAIL: QR note lacks fingerprint"; exit 1; }
 
 A_SEES="$(cli alice safety-number --dir "$ROOT/alice" --file "$ROOT/bob.json" --short)"
 B_SEES="$(cli bob safety-number --dir "$ROOT/bob" --file "$ROOT/alice.json" --short)"

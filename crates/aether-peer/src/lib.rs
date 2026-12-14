@@ -2951,6 +2951,37 @@ mod tests {
     }
 
     #[test]
+    fn pq_pinned_contact_refuses_v1_v2_card_import_and_classic_pin_upgrades() {
+        let (a, b) = (tempdir().unwrap(), tempdir().unwrap());
+        let alice = Profile::init(a.path(), "alice test passphrase 1234").unwrap();
+        let bob = Profile::init(b.path(), "bob test passphrase 12345").unwrap();
+        let v3 = bob.card().unwrap();
+        assert!(v3.is_pq());
+        let v1 = bob.identity().contact_card_classic(&[]).unwrap();
+        let onion = format!("a{}d.onion:7878", "a".repeat(54));
+        let v2 = bob.identity().contact_card_classic(&[onion]).unwrap();
+        assert_eq!((v1.version, v2.version), (1, 2));
+        // Old pin first, then upgrade to the v3 card (same keys, same ID).
+        alice.add_verified_contact(&v1, &v1.id).unwrap();
+        alice.add_verified_contact(&v3, &v3.id).unwrap();
+        assert_eq!(alice.contact(&v3.id).unwrap(), v3);
+        // Now PQ-pinned: v1 and v2 cards, by any import path, are refused.
+        for old in [&v1, &v2] {
+            assert!(alice.add_verified_contact(old, &old.id).is_err());
+            let sn = alice.safety_number_for(old).unwrap();
+            assert!(alice.add_contact_with_safety_number(old, &sn).is_err());
+            let pc = alice.pairing_code_for(old).unwrap();
+            assert!(alice.add_contact_with_pairing_code(old, &pc).is_err());
+        }
+        assert_eq!(alice.contact(&v3.id).unwrap(), v3);
+        // Safety number / pairing code depend only on IDs: identical for all card versions.
+        assert_eq!(
+            alice.safety_number_for(&v3).unwrap(),
+            alice.safety_number_for(&v1).unwrap()
+        );
+    }
+
+    #[test]
     fn verified_contact_import_rejects_forged_card_even_with_matching_id() {
         let a = tempdir().unwrap();
         let b = tempdir().unwrap();

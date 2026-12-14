@@ -231,6 +231,12 @@ Nothing in this diagram touches a third party. The only things on the wire are a
 
 **Discovery that doesn't announce you.** LAN beacons use rotating pairwise tokens. Your fingerprint is never broadcast.
 
+**Pairing that resists a swapped card.** Besides the 64-character fingerprint, you can pin a contact with the 60-digit safety number (`safety-number`, `add-contact --expect-safety-number`) or, face to face, the 12-digit pairing code (`safety-number --short`, `add-contact --expect-pairing-code`). `card --qr` prints your public card as a terminal QR code. The 12-digit code is about 40 bits and is only for in-person use; see [`docs/PRIVACY_DEVICE_3_3.md`](docs/PRIVACY_DEVICE_3_3.md).
+
+**An onion address you can verify.** `card --onion <name>.onion:PORT` signs a v3 onion hint into the card (card version 2). A swapped, stripped or added hint fails the signature check. After pinning, the hint becomes a route only if `--tor-proxy` is set.
+
+**Separate identities for separate contacts.** `persona new` and the global `--persona NAME` give each contact its own keys, prekeys and database inside one profile directory. This separates identities. It is not a hidden profile: the persona count is visible on disk and one passphrase opens all of them ([`docs/HIDDEN_PROFILE.md`](docs/HIDDEN_PROFILE.md)).
+
 **No telemetry.** The benchmark commands (`bench-peer`, `bench-queue`, `bench-delivery`) are opt-in, local only, and print results to your own terminal. The desktop preview never caches plaintext in browser storage.
 
 **Fail-closed by default.** Unknown vault formats, unencrypted legacy databases, unsupported protocol versions, tampered cards and stale prekeys are rejected rather than handled loosely. There is no silent fallback to weaker encryption.
@@ -249,6 +255,9 @@ Honesty about limits is part of the design. From [`docs/SECURITY.md`](docs/SECUR
 | Timing and size of traffic | **Partly hidden.** Sizes are padded to 512/2048/8192/32768-byte buckets; opt-in send jitter and sparse cover traffic. A global observer can still correlate timing. |
 | That two people are talking (traffic analysis) | **Reduced, not eliminated.** Tor hides who connects to whom from local observers, but Tor is not a mixnet: an adversary watching both ends can correlate. |
 | Linking two delivery attempts of the same message | Each attempt runs in a fresh Noise session, so retries share no wire bytes (tested). Per-route inner re-wrapping (TISM) is not built. |
+| Linking your personas or profiles | Separate keys and databases, but a shared IP, listening port or onion address links them. Use one onion per persona. The CLI does not warn about reuse. ([`docs/HIDDEN_PROFILE.md`](docs/HIDDEN_PROFILE.md)) |
+| That you use a second persona | **Not hidden.** The count, sizes and timestamps of `personas/<hash>/` are visible on disk, and one passphrase opens all personas. |
+| Your device's Wi-Fi MAC address | Outside Aether. Turn on per-network MAC randomization in the OS ([`docs/MAC_RANDOMIZATION.md`](docs/MAC_RANDOMIZATION.md)). |
 | v1 envelope headers (`from`, `to`, timestamp) on experimental **UDP** | Signed and AEAD-bound, but **not encrypted** on the wire. Use v2/TCP. |
 | v1 messages if the recipient's long-term key is later stolen | **No forward secrecy** for v1 |
 | Contacts on disk | Stored inside the encrypted SQLCipher database (legacy card files are migrated in). |
@@ -260,7 +269,10 @@ Honesty about limits is part of the design. From [`docs/SECURITY.md`](docs/SECUR
 | Recovery after losing a device or passphrase | **None.** The identity is gone, by design. |
 | Hardware key storage (Secure Enclave, Keystore, HSM) | Not implemented |
 | Independent audit, fuzzing campaign | **Not done** |
+| Pairing code strength | The 12-digit code is about 40 bits; a live double card swap needs about 2^20 work. Use the 60-digit safety number for anything but in-person pairing. |
 | Human verification in the GUI | CLI enforces the fingerprint check; the desktop UI still lacks a full verification screen |
+
+Attack by attack, with the test that checks each defence and the risk that remains: [`docs/ATTACKS.md`](docs/ATTACKS.md).
 
 ---
 
@@ -539,6 +551,9 @@ Aether's code follows the Rust-core part. It uses JSON on the wire for now, not 
 | Stale or forged prekeys | Signed, expiring bundles accepted only from pinned contacts | Async trust bootstrap is inherently hard |
 | Stolen powered-off device | Argon2id vault + SQLCipher | Weak passphrases can be guessed |
 | Compromised running device | Out of scope | Plaintext visible to malware |
+| Tracking your IP address | `--tor-proxy` sends every outbound dial through Tor; `.onion` routes fail closed; onion hints are signed into the card | Tor is not a mixnet; a global observer can correlate timing |
+| Swapped contact card at first contact | Safety number, 12-digit pairing code or fingerprint, one of which is required | The pairing code is about 40 bits; compare the 60 digits when not in person |
+| Linking your identities to each other | Personas and separate profiles have independent keys | Shared IP, port or onion links them; count of personas visible on disk |
 | Tracking across LAN discovery | Rotating pairwise tokens, no fingerprint in beacons | Contacts can recognise you; IPs visible |
 
 **Explicit non-goals for now:** anonymity against a global passive adversary, guaranteed delivery or real-time latency, emergency-service reliability, bypassing radio physics or spectrum law, multi-device sync and backup recovery, groups, and guaranteed background operation on phones.
@@ -564,6 +579,13 @@ Aether's code follows the Rust-core part. It uses JSON on the wire for now, not 
 | Multiple prioritised routes, TCP→UDP failover | **Built** |
 | Private LAN discovery (rotating tokens, IPv4 multicast) | **Built** |
 | Local-only metrics and delivery profiling | **Built** |
+| Tor transport through an external SOCKS5 proxy; fail-closed `.onion` routes | **Built**; live Tor test 18/18 |
+| Signed onion hint in the contact card (`card --onion`) | **Built** |
+| Terminal QR for the card, 12-digit pairing code, safety numbers | **Built** (CLI) |
+| Personas: several identities in one profile directory | **Built**; not a hidden profile |
+| Size padding, opt-in send jitter and cover traffic, minute-rounded timestamps | **Built** |
+| Panic wipe, retention purge, Keychain pepper (macOS) | **Built** |
+| Embedded Tor (arti) | Not built; see [`docs/ARTI_EVALUATION.md`](docs/ARTI_EVALUATION.md) |
 | Tauri desktop app with embedded engine | **Built**; GUI acceptance on two machines pending |
 | Cross-machine test driver (Mac ↔ Linux VM over IPv6) | Script written (`examples/cross-vm-parallels.sh`), **not yet run** |
 | NAT traversal / reaching peers behind home routers | Not built |
@@ -633,6 +655,10 @@ Do this on each device, with its own profile folder (`alice` on one, `bob` on th
    ```bash
    aether-cli add-contact --dir ./alice --file bob.json --expect-fingerprint <bob's 64-hex fingerprint>
    ```
+
+   In person you have two shorter options. Run `aether-cli card --dir ./alice --qr` to show your card as a QR code. Then run `aether-cli safety-number --dir ./alice --file bob.json --short` on both devices and read the 12-digit code to each other; pin with `add-contact ... --expect-pairing-code "NNNN NNNN NNNN"`. The code is about 40 bits, so use it only face to face. Over any other channel, compare the full 60-digit safety number (`safety-number` without `--short`, then `--expect-safety-number`).
+
+   To be reachable over Tor, create the card with your onion address: `aether-cli card --dir ./alice --onion <name>.onion:7878 --output alice.json`. Your contact imports it with `--tor-proxy` set and no `add-route`. To use a different identity per contact, run `aether-cli persona new --dir ./alice --name bob-only` and add `--persona bob-only` to later commands. See [`docs/HIDDEN_PROFILE.md`](docs/HIDDEN_PROFILE.md) for what personas do not hide.
 
 4. Pin their address, a plain IP and port, with no DNS or directory.
 
@@ -761,6 +787,8 @@ This repository replays every package, 0.1 to 3.2, as ordered Git history with t
 
 The commits after the `v3.2` tag hold these fixes, and [section 13](#13-verification-status) lists the results. Class E was then reached across virtual machines (macOS host, Ubuntu VM, Windows VM); still open: class E across physically separate machines on a real network, and class A.
 
+After that, a privacy batch added Tor transport tests, the signed onion hint, the QR and pairing code, and personas. The attack list with the check for each is in [`docs/ATTACKS.md`](docs/ATTACKS.md).
+
 ---
 
 ## 13. Verification status
@@ -783,6 +811,8 @@ Details: [`docs/VERIFICATION_3_2_NATIVE_MACOS.md`](docs/VERIFICATION_3_2_NATIVE_
 
 Checked over the live Tor network on 14 December 2026 (Ubuntu 24.04 VM, Tor 0.4.9.11, Alice and Bob each behind their own v3 onion service): [`scripts/vm/tor-onion-real-test.sh`](scripts/vm/tor-onion-real-test.sh) passes 18 of 18. Messages and replies are delivered onion to onion with signed receipts, an offline message is queued and later flushed, `strace` shows the sender connects only to the local Tor SOCKS port, cover traffic goes only through Tor, and an onion address carried in a signed contact card is used without any manual route (a card with a tampered onion is refused). The runs found and fixed three real bugs (dial and outer timeouts too short for Tor circuits; stored `.onion` routes rejected). Both peers share one Tor daemon, so this tests the Tor path, not anonymity. Details: [`docs/PRIVACY_NETWORK_3_3.md`](docs/PRIVACY_NETWORK_3_3.md).
 
+Batch 2 features (signed onion hint, QR and 12-digit pairing code, `safety-number --short`, personas) are covered by unit tests in `aether-core` and `aether-peer` and by `examples/onion-hint-smoke.sh`, `examples/pairing-qr-smoke.sh` and `examples/personas.sh`. [`docs/ATTACKS.md`](docs/ATTACKS.md) maps each attack to its test.
+
 **Not yet verified:** messaging between physically separate machines over a real network (the VMs share one host and a virtual switch); NAT traversal; the full test suite, release gate and desktop app on Linux and Windows (only the CLI was built and run there); the desktop GUI used by a person end to end; fuzzing; any external security review.
 
 ---
@@ -792,6 +822,8 @@ Checked over the live Tor network on 14 December 2026 (Ubuntu 24.04 VM, Tor 0.4.
 - [Full research dossier](docs/research/AETHER_RESEARCH_2026.md): every section summarised above, plus the reading programme and annotated bibliography
 - [Blueprint](docs/BLUEPRINT.md) and [zero-central-storage contract](docs/ZERO_CENTRAL_STORAGE.md)
 - [Security status](docs/SECURITY.md)
+- [Attacks and what is left](docs/ATTACKS.md) · [arti (embedded Tor) evaluation](docs/ARTI_EVALUATION.md) · [Personas as a hidden profile](docs/HIDDEN_PROFILE.md) · [MAC randomization](docs/MAC_RANDOMIZATION.md)
+- [Network privacy](docs/PRIVACY_NETWORK_3_3.md) · [Device privacy](docs/PRIVACY_DEVICE_3_3.md)
 - [Identity vault](docs/IDENTITY_VAULT_0_5.md) · [Encrypted storage](docs/ENCRYPTED_STORAGE_0_6.md) · [Private discovery](docs/PRIVATE_DISCOVERY_0_8.md) · [Noise sessions](docs/NOISE_SESSIONS_0_9.md)
 - [Ratchet integration](docs/MVP_1_2_RATCHET.md) · [Verified contacts](docs/MVP_2_1_VERIFIED_CONTACTS.md) · [Desktop engine](docs/MVP_2_5_DESKTOP_ENGINE.md)
 

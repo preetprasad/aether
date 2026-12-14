@@ -19,6 +19,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// No fixed listening port: port 0 asks the OS for an ephemeral one.
+const DEFAULT_BIND: &str = "127.0.0.1:0";
+
 #[derive(Parser)]
 #[command(
     name = "aether-cli",
@@ -338,7 +341,9 @@ enum Command {
     Run {
         #[arg(long)]
         dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:7878")]
+        /// TCP listen address. Default: loopback with an OS-chosen ephemeral port
+        /// (no fixed port to fingerprint); the chosen address is printed.
+        #[arg(long, default_value = DEFAULT_BIND)]
         bind: String,
         #[arg(long, default_value_t = 500)]
         poll_ms: u64,
@@ -391,7 +396,9 @@ enum Command {
     Listen {
         #[arg(long)]
         dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:7878")]
+        /// TCP listen address. Default: loopback with an OS-chosen ephemeral port
+        /// (no fixed port to fingerprint); the chosen address is printed.
+        #[arg(long, default_value = DEFAULT_BIND)]
         bind: String,
     },
     /// Accept direct UDP datagrams as an alternative to TCP.
@@ -1398,5 +1405,24 @@ mod diagnostics_tests {
             );
         }
         assert_eq!(value.as_object().unwrap().len(), 6);
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[test]
+    fn listen_and_run_default_to_ephemeral_port_and_explicit_bind_wins() {
+        let bind = |argv: &[&str]| match Args::try_parse_from(argv).unwrap().command {
+            Command::Listen { bind, .. } | Command::Run { bind, .. } => bind,
+            _ => unreachable!(),
+        };
+        assert_eq!(bind(&["a", "listen", "--dir", "d"]), "127.0.0.1:0");
+        assert_eq!(bind(&["a", "run", "--dir", "d"]), "127.0.0.1:0");
+        assert_eq!(
+            bind(&["a", "run", "--dir", "d", "--bind", "127.0.0.1:7878"]),
+            "127.0.0.1:7878"
+        );
     }
 }

@@ -259,7 +259,8 @@ impl Profile {
     /// SQLCipher `contacts` table. Every file passes `ContactCard::verify` and a
     /// filename/ID match; all cards are committed in ONE transaction and the
     /// files are deleted only after that commit. Any bad file aborts the whole
-    /// import and is left in place. Deleted files are not securely erased.
+    /// import and is left in place. Each file is overwritten with random bytes
+    /// and fsynced before removal (best effort, see `shred_file`).
     fn migrate_contact_files(&self, store: &LocalStore) -> Result<()> {
         let dir = self.dir.join("contacts");
         if fs::symlink_metadata(&dir).is_err() {
@@ -287,6 +288,9 @@ impl Profile {
         }
         store.import_contacts(&cards)?;
         for path in files {
+            // Best effort: SSD wear levelling and APFS copy-on-write/snapshots
+            // may keep the old blocks, so this only limits casual recovery.
+            let _ = shred_file(&path);
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -3951,6 +3955,18 @@ mod tests {
             let bytes = std::fs::read(entry.unwrap().path()).unwrap();
             assert!(!bytes.windows(64).any(|w| w == carol.id.as_bytes()));
         }
+    }
+
+    #[test]
+    fn shred_file_overwrites_same_length_with_random_bytes() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("card.json");
+        let plain = vec![b'x'; 20_000];
+        std::fs::write(&path, &plain).unwrap();
+        shred_file(&path).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(after.len(), plain.len());
+        assert_ne!(after, plain);
     }
 
     #[test]

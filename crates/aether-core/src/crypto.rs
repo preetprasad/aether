@@ -1,6 +1,6 @@
 use crate::protocol::{
     decode_array, header_bytes, lan_beacon_bytes, receipt_bytes, DeliveryReceipt, Envelope,
-    LanBeacon, CONTACT_CARD_V2, MAX_CARD_HINTS, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION,
+    LanBeacon, CONTACT_CARD_V2, CONTACT_CARD_V3, KEM_PUBLIC_BYTES, MAX_CARD_HINTS, MAX_PLAINTEXT_BYTES, PROTOCOL_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use chacha20poly1305::{
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+pub use libcrux_ml_kem::mlkem768::MlKem768KeyPair as KemKeypair;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -86,13 +87,50 @@ impl Identity {
         Ok(key)
     }
 
+    /// Deterministic ML-KEM-768 static keypair for this identity:
+    /// seed64 = HKDF-SHA256(ikm = signing_secret || encryption_secret,
+    /// salt = "AETHER_MLKEM768_SEED_V1", info = "") expanded to 64 bytes, then
+    /// ML-KEM-768 KeyGen(seed64). Nothing new is stored.
+    pub fn kem_keypair(&self) -> Result<KemKeypair> {
+        if self.version != PROTOCOL_VERSION {
+            bail!("unsupported identity version");
+        }
+        let signing = Zeroizing::new(decode_array::<32>(&self.signing_secret)?);
+        let encryption = Zeroizing::new(decode_array::<32>(&self.encryption_secret)?);
+        let mut ikm = Zeroizing::new([0u8; 64]);
+        ikm[..32].copy_from_slice(&signing[..]);
+        ikm[32..].copy_from_slice(&encryption[..]);
+        let mut seed = Zeroizing::new([0u8; 64]);
+        Hkdf::<Sha256>::new(Some(b"AETHER_MLKEM768_SEED_V1"), &ikm[..])
+            .expand(b"", &mut seed[..])
+            .map_err(|_| anyhow::anyhow!("could not derive ML-KEM seed"))?;
+        // libcrux zeroizes its own copy of the seed; ours drops zeroized.
+        Ok(libcrux_ml_kem::mlkem768::generate_key_pair(*seed))
+    }
+
+    pub fn kem_public(&self) -> Result<[u8; KEM_PUBLIC_BYTES]> {
+        Ok(*self.kem_keypair()?.pk())
+    }
+
+    /// Version-3 card (signed ML-KEM key). Without hints it has none.
     pub fn contact_card(&self) -> Result<ContactCard> {
         self.contact_card_with_hints(&[])
     }
 
     /// Like `contact_card`, but also signs reachability hints (v3 `.onion`
-    /// `host:port` only). No hints gives the unchanged version-1 card.
+    /// `host:port` only). Always emits a version-3 card.
     pub fn contact_card_with_hints(&self, hints: &[String]) -> Result<ContactCard> {
+        self.build_card(hints, true)
+    }
+
+    /// Pre-PQ v1 (no hints) or v2 (hints) card, kept only for interop with old
+    /// peers and for downgrade tests. Never use for new pairings.
+    #[doc(hidden)]
+    pub fn contact_card_classic(&self, hints: &[String]) -> Result<ContactCard> {
+        self.build_card(hints, false)
+    }
+
+    fn build_card(&self, hints: &[String], pq: bool) -> Result<ContactCard> {
         if hints.len() > MAX_CARD_HINTS {
             bail!("at most {MAX_CARD_HINTS} hints per card");
         }
@@ -103,7 +141,9 @@ impl Identity {
         let signing_public = signing.verifying_key().to_bytes();
         let encryption_public = X25519PublicKey::from(&self.encryption_key()?).to_bytes();
         let mut card = ContactCard {
-            version: if hints.is_empty() {
+            version: if pq {
+                CONTACT_CARD_V3
+            } else if hints.is_empty() {
                 PROTOCOL_VERSION
             } else {
                 CONTACT_CARD_V2
@@ -113,6 +153,11 @@ impl Identity {
             encryption_public: hex::encode(encryption_public),
             signature: String::new(),
             hints: hints.to_vec(),
+            kem_public: if pq {
+                hex::encode(self.kem_public()?)
+            } else {
+                String::new()
+            },
         };
         card.signature = hex::encode(signing.sign(&card_binding_bytes(&card)?).to_bytes());
         Ok(card)
@@ -124,14 +169,19 @@ fn card_binding_bytes(card: &ContactCard) -> Result<Vec<u8>> {
     let encryption_public: [u8; 32] = decode_array(&card.encryption_public)?;
     // Distinct domains: a v2 signature can never pass as v1 (hint stripping)
     // and a v1 card cannot gain hints.
-    let mut bytes = if card.version == CONTACT_CARD_V2 {
-        b"AETHER_CONTACT_V2".to_vec()
-    } else {
-        b"AETHER_CONTACT_V1".to_vec()
+    let mut bytes = match card.version {
+        CONTACT_CARD_V3 => b"AETHER_CONTACT_V3".to_vec(),
+        CONTACT_CARD_V2 => b"AETHER_CONTACT_V2".to_vec(),
+        _ => b"AETHER_CONTACT_V1".to_vec(),
     };
     bytes.extend_from_slice(&signing_public);
     bytes.extend_from_slice(&encryption_public);
-    if card.version == CONTACT_CARD_V2 {
+    if card.version == CONTACT_CARD_V3 {
+        let kem = card_kem_public(card)?;
+        bytes.extend_from_slice(&u16::try_from(kem.len())?.to_be_bytes());
+        bytes.extend_from_slice(&kem);
+    }
+    if card.version >= CONTACT_CARD_V2 {
         bytes.push(u8::try_from(card.hints.len())?);
         for hint in &card.hints {
             bytes.extend_from_slice(&u16::try_from(hint.len())?.to_be_bytes());
@@ -139,6 +189,29 @@ fn card_binding_bytes(card: &ContactCard) -> Result<Vec<u8>> {
         }
     }
     Ok(bytes)
+}
+
+/// Canonical (lowercase hex), exactly 1184-byte ML-KEM-768 public key that also
+/// passes the FIPS 203 encapsulation-key check.
+fn card_kem_public(card: &ContactCard) -> Result<[u8; KEM_PUBLIC_BYTES]> {
+    let raw: [u8; KEM_PUBLIC_BYTES] = decode_array(&card.kem_public)?;
+    if hex::encode(raw) != card.kem_public {
+        bail!("kem_public must be lowercase hex");
+    }
+    if !libcrux_ml_kem::mlkem768::validate_public_key(&raw.into()) {
+        bail!("kem_public is not a valid ML-KEM-768 key");
+    }
+    Ok(raw)
+}
+
+impl ContactCard {
+    /// The card's ML-KEM-768 public key, validated. Errors on pre-v3 cards.
+    pub fn kem_public_bytes(&self) -> Result<[u8; KEM_PUBLIC_BYTES]> {
+        if !self.is_pq() {
+            bail!("contact card has no ML-KEM key (version {})", self.version);
+        }
+        card_kem_public(self)
+    }
 }
 
 /// Accept only `<56 base32 chars>.onion:<port>` whose decoded address ends in
@@ -176,8 +249,15 @@ impl ContactCard {
     /// whether this card actually belongs to the person you intend to talk to.
     pub fn verify(&self) -> Result<()> {
         match self.version {
-            PROTOCOL_VERSION if self.hints.is_empty() => {}
-            CONTACT_CARD_V2 if !self.hints.is_empty() && self.hints.len() <= MAX_CARD_HINTS => {
+            PROTOCOL_VERSION if self.hints.is_empty() && self.kem_public.is_empty() => {}
+            CONTACT_CARD_V2
+                if !self.hints.is_empty()
+                    && self.hints.len() <= MAX_CARD_HINTS
+                    && self.kem_public.is_empty() =>
+            {
+                self.hints.iter().try_for_each(|h| validate_onion_hint(h))?;
+            }
+            CONTACT_CARD_V3 if self.hints.len() <= MAX_CARD_HINTS => {
                 self.hints.iter().try_for_each(|h| validate_onion_hint(h))?;
             }
             _ => bail!("unsupported contact version"),
@@ -707,8 +787,8 @@ mod tests {
     }
 
     #[test]
-    fn card_without_hints_is_unchanged_v1() {
-        let card = Identity::generate().contact_card().unwrap();
+    fn classic_card_without_hints_is_unchanged_v1() {
+        let card = Identity::generate().contact_card_classic(&[]).unwrap();
         assert_eq!(card.version, 1);
         let json = serde_json::to_string(&card).unwrap();
         assert!(!json.contains("hints"));
@@ -719,7 +799,7 @@ mod tests {
     #[test]
     fn signed_onion_hint_cannot_be_swapped_stripped_or_added() {
         let id = Identity::generate();
-        let card = id.contact_card_with_hints(&[onion('a')]).unwrap();
+        let card = id.contact_card_classic(&[onion('a')]).unwrap();
         assert_eq!(card.version, 2);
         card.verify().unwrap();
         let back: ContactCard =
@@ -733,11 +813,78 @@ mod tests {
         assert!(stripped.verify().is_err());
         stripped.version = 1;
         assert!(stripped.verify().is_err());
-        let mut added = id.contact_card().unwrap();
+        let mut added = id.contact_card_classic(&[]).unwrap();
         added.hints = vec![onion('a')];
         assert!(added.verify().is_err());
         added.version = 2;
         assert!(added.verify().is_err());
+    }
+
+    #[test]
+    fn default_card_is_v3_and_signature_covers_kem_public_and_hints() {
+        let id = Identity::generate();
+        let card = id.contact_card_with_hints(&[onion('a')]).unwrap();
+        assert_eq!((card.version, card.is_pq()), (3, true));
+        assert_eq!(card.kem_public.len(), 2 * KEM_PUBLIC_BYTES);
+        card.verify().unwrap();
+        assert_eq!(card.kem_public_bytes().unwrap(), id.kem_public().unwrap());
+        let back: ContactCard =
+            serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
+        assert_eq!(back, card);
+        back.verify().unwrap();
+        // Flip one hex nibble of kem_public: signature must fail.
+        let mut flipped = card.clone();
+        let mut chars: Vec<char> = flipped.kem_public.chars().collect();
+        chars[10] = if chars[10] == '0' { '1' } else { '0' };
+        flipped.kem_public = chars.into_iter().collect();
+        assert!(flipped.verify().is_err());
+        // Swapping in another identity's valid KEM key fails too.
+        let mut swapped = card.clone();
+        swapped.kem_public = hex::encode(Identity::generate().kem_public().unwrap());
+        assert!(swapped.verify().is_err());
+        // Stripping the KEM key / downgrading the version fails.
+        let mut stripped = card.clone();
+        stripped.kem_public.clear();
+        assert!(stripped.verify().is_err());
+        stripped.version = 2;
+        assert!(stripped.verify().is_err());
+        let mut as_v2 = card.clone();
+        as_v2.version = 2;
+        assert!(as_v2.verify().is_err());
+        // Hints are still signed under v3.
+        let mut hint = card.clone();
+        hint.hints = vec![onion('b')];
+        assert!(hint.verify().is_err());
+        // Uppercase hex of the same key is rejected (canonical form only).
+        let mut upper = card.clone();
+        upper.kem_public = upper.kem_public.to_uppercase();
+        assert!(upper.verify().is_err());
+        // Classic cards cannot smuggle a KEM key.
+        let mut v1 = id.contact_card_classic(&[]).unwrap();
+        v1.kem_public = card.kem_public.clone();
+        assert!(v1.verify().is_err());
+        // V1/V2/V3 signatures are domain separated.
+        id.contact_card_classic(&[]).unwrap().verify().unwrap();
+        assert!(!id.contact_card_classic(&[]).unwrap().is_pq());
+    }
+
+    #[test]
+    fn kem_keypair_is_deterministic_per_identity_and_differs_across() {
+        let (a, b) = (Identity::generate(), Identity::generate());
+        let (pk1, pk2) = (a.kem_public().unwrap(), a.kem_public().unwrap());
+        assert_eq!(pk1, pk2);
+        assert_eq!(a.kem_keypair().unwrap().sk(), a.kem_keypair().unwrap().sk());
+        assert_ne!(pk1, b.kem_public().unwrap());
+        // Works end to end: encaps to pk, decaps with the derived private key.
+        let kp = a.kem_keypair().unwrap();
+        let (ct, ss) = libcrux_ml_kem::mlkem768::encapsulate(kp.public_key(), [7u8; 32]);
+        assert_eq!(libcrux_ml_kem::mlkem768::decapsulate(kp.private_key(), &ct), ss);
+        // Changing either secret changes the KEM key (both feed the seed).
+        let mut c = Identity::generate();
+        c.signing_secret = a.signing_secret.clone();
+        assert_ne!(c.kem_public().unwrap(), pk1);
+        c.encryption_secret = a.encryption_secret.clone();
+        assert_eq!(c.kem_public().unwrap(), pk1);
     }
 
     #[test]

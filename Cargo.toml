@@ -33,5 +33,8 @@ socket2 = "0.5"
 
 snow = "0.10"
 
+# ML-KEM-768 (FIPS 203): formally verified libcrux implementation.
+libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"] }
+
 # Matrix Olm implementation: reviewed, maintained external cryptographic protocol.
 vodozemac = "=0.10.0"

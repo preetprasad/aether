@@ -7,6 +7,12 @@ pub const PROTOCOL_VERSION: u8 = 1;
 /// Contact-card format that also signs reachability hints (`.onion` addresses).
 /// Cards without hints stay version 1 and are byte-for-byte unchanged.
 pub const CONTACT_CARD_V2: u8 = 2;
+/// Contact-card format that additionally signs an ML-KEM-768 public key
+/// (`kem_public`), making the contact "PQ-pinned". Emitted by default.
+pub const CONTACT_CARD_V3: u8 = 3;
+/// ML-KEM-768 encapsulation key and ciphertext sizes (FIPS 203).
+pub const KEM_PUBLIC_BYTES: usize = 1184;
+pub const KEM_CIPHERTEXT_BYTES: usize = 1088;
 pub const MAX_CARD_HINTS: usize = 4;
 pub const MAX_FRAME_BYTES: usize = 65_536;
 pub const MAX_PLAINTEXT_BYTES: usize = 2_048;
@@ -24,6 +30,17 @@ pub struct ContactCard {
     /// Empty (and omitted from JSON) for version-1 cards.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
+    /// Hex of the 1184-byte ML-KEM-768 static public key. Present (and signed)
+    /// only on version-3 cards; empty and omitted from JSON otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kem_public: String,
+}
+
+impl ContactCard {
+    /// True for a card that carries a signed ML-KEM key (version 3).
+    pub fn is_pq(&self) -> bool {
+        self.version >= CONTACT_CARD_V3
+    }
 }
 
 /// Only ciphertext and visible routing metadata are transmitted or persisted.

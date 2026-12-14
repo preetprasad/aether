@@ -184,8 +184,25 @@ impl LocalStore {
             match self.stored_contact_json(&card.id)? {
                 Some(existing) => {
                     let existing: ContactCard = serde_json::from_str(&existing)?;
+                    if existing.is_pq() && !card.is_pq() {
+                        bail!(
+                            "refusing to downgrade a PQ-pinned contact to a classical (v1/v2) card"
+                        );
+                    }
                     if existing != *card {
-                        bail!("pinned identity already exists with different keys");
+                        // The only allowed change: the same identity and X25519
+                        // key gaining a signed ML-KEM key (v1/v2 -> v3 upgrade).
+                        if existing.is_pq()
+                            || !card.is_pq()
+                            || existing.signing_public != card.signing_public
+                            || existing.encryption_public != card.encryption_public
+                        {
+                            bail!("pinned identity already exists with different keys");
+                        }
+                        self.db.execute(
+                            "UPDATE contacts SET card_json=?2 WHERE id=?1",
+                            params![card.id, json],
+                        )?;
                     }
                 }
                 None => {
@@ -795,6 +812,34 @@ mod tests {
         let cutoff = current_time_ms().unwrap();
         assert_eq!(store.purge_older_than(cutoff).unwrap(), 0);
         assert_eq!(store.counts().unwrap().received, 1);
+    }
+
+    #[test]
+    fn pq_pin_cannot_be_downgraded_but_classic_pin_can_upgrade() {
+        let temp = tempdir().unwrap();
+        let me = Identity::generate();
+        let bob = Identity::generate();
+        let store = LocalStore::open(temp.path(), &me).unwrap();
+        let onion = format!("a{}d.onion:7878", "a".repeat(54));
+        let v2 = bob.contact_card_classic(&[onion]).unwrap();
+        assert_eq!(v2.version, 2);
+        let v1 = bob.contact_card_classic(&[]).unwrap();
+        let v3 = bob.contact_card().unwrap();
+        // Classic pin upgrades to the PQ card for the same keys.
+        store.pin_contact(&v1).unwrap();
+        store.pin_contact(&v3).unwrap();
+        assert_eq!(store.contact(&v3.id).unwrap().unwrap(), v3);
+        // Re-pinning the same v3 is a no-op; v1/v2 over the PQ pin is refused.
+        store.pin_contact(&v3).unwrap();
+        for old in [&v1, &v2] {
+            let err = store.pin_contact(old).unwrap_err().to_string();
+            assert!(err.contains("downgrade"), "{err}");
+        }
+        assert_eq!(store.contact(&v3.id).unwrap().unwrap(), v3);
+        // A v3 card with other keys never replaces anything.
+        let mut other = v3.clone();
+        other.kem_public = bob.contact_card().unwrap().kem_public.replace('0', "1");
+        assert!(store.pin_contact(&other).is_err());
     }
 
     #[test]

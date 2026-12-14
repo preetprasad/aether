@@ -252,7 +252,7 @@ Honesty about limits is part of the design. From [`docs/SECURITY.md`](docs/SECUR
 | Exposure | Status |
 |---|---|
 | Your IP address | **Hidden from the contact over Tor:** with `--tor-proxy` every outbound connection goes through Tor and contacts are reached at `.onion` addresses. Without a proxy, internet (public/DNS) dials are refused unless `--allow-direct-internet`; LAN paths stay direct and show your LAN address. ([`docs/PRIVACY_NETWORK_3_3.md`](docs/PRIVACY_NETWORK_3_3.md)) |
-| Timing and size of traffic | **Partly hidden.** Sizes are padded to 512/2048/8192/32768-byte buckets; opt-in send jitter and sparse cover traffic. A global observer can still correlate timing. |
+| Timing and size of traffic | **Partly hidden.** Sizes are padded to 512/2048/8192/32768-byte buckets; opt-in send jitter, opt-in batching (`--batch-ms`) and sparse cover traffic (by default only on AC power, `--cover-when`). A global observer can still correlate timing. |
 | That two people are talking (traffic analysis) | **Reduced, not eliminated.** Tor hides who connects to whom from local observers, but Tor is not a mixnet: an adversary watching both ends can correlate. |
 | Linking two delivery attempts of the same message | Each attempt runs in a fresh Noise session, so retries share no wire bytes (tested). Per-route inner re-wrapping (TISM) is not built. |
 | Linking your personas or profiles | Separate keys and databases, but a shared IP, listening port or onion address links them. Use one onion per persona. The CLI does not warn about reuse. ([`docs/HIDDEN_PROFILE.md`](docs/HIDDEN_PROFILE.md)) |
@@ -584,6 +584,7 @@ Aether's code follows the Rust-core part. It uses JSON on the wire for now, not 
 | Terminal QR for the card, 12-digit pairing code, safety numbers | **Built** (CLI) |
 | Personas: several identities in one profile directory | **Built**; not a hidden profile |
 | Size padding, opt-in send jitter and cover traffic, minute-rounded timestamps | **Built** |
+| Batch 3: ephemeral listen port by default, `--batch-ms` batching, `--cover-when`, legacy contact files overwritten before removal, desktop app dials through `AETHER_TOR_PROXY` | **Built** ([details](docs/PRIVACY_BATCH3_CODE.md)) |
 | Panic wipe, retention purge, Keychain pepper (macOS) | **Built** |
 | Embedded Tor (arti) | Not built; see [`docs/ARTI_EVALUATION.md`](docs/ARTI_EVALUATION.md) |
 | Tauri desktop app with embedded engine | **Built**; GUI acceptance on two machines pending |
@@ -810,6 +811,8 @@ Checked across machines on 10 December 2026: a macOS host, an Ubuntu 24.04 aarch
 Details: [`docs/VERIFICATION_3_2_NATIVE_MACOS.md`](docs/VERIFICATION_3_2_NATIVE_MACOS.md).
 
 Checked over the live Tor network on 14 December 2026 (Ubuntu 24.04 VM, Tor 0.4.9.11, Alice and Bob each behind their own v3 onion service): [`scripts/vm/tor-onion-real-test.sh`](scripts/vm/tor-onion-real-test.sh) passes 18 of 18. Messages and replies are delivered onion to onion with signed receipts, an offline message is queued and later flushed, `strace` shows the sender connects only to the local Tor SOCKS port, cover traffic goes only through Tor, and an onion address carried in a signed contact card is used without any manual route (a card with a tampered onion is refused). The runs found and fixed three real bugs (dial and outer timeouts too short for Tor circuits; stored `.onion` routes rejected). Both peers share one Tor daemon, so this tests the Tor path, not anonymity. Details: [`docs/PRIVACY_NETWORK_3_3.md`](docs/PRIVACY_NETWORK_3_3.md).
+
+Batch 3 changes (ephemeral port, batching, cover policy, contact-file overwrite, desktop Tor proxy) pass the unit tests and the release gate, and the live Tor test passes 18 of 18 on that build. The batching test checks the release-time arithmetic only; no test yet sends two real messages and checks they leave together.
 
 Batch 2 features (signed onion hint, QR and 12-digit pairing code, `safety-number --short`, personas) are covered by unit tests in `aether-core` and `aether-peer` and by `examples/onion-hint-smoke.sh`, `examples/pairing-qr-smoke.sh` and `examples/personas.sh`. [`docs/ATTACKS.md`](docs/ATTACKS.md) maps each attack to its test.
 

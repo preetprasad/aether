@@ -60,7 +60,7 @@ kill "$BPID"; pkill -f -- "--dir $ROOT/bob"; wait "$BPID" 2>/dev/null
 c alice --tor-proxy $T add-route --dir "$ROOT/alice" --to "$BO" --name onion --transport tcp --address "$BON" >"$ROOT/ar.log" 2>&1 && ok "add-route accepted .onion with proxy" || no "add-route .onion failed: $(tr '\n' ' ' < "$ROOT/ar.log")"
 c bob --tor-proxy $T add-route --dir "$ROOT/bob" --to "$A" --name onion --transport tcp --address "$AON" >"$ROOT/ar2.log" 2>&1 || echo "   bob add-route: $(tr '\n' ' ' < "$ROOT/ar2.log")"
 if c alice add-route --dir "$ROOT/alice" --to "$BO" --name bad --transport tcp --address "$BON" >/dev/null 2>&1; then no "add-route .onion accepted WITHOUT proxy"; else ok "add-route .onion refused without proxy"; fi
-strace -f -qq -e trace=connect -o "$ROOT/bobrun.strace" "$B" --passphrase-file "$ROOT/bob.pass" --tor-proxy $T run --dir "$ROOT/bob" --bind 127.0.0.1:27878 --cover-ms 1500 >"$ROOT/bobrun.log" 2>&1 & BPID=$!; PIDS+=($BPID); sleep 2
+strace -f -qq -e trace=connect -o "$ROOT/bobrun.strace" "$B" --passphrase-file "$ROOT/bob.pass" --tor-proxy $T run --dir "$ROOT/bob" --bind 127.0.0.1:27878 --cover-ms 1500 --cover-when always >"$ROOT/bobrun.log" 2>&1 & BPID=$!; PIDS+=($BPID); sleep 2
 printf 'via stored onion route' | c alice --tor-proxy $T send-ratchet --dir "$ROOT/alice" --to "$BO" >"$ROOT/s5.log" 2>&1
 # send-ratchet without --peer only queues; flush uses the stored .onion route
 c alice --tor-proxy $T flush-ratchet --dir "$ROOT/alice" --to "$BO" >>"$ROOT/s5.log" 2>&1
@@ -68,7 +68,7 @@ c bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'via stored onion route' && ok "
 before=$(c alice inbox-ratchet --dir "$ROOT/alice" | wc -l); sleep 20
 after=$(c alice inbox-ratchet --dir "$ROOT/alice" | wc -l)
 NTOR=$(grep -c 'htons(9050)' "$ROOT/bobrun.strace"); NOTHER=$(grep 'sa_family=AF_INET' "$ROOT/bobrun.strace" | grep -vc 'htons(9050), sin_addr=inet_addr("127.0.0.1")')
-echo "   Bob (run --cover-ms 1500) in ~20 s: $NTOR connects to Tor, $NOTHER other inet connects"
+echo "   Bob (run --cover-ms 1500 --cover-when always) in ~20 s: $NTOR connects to Tor, $NOTHER other inet connects"
 [ "$NTOR" -ge 5 ] && [ "$NOTHER" -eq 0 ] && ok "cover traffic flows only through Tor ($NTOR streams in ~20 s)" || no "cover: tor=$NTOR other=$NOTHER"
 [ "$before" = "$after" ] && ok "cover frames over Tor stored nothing in Alice's inbox" || no "Alice inbox changed under cover traffic"
 # NOTE: both peers share one VM and one Tor daemon: this is a functional test of

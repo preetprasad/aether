@@ -54,7 +54,7 @@ and `aether-bob/` (7878 to 127.0.0.1:27878). Alice and Bob each listen only on
 loopback; every message crosses the live Tor network to the other's onion.
 Both peers share one VM and one Tor daemon, so this is a functional test of
 the Tor path, not an anonymity measurement; the IP-hiding evidence is the
-`strace` check. Final result on 2026-12-14: 15 passed, 0 failed.
+`strace` check. Final result on 2026-12-14: 18 passed, 0 failed.
 
 - `.onion` without `--tor-proxy` is refused before any network I/O.
 - Alice to Bob's onion: delivered with a verified signed receipt (5-14 s on a
@@ -68,6 +68,10 @@ the Tor path, not an anonymity measurement; the IP-hiding evidence is the
 - Bob under `run --cover-ms 1500`: about 8 connects to the Tor SOCKS port in
   20 s and no other connects; Alice's inbox is unchanged by cover frames.
 - v1 `send` is refused without `--allow-legacy-v1`.
+- Dave's v2 card advertises his onion with `card --onion`; Alice imports it
+  and `send-ratchet` plus `flush-ratchet` reach Dave over that onion with no
+  `add-route`. A copy of the card with one onion character changed fails the
+  signature check and is refused.
 
 The live runs found three real bugs, all fixed with tests:
 
@@ -224,4 +228,4 @@ locally. UDP routes remain numeric.
 - `cargo fmt --all -- --check`: clean. `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - `cargo test --workspace --all-targets`: 135 passed, 0 failed.
 - `examples/*.sh` (Parallels scripts skipped): 24 passed.
-- Real Tor test above: 15 passed, 0 failed.
+- Real Tor test above: 18 passed, 0 failed.

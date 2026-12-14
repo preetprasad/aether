@@ -47,7 +47,7 @@ printf 'hi Alice, reply via your onion' | c bob --tor-proxy $T send-ratchet --di
 c alice inbox-ratchet --dir "$ROOT/alice" | grep -q 'reply via your onion' && ok "Bob->Alice reply delivered via Alice's onion" || no "reply failed: $(tail -1 "$ROOT/s2.log")"
 
 # 4. offline queue: Bob down, Alice queues; Bob up, flush delivers
-kill "$BPID"; wait "$BPID" 2>/dev/null; sleep 1; pgrep -f "listen --dir $ROOT/bob" >/dev/null && no "Bob still running" || echo "   Bob stopped"
+kill "$BPID"; pkill -f -- "--dir $ROOT/bob"; wait "$BPID" 2>/dev/null; sleep 1; pgrep -f "listen --dir $ROOT/bob" >/dev/null && no "Bob still running" || echo "   Bob stopped"
 printf 'sent while Bob offline' | c alice --tor-proxy $T send-ratchet --dir "$ROOT/alice" --to "$BO" --peer "$BON" >"$ROOT/s3.log" 2>&1
 c alice status-ratchet --dir "$ROOT/alice" | grep -q '1 queued' && ok "offline: message queued ($(c alice status-ratchet --dir "$ROOT/alice"))" || no "offline queue: $(c alice status-ratchet --dir "$ROOT/alice") / $(tail -1 "$ROOT/s3.log")"
 listen bob 27878; BPID=$LPID; sleep 2
@@ -56,7 +56,7 @@ c alice status-ratchet --dir "$ROOT/alice" | grep -q '0 queued, 2 delivered' && 
 c bob inbox-ratchet --dir "$ROOT/bob" | grep -q 'sent while Bob offline' && ok "Bob received queued message" || no "Bob missing queued message"
 
 # 5. documented path: add-route .onion + `run` with cover traffic over Tor
-kill "$BPID"; wait "$BPID" 2>/dev/null
+kill "$BPID"; pkill -f -- "--dir $ROOT/bob"; wait "$BPID" 2>/dev/null
 c alice --tor-proxy $T add-route --dir "$ROOT/alice" --to "$BO" --name onion --transport tcp --address "$BON" >"$ROOT/ar.log" 2>&1 && ok "add-route accepted .onion with proxy" || no "add-route .onion failed: $(tr '\n' ' ' < "$ROOT/ar.log")"
 c bob --tor-proxy $T add-route --dir "$ROOT/bob" --to "$A" --name onion --transport tcp --address "$AON" >"$ROOT/ar2.log" 2>&1 || echo "   bob add-route: $(tr '\n' ' ' < "$ROOT/ar2.log")"
 if c alice add-route --dir "$ROOT/alice" --to "$BO" --name bad --transport tcp --address "$BON" >/dev/null 2>&1; then no "add-route .onion accepted WITHOUT proxy"; else ok "add-route .onion refused without proxy"; fi
@@ -76,5 +76,28 @@ echo "   Bob (run --cover-ms 1500) in ~20 s: $NTOR connects to Tor, $NOTHER othe
 
 # 6. legacy v1 refused without --allow-legacy-v1
 if printf x | c alice send --dir "$ROOT/alice" --to "$BO" --peer 127.0.0.1:27878 >"$ROOT/v1.log" 2>&1; then no "v1 send accepted without flag"; else ok "v1 refused: $(tail -1 "$ROOT/v1.log" | cut -c1-100)"; fi
+
+
+# 7. onion hint inside the signed card (no add-route): Dave advertises the
+#    "bob" onion (-> 127.0.0.1:27878) in his card and listens behind it.
+kill "$BPID" 2>/dev/null; pkill -f -- "--dir $ROOT/bob"; wait "$BPID" 2>/dev/null; pkill -f "listen --dir $ROOT/bob" 2>/dev/null; sleep 1
+printf 'tor test dave\n' >"$ROOT/dave.pass"; chmod 600 "$ROOT/dave.pass"
+c dave init --dir "$ROOT/dave" >/dev/null
+c dave card --dir "$ROOT/dave" --onion "$BON" --output "$ROOT/dave.json" >"$ROOT/dc.log" 2>&1 || no "card --onion: $(tr '\n' ' ' <"$ROOT/dc.log")"
+D="$(id_of "$ROOT/dave.json")"
+c dave add-contact --dir "$ROOT/dave" --file "$ROOT/alice.json" --expect-fingerprint "$A" >/dev/null
+c alice --tor-proxy $T add-contact --dir "$ROOT/alice" --file "$ROOT/dave.json" --expect-fingerprint "$D" >"$ROOT/ac.log" 2>&1 && ok "Alice imported Dave's v2 card with onion hint" || no "import hinted card: $(tr '\n' ' ' <"$ROOT/ac.log")"
+"$B" --passphrase-file "$ROOT/dave.pass" listen --dir "$ROOT/dave" --bind 127.0.0.1:27878 >>"$ROOT/dave.log" 2>&1 & PIDS+=($!); sleep 1
+printf 'reached you via your card onion' | c alice --tor-proxy $T send-ratchet --dir "$ROOT/alice" --to "$D" >"$ROOT/s7.log" 2>&1
+c alice --tor-proxy $T flush-ratchet --dir "$ROOT/alice" --to "$D" >>"$ROOT/s7.log" 2>&1
+c dave inbox-ratchet --dir "$ROOT/dave" | grep -q 'via your card onion' && ok "delivered over the onion taken from the signed card (no add-route)" || no "hint route send: $(tail -2 "$ROOT/s7.log" | tr '\n' ' ')"
+# tamper: change one hint character -> import must be refused
+python3 - "$ROOT/dave.json" "$ROOT/dave-bad.json" <<'PY'
+import json,sys
+c=json.load(open(sys.argv[1])); h=c["hints"][0]; c["hints"][0]=("b" if h[0]!="b" else "c")+h[1:]
+json.dump(c,open(sys.argv[2],"w"))
+PY
+printf 'tor test eve\n' >"$ROOT/eve.pass"; chmod 600 "$ROOT/eve.pass"; c eve init --dir "$ROOT/eve" >/dev/null
+if c eve --tor-proxy $T add-contact --dir "$ROOT/eve" --file "$ROOT/dave-bad.json" --expect-fingerprint "$D" >/dev/null 2>&1; then no "tampered onion hint accepted"; else ok "card with tampered onion hint refused"; fi
 
 echo "== RESULT: $pass passed, $fail failed"

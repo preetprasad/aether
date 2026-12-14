@@ -192,3 +192,7 @@ contact is rejected while one from a classically pinned contact still works; res
 correct X25519 secret but wrong KEM key fails; demux cases. `aether-core`: KEM key determinism
 and per-identity difference; v3 signature covers `kem_public` and hints. `aether-storage` and
 `aether-peer`: v1/v2 import over a PQ pin refused, v1 to v3 upgrade allowed.
+
+## Live check
+
+On 2026-12-14 `scripts/vm/tor-onion-real-test.sh` passed 18 of 18 over the live Tor network on this build (commit `6ec8b7b`). The test creates fresh cards, which are version 3, so every connection in it used the hybrid handshake.

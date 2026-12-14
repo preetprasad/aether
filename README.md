@@ -154,7 +154,7 @@ v2 is never silently downgraded to v1, and the two formats are never mixed.
 
 ### 3.9 Noise IK: authenticating the connection itself
 
-Before any message is sent over TCP, the two devices run a **Noise IK** handshake (`Noise_IK_25519_ChaChaPoly_BLAKE2s`, via the `snow` crate). It uses only the keys they have already pinned for each other. There is no certificate authority. The receiver checks the initiator's key against its pinned contacts **before** completing the handshake, so unknown devices are rejected. Everything after the handshake is encrypted and authenticated again at the transport level. Message envelopes, ratchet packets and receipts all travel inside it. Sessions have idle timeouts and are rotated periodically.
+Before any message is sent over TCP, the two devices run a **Noise IK** handshake (`Noise_IK_25519_ChaChaPoly_BLAKE2s`, via the `snow` crate). It uses only the keys they have already pinned for each other. There is no certificate authority. The receiver checks the initiator's key against its pinned contacts **before** completing the handshake, so unknown devices are rejected. When both sides hold v3 contact cards the handshake is hybrid post-quantum (`Noise_IKpsk0+psk2` with ML-KEM-768, see `docs/PQ_TRANSPORT.md`) and a downgrade to classical IK is refused. Everything after the handshake is encrypted and authenticated again at the transport level. Message envelopes, ratchet packets and receipts all travel inside it. Sessions have idle timeouts and are rotated periodically.
 
 ### 3.10 Immutable envelopes and "encrypt once"
 
@@ -581,7 +581,7 @@ Aether's code follows the Rust-core part. It uses JSON on the wire for now, not 
 | Local-only metrics and delivery profiling | **Built** |
 | Tor transport through an external SOCKS5 proxy; fail-closed `.onion` routes | **Built**; live Tor test 18/18 |
 | Signed onion hint in the contact card (`card --onion`) | **Built** |
-| Terminal QR for the card, 12-digit pairing code, safety numbers | **Built** (CLI) |
+| Terminal QR for the fingerprint, 12-digit pairing code, safety numbers | **Built** (CLI) |
 | Personas: several identities in one profile directory | **Built**; not a hidden profile |
 | Size padding, opt-in send jitter and cover traffic, minute-rounded timestamps | **Built** |
 | Batch 3: ephemeral listen port by default, `--batch-ms` batching, `--cover-when`, legacy contact files overwritten before removal, desktop app dials through `AETHER_TOR_PROXY` | **Built** ([details](docs/PRIVACY_BATCH3_CODE.md)) |
@@ -657,7 +657,7 @@ Do this on each device, with its own profile folder (`alice` on one, `bob` on th
    aether-cli add-contact --dir ./alice --file bob.json --expect-fingerprint <bob's 64-hex fingerprint>
    ```
 
-   In person you have two shorter options. Run `aether-cli card --dir ./alice --qr` to show your card as a QR code. Then run `aether-cli safety-number --dir ./alice --file bob.json --short` on both devices and read the 12-digit code to each other; pin with `add-contact ... --expect-pairing-code "NNNN NNNN NNNN"`. The code is about 40 bits, so use it only face to face. Over any other channel, compare the full 60-digit safety number (`safety-number` without `--short`, then `--expect-safety-number`).
+   In person you have two shorter options. Run `aether-cli card --dir ./alice --qr` to show your fingerprint as a QR code (the card itself, with its post-quantum key, is too large for a QR; send the card file separately and pin it with `--expect-fingerprint`). Then run `aether-cli safety-number --dir ./alice --file bob.json --short` on both devices and read the 12-digit code to each other; pin with `add-contact ... --expect-pairing-code "NNNN NNNN NNNN"`. The code is about 40 bits, so use it only face to face. Over any other channel, compare the full 60-digit safety number (`safety-number` without `--short`, then `--expect-safety-number`).
 
    To be reachable over Tor, create the card with your onion address: `aether-cli card --dir ./alice --onion <name>.onion:7878 --output alice.json`. Your contact imports it with `--tor-proxy` set and no `add-route`. To use a different identity per contact, run `aether-cli persona new --dir ./alice --name bob-only` and add `--persona bob-only` to later commands. See [`docs/HIDDEN_PROFILE.md`](docs/HIDDEN_PROFILE.md) for what personas do not hide.
 

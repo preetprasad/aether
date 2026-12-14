@@ -8,6 +8,8 @@
 //! and CGNAT IP literals are allowed. Public IPs and DNS names are refused
 //! unless the user opted in with `--allow-direct-internet`.
 use anyhow::{bail, Context, Result};
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
@@ -72,7 +74,7 @@ fn check_direct(host: &str) -> Result<()> {
     )
 }
 
-/// Route all outbound TCP through this SOCKS5 proxy (no authentication).
+/// Route all outbound TCP through this SOCKS5 proxy (RFC 1929 isolation token).
 /// May be set once per process; a conflicting second value is an error.
 pub fn set_tor_proxy(proxy: SocketAddr) -> Result<()> {
     if *PROXY.get_or_init(|| proxy) != proxy {
@@ -169,7 +171,29 @@ pub async fn connect(address: &str, deadline: Duration) -> Result<TcpStream> {
         .context("TCP dial timed out")?
 }
 
-/// RFC 1928 CONNECT with the domain-name address type, no-auth method only.
+/// Per-process random mixed into every isolation password, so a restarted
+/// process never shares a Tor circuit with its previous run.
+static ISOLATION_SALT: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// RFC 1929 credentials used purely as a Tor stream-isolation token (Tor's
+/// default `IsolateSOCKSAuth` gives each distinct pair its own circuit); they
+/// are not secrets. Same destination in one process gives the same pair.
+fn isolation_credentials(host: &str, port: u16) -> (&'static str, String) {
+    let salt = ISOLATION_SALT.get_or_init(|| {
+        let mut salt = [0u8; 32];
+        OsRng.fill_bytes(&mut salt);
+        salt
+    });
+    let mut hash = Sha256::new();
+    hash.update(b"AETHER_SOCKS_ISOLATION_V1");
+    hash.update(salt);
+    hash.update(format!("{host}:{port}"));
+    ("aether", hex::encode(&hash.finalize()[..16]))
+}
+
+/// RFC 1928 CONNECT with the domain-name address type. Offers only method
+/// 0x02 (RFC 1929 username/password, an isolation token: see
+/// [`isolation_credentials`]) and fails closed if the proxy refuses it.
 /// The hostname is resolved by the proxy, never locally.
 pub async fn socks5_connect(proxy: SocketAddr, host: &str, port: u16) -> Result<TcpStream> {
     let name = host.as_bytes();
@@ -179,11 +203,21 @@ pub async fn socks5_connect(proxy: SocketAddr, host: &str, port: u16) -> Result<
     let mut tcp = TcpStream::connect(proxy)
         .await
         .with_context(|| format!("cannot reach SOCKS5 proxy {proxy}"))?;
-    tcp.write_all(&[5, 1, 0]).await?;
+    tcp.write_all(&[5, 1, 2]).await?;
     let mut reply = [0u8; 2];
     tcp.read_exact(&mut reply).await?;
-    if reply != [5, 0] {
-        bail!("SOCKS5 proxy refused the no-authentication method");
+    if reply != [5, 2] {
+        bail!("SOCKS5 proxy refused username/password authentication (needed for Tor stream isolation)");
+    }
+    let (user, pass) = isolation_credentials(host, port);
+    let mut auth = vec![1, user.len() as u8];
+    auth.extend_from_slice(user.as_bytes());
+    auth.push(pass.len() as u8);
+    auth.extend_from_slice(pass.as_bytes());
+    tcp.write_all(&auth).await?;
+    tcp.read_exact(&mut reply).await?;
+    if reply != [1, 0] {
+        bail!("SOCKS5 proxy rejected the isolation credentials");
     }
     let mut request = vec![5, 1, 0, 3, name.len() as u8];
     request.extend_from_slice(name);
@@ -307,16 +341,93 @@ mod tests {
         assert!(format!("{err:#}").contains("SOCKS5"));
     }
 
+    /// Fake-server side of the method negotiation and RFC 1929 sub-negotiation;
+    /// returns (username, password) after accepting them.
+    async fn read_auth(s: &mut TcpStream) -> (Vec<u8>, Vec<u8>) {
+        let mut greet = [0u8; 3];
+        s.read_exact(&mut greet).await.unwrap();
+        assert_eq!(greet, [5, 1, 2], "only method 0x02 is offered");
+        s.write_all(&[5, 2]).await.unwrap();
+        let mut ver = [0u8; 2];
+        s.read_exact(&mut ver).await.unwrap();
+        assert_eq!(ver[0], 1, "RFC 1929 sub-negotiation version");
+        let mut user = vec![0u8; usize::from(ver[1])];
+        s.read_exact(&mut user).await.unwrap();
+        let plen = s.read_u8().await.unwrap();
+        let mut pass = vec![0u8; usize::from(plen)];
+        s.read_exact(&mut pass).await.unwrap();
+        s.write_all(&[1, 0]).await.unwrap();
+        (user, pass)
+    }
+
+    /// One fake proxy connection per dial; returns the credentials it saw.
+    async fn dial_and_capture(host: &'static str, port: u16) -> (Vec<u8>, Vec<u8>) {
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = proxy.accept().await.unwrap();
+            let creds = read_auth(&mut s).await;
+            let mut head = [0u8; 5];
+            s.read_exact(&mut head).await.unwrap();
+            let mut rest = vec![0u8; usize::from(head[4]) + 2];
+            s.read_exact(&mut rest).await.unwrap();
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            creds
+        });
+        socks5_connect(addr, host, port).await.unwrap();
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn socks5_auth_token_isolates_destinations_not_repeats() {
+        let (u1, p1) = dial_and_capture("a.onion", 7878).await;
+        let (u2, p2) = dial_and_capture("a.onion", 7878).await;
+        let (_, p3) = dial_and_capture("b.onion", 7878).await;
+        let (_, p4) = dial_and_capture("a.onion", 7879).await;
+        assert_eq!(u1, b"aether");
+        assert_eq!(
+            (&u1, &p1),
+            (&u2, &p2),
+            "same destination, same circuit token"
+        );
+        assert!(p1 != p3 && p1 != p4 && p3 != p4, "each destination differs");
+        assert_eq!(p1.len(), 32);
+        // Matches the documented formula, including the per-process salt.
+        let mut h = Sha256::new();
+        h.update(b"AETHER_SOCKS_ISOLATION_V1");
+        h.update(ISOLATION_SALT.get().unwrap());
+        h.update(b"a.onion:7878");
+        assert_eq!(p1, hex::encode(&h.finalize()[..16]).into_bytes());
+    }
+
+    #[tokio::test]
+    async fn socks5_fails_closed_when_proxy_refuses_password_auth() {
+        for chosen in [0u8, 0xFF] {
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = proxy.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut s, _) = proxy.accept().await.unwrap();
+                let mut greet = [0u8; 3];
+                s.read_exact(&mut greet).await.unwrap();
+                s.write_all(&[5, chosen]).await.unwrap();
+                // Nothing further (no CONNECT) may arrive.
+                let mut rest = Vec::new();
+                s.read_to_end(&mut rest).await.unwrap();
+                rest
+            });
+            let e = socks5_connect(addr, "a.onion", 1).await.unwrap_err();
+            assert!(e.to_string().contains("username/password"), "{e}");
+            assert!(server.await.unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn socks5_handshake_sends_domain_name_and_port() {
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = proxy.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut s, _) = proxy.accept().await.unwrap();
-            let mut greet = [0u8; 3];
-            s.read_exact(&mut greet).await.unwrap();
-            assert_eq!(greet, [5, 1, 0]);
-            s.write_all(&[5, 0]).await.unwrap();
+            read_auth(&mut s).await;
             let mut head = [0u8; 5];
             s.read_exact(&mut head).await.unwrap();
             assert_eq!(&head[..4], &[5, 1, 0, 3]);

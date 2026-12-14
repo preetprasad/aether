@@ -7,7 +7,12 @@ anonymity guarantee.
 ## 1. Tor transport (hide your IP)
 
 Aether does not bundle or install Tor. It speaks plain SOCKS5 (RFC 1928,
-CONNECT, domain-name address type, no authentication) to a proxy you run.
+CONNECT, domain-name address type) to a proxy you run. It offers only method 0x02
+(RFC 1929 username/password) and fails closed if the proxy refuses it. The pair is a
+stream-isolation token, not a secret: username `aether`, password = hex of the first 16 bytes
+of SHA256("AETHER_SOCKS_ISOLATION_V1" || per-process random 32 bytes || `host:port`). Tor's
+default `IsolateSOCKSAuth` then gives each destination its own circuit, and a restarted
+process gets fresh circuits. A proxy that only accepts no-auth SOCKS5 will not work.
 
 ```
 aether-cli --tor-proxy 127.0.0.1:9050 run --dir alice --bind 127.0.0.1:7878
@@ -207,7 +212,8 @@ locally. UDP routes remain numeric.
 
 - Tor is third-party volunteer infrastructure. Exit/guard compromise and
   traffic confirmation by an observer of both ends are not prevented.
-  The SOCKS5 client has no stream isolation or authentication.
+  Streams are isolated per destination (see section 1), but a custom proxy that ignores
+  SOCKS credentials gives no isolation.
 - A global passive observer can still correlate timing and volume. Padding
   hides size only within a bucket; cover traffic here is sparse, one small frame
   to one contact, and does not mimic real traffic patterns. Hiding presence

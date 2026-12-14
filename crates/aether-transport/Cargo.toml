@@ -9,7 +9,9 @@ aether-session = { path = "../aether-session" }
 aether-core = { path = "../aether-core" }
 anyhow.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 rand_core.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

@@ -17,23 +17,40 @@ fn tempdir() -> std::io::Result<tempfile::TempDir> {
         .tempdir()
 }
 
-/// Minimal no-auth SOCKS5 server: records each requested hostname and forwards
+/// Minimal SOCKS5 server (RFC 1929 only, like Tor with isolation): records each requested hostname and forwards
 /// every connection to `target`, whatever name was asked for.
-async fn fake_socks5(listener: TcpListener, target: String, seen: Arc<Mutex<Vec<String>>>) {
+async fn fake_socks5(
+    listener: TcpListener,
+    target: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    tokens: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+) {
     loop {
         let (mut client, _) = listener.accept().await.unwrap();
-        let (target, seen) = (target.clone(), seen.clone());
+        let (target, seen, tokens) = (target.clone(), seen.clone(), tokens.clone());
         tokio::spawn(async move {
             let mut greet = [0u8; 3];
             client.read_exact(&mut greet).await?;
-            client.write_all(&[5, 0]).await?;
+            assert_eq!(greet, [5, 1, 2], "RFC 1929 method only");
+            client.write_all(&[5, 2]).await?;
+            let mut auth = [0u8; 2];
+            client.read_exact(&mut auth).await?;
+            assert_eq!(auth[0], 1);
+            let mut user = vec![0u8; usize::from(auth[1])];
+            client.read_exact(&mut user).await?;
+            assert_eq!(user, b"aether");
+            let plen = client.read_u8().await?;
+            let mut pass = vec![0u8; usize::from(plen)];
+            client.read_exact(&mut pass).await?;
+            client.write_all(&[1, 0]).await?;
             let mut head = [0u8; 5];
             client.read_exact(&mut head).await?;
             assert_eq!(&head[..4], &[5, 1, 0, 3], "CONNECT with domain-name type");
             let mut rest = vec![0u8; usize::from(head[4]) + 2];
             client.read_exact(&mut rest).await?;
             let name = String::from_utf8(rest[..rest.len() - 2].to_vec()).unwrap();
-            seen.lock().unwrap().push(name);
+            seen.lock().unwrap().push(name.clone());
+            tokens.lock().unwrap().push((name, pass));
             let mut upstream = TcpStream::connect(&target).await?;
             client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
@@ -65,7 +82,13 @@ async fn v2_message_with_signed_receipt_is_delivered_through_socks5_proxy() -> R
     let socks = TcpListener::bind("127.0.0.1:0").await?;
     let seen = Arc::new(Mutex::new(Vec::new()));
     proxy::set_tor_proxy(socks.local_addr()?)?;
-    tokio::spawn(fake_socks5(socks, bob_addr.clone(), seen.clone()));
+    let tokens = Arc::new(Mutex::new(Vec::new()));
+    tokio::spawn(fake_socks5(
+        socks,
+        bob_addr.clone(),
+        seen.clone(),
+        tokens.clone(),
+    ));
 
     // The .onion name is only ever given to the proxy, never resolved locally.
     let onion = "bobhiddenserviceexample.onion:7878";
@@ -105,6 +128,12 @@ async fn v2_message_with_signed_receipt_is_delivered_through_socks5_proxy() -> R
         "prekey fetch + message both proxied"
     );
 
+    // Both dials went to one destination: one isolation token, 16 bytes hex.
+    {
+        let t = tokens.lock().unwrap();
+        assert!(t.len() == 2 && t[0] == t[1] && t[0].1.len() == 32);
+    }
+
     // A stored hostname tcp route (no override) is dialled through the proxy:
     // the route table accepts host:port and prekey bootstrap reads it from there.
     // Carol has no cached prekey, so alice must dial; the fake proxy forwards to
@@ -128,6 +157,10 @@ async fn v2_message_with_signed_receipt_is_delivered_through_socks5_proxy() -> R
     let n = seen.lock().unwrap().len();
     let _ = connect_numeric(&bob_addr).await;
     assert_eq!(seen.lock().unwrap().len(), n + 1);
+    // A different destination never shares the first destination's token.
+    let t = tokens.lock().unwrap();
+    assert_ne!(t[0].1, t.last().unwrap().1);
+    drop(t);
     assert!(
         aether_transport::send_udp("127.0.0.1:9", &packet_env(&bob_card)?, &bob_card)
             .await

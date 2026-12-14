@@ -32,7 +32,7 @@ async fn classical_handshake_needs_the_opt_in_on_both_sides() {
         Framed::new(TcpStream::connect(addr).await.unwrap(), codec()),
         &[0x55; 96],
         &bob,
-        &[alice_classic.clone()],
+        std::slice::from_ref(&alice_classic),
     )
     .await
     .err()

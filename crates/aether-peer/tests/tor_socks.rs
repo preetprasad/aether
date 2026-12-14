@@ -17,13 +17,15 @@ fn tempdir() -> std::io::Result<tempfile::TempDir> {
         .tempdir()
 }
 
+type Tokens = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 /// Minimal SOCKS5 server (RFC 1929 only, like Tor with isolation): records each requested hostname and forwards
 /// every connection to `target`, whatever name was asked for.
 async fn fake_socks5(
     listener: TcpListener,
     target: String,
     seen: Arc<Mutex<Vec<String>>>,
-    tokens: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    tokens: Tokens,
 ) {
     loop {
         let (mut client, _) = listener.accept().await.unwrap();
@@ -158,9 +160,10 @@ async fn v2_message_with_signed_receipt_is_delivered_through_socks5_proxy() -> R
     let _ = connect_numeric(&bob_addr).await;
     assert_eq!(seen.lock().unwrap().len(), n + 1);
     // A different destination never shares the first destination's token.
-    let t = tokens.lock().unwrap();
-    assert_ne!(t[0].1, t.last().unwrap().1);
-    drop(t);
+    {
+        let t = tokens.lock().unwrap();
+        assert_ne!(t[0].1, t.last().unwrap().1);
+    }
     assert!(
         aether_transport::send_udp("127.0.0.1:9", &packet_env(&bob_card)?, &bob_card)
             .await

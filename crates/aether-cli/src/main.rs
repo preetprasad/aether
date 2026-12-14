@@ -592,6 +592,27 @@ fn require_legacy_v1(allowed: bool, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// With a Tor proxy, an onion service must forward to loopback: a listener on
+/// a public or LAN address ties the identity to that IP. Refuse it unless the
+/// user opted in with --allow-direct-internet. Hostnames are refused too (an
+/// IP literal is required to check them).
+fn require_loopback_bind(bind: &str, tor: bool, allow_direct: bool) -> Result<()> {
+    if !tor || allow_direct {
+        return Ok(());
+    }
+    let loopback = bind
+        .parse::<SocketAddr>()
+        .is_ok_and(|a| a.ip().to_canonical().is_loopback());
+    if !loopback {
+        bail!(
+            "refusing --bind {bind} with a Tor proxy: a non-loopback listener links your identity \
+             to this machine's IP address. Bind 127.0.0.1 (or ::1) and point the onion service at \
+             it, or pass --allow-direct-internet (AETHER_ALLOW_DIRECT_INTERNET=1) to accept that"
+        );
+    }
+    Ok(())
+}
+
 fn load_profile(dir: &Path, passphrase_file: Option<&Path>) -> Result<Profile> {
     let pass = ask_passphrase(passphrase_file, false)?;
     Profile::load(dir, pass.as_str())
@@ -1204,6 +1225,11 @@ async fn main() -> Result<()> {
             batch_ms,
             retention_secs,
         } => {
+            require_loopback_bind(
+                &bind,
+                tor_proxy.is_some(),
+                aether_transport::proxy::allow_direct_internet(),
+            )?;
             if !lan_discovery && discovery_target.is_some() {
                 bail!("--discovery-target requires --lan-discovery");
             }
@@ -1350,6 +1376,11 @@ async fn main() -> Result<()> {
             );
         }
         Command::Listen { dir, bind } => {
+            require_loopback_bind(
+                &bind,
+                tor_proxy.is_some(),
+                aether_transport::proxy::allow_direct_internet(),
+            )?;
             let profile = load_profile(&dir, password_file)?;
             listen(profile, &bind).await?;
         }
@@ -1480,5 +1511,33 @@ mod bind_tests {
             bind(&["a", "run", "--dir", "d", "--bind", "127.0.0.1:7878"]),
             "127.0.0.1:7878"
         );
+    }
+
+    #[test]
+    fn tor_proxy_refuses_non_loopback_bind_without_allow_direct_internet() {
+        for ok in [
+            "127.0.0.1:0",
+            "127.5.5.5:80",
+            "[::1]:7878",
+            "[::ffff:127.0.0.1]:1",
+        ] {
+            assert!(require_loopback_bind(ok, true, false).is_ok(), "{ok}");
+        }
+        for bad in [
+            "0.0.0.0:7878",
+            "[::]:7878",
+            "192.168.1.5:1",
+            "8.8.8.8:1",
+            "localhost:80",
+            "garbage",
+        ] {
+            let e = require_loopback_bind(bad, true, false)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("--allow-direct-internet"), "{e}");
+            // No Tor proxy, or the explicit opt-in: allowed as before.
+            assert!(require_loopback_bind(bad, false, false).is_ok(), "{bad}");
+            assert!(require_loopback_bind(bad, true, true).is_ok(), "{bad}");
+        }
     }
 }

@@ -208,6 +208,13 @@ locally. UDP routes remain numeric.
   not run by someone else. A later card with a different hint for the same identity is
   refused as a different card ("different keys"); remove the contact to re-pin.
 
+## Listener bind with Tor
+
+With `--tor-proxy`, `listen` and `run` refuse any `--bind` that is not loopback (127.0.0.0/8
+or `::1`) unless `--allow-direct-internet` is given. The onion service should forward to a
+loopback port; a public or LAN listener would tie your identity to that IP address. Test:
+`aether-cli` `bind_tests::tor_proxy_refuses_non_loopback_bind_without_allow_direct_internet`.
+
 ## Residual risks
 
 - Tor is third-party volunteer infrastructure. Exit/guard compromise and

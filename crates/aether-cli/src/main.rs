@@ -22,6 +22,12 @@ use zeroize::Zeroizing;
 /// No fixed listening port: port 0 asks the OS for an ephemeral one.
 const DEFAULT_BIND: &str = "127.0.0.1:0";
 
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CoverWhen {
+    Always,
+    Unmetered,
+}
+
 #[derive(Parser)]
 #[command(
     name = "aether-cli",
@@ -366,6 +372,10 @@ enum Command {
         /// frame to a random pinned contact that has a TCP route.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(100..=3_600_000))]
         cover_ms: Option<u64>,
+        /// When cover frames may be sent: `unmetered` (default) only on AC power
+        /// (unknown counts as metered); `always` ignores power state.
+        #[arg(long, value_enum, default_value = "unmetered", requires = "cover_ms")]
+        cover_when: CoverWhen,
         /// Opt-in timing obfuscation: wait a random 0..N ms before each outbound
         /// delivery attempt.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=60_000))]
@@ -1155,6 +1165,7 @@ async fn main() -> Result<()> {
             discovery_target,
             announce_ms,
             cover_ms,
+            cover_when,
             send_jitter_ms,
             retention_secs,
         } => {
@@ -1215,7 +1226,14 @@ async fn main() -> Result<()> {
             }
             let cover = async {
                 match cover_ms {
-                    Some(ms) => aether_peer::cover_loop(profile.clone(), ms).await,
+                    Some(ms) => {
+                        aether_peer::cover_loop(
+                            profile.clone(),
+                            ms,
+                            cover_when == CoverWhen::Unmetered,
+                        )
+                        .await
+                    }
                     None => std::future::pending().await,
                 }
             };

@@ -1048,14 +1048,77 @@ pub fn cover_delay(base_ms: u64, random: u64) -> Duration {
     Duration::from_millis(low + random % (base_ms + 1))
 }
 
+/// macOS: `pmset -g batt` says "Now drawing from 'AC Power'" on mains.
+pub fn pmset_on_ac(output: &str) -> bool {
+    output.contains("AC Power")
+}
+
+/// Linux: `(type, online)` file contents of each /sys/class/power_supply entry.
+/// `None` when no Mains supply exists (cannot tell).
+pub fn sysfs_mains_online(entries: &[(String, String)]) -> Option<bool> {
+    let mains: Vec<bool> = entries
+        .iter()
+        .filter(|(kind, _)| kind.trim() == "Mains")
+        .map(|(_, online)| online.trim() == "1")
+        .collect();
+    (!mains.is_empty()).then(|| mains.contains(&true))
+}
+
+/// Best-effort "unmetered" check: on AC power. `None` means unknown, which the
+/// caller treats as metered.
+fn on_ac_power() -> Option<bool> {
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("pmset")
+            .args(["-g", "batt"])
+            .output()
+            .ok()?;
+        return Some(pmset_on_ac(&String::from_utf8_lossy(&out.stdout)));
+    }
+    if cfg!(target_os = "linux") {
+        let entries: Vec<(String, String)> = fs::read_dir("/sys/class/power_supply")
+            .ok()?
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                Some((
+                    fs::read_to_string(p.join("type")).ok()?,
+                    fs::read_to_string(p.join("online")).unwrap_or_default(),
+                ))
+            })
+            .collect();
+        return sysfs_mains_online(&entries);
+    }
+    None
+}
+
 /// Opt-in cover traffic: about every `base_ms`, send one Cover frame to a random
 /// pinned contact that has a TCP route. Failures are ignored by design.
-pub async fn cover_loop(profile: Profile, base_ms: u64) -> Result<()> {
+/// With `unmetered_only`, frames are sent only while on AC power; if that cannot
+/// be determined the device is treated as metered (no cover, logged once).
+pub async fn cover_loop(profile: Profile, base_ms: u64, unmetered_only: bool) -> Result<()> {
     if base_ms == 0 {
         bail!("cover interval must be positive");
     }
+    let mut warned = false;
     loop {
         tokio::time::sleep(cover_delay(base_ms, aether_transport::random_u64())).await;
+        if unmetered_only {
+            match tokio::task::spawn_blocking(on_ac_power)
+                .await
+                .ok()
+                .flatten()
+            {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    if !warned {
+                        warned = true;
+                        eprintln!("cover traffic paused: cannot tell if power is unmetered (use --cover-when always to override)");
+                    }
+                    continue;
+                }
+            }
+        }
         let targets: Vec<(ContactCard, String)> = profile
             .pinned_contacts()
             .unwrap_or_default()
@@ -3955,6 +4018,21 @@ mod tests {
             let bytes = std::fs::read(entry.unwrap().path()).unwrap();
             assert!(!bytes.windows(64).any(|w| w == carol.id.as_bytes()));
         }
+    }
+
+    #[test]
+    fn power_parsers() {
+        assert!(pmset_on_ac(
+            "Now drawing from 'AC Power'\n -InternalBattery-0 100%"
+        ));
+        assert!(!pmset_on_ac("Now drawing from 'Battery Power'\n"));
+        let e = |k: &str, o: &str| (k.to_string(), o.to_string());
+        assert_eq!(
+            sysfs_mains_online(&[e("Battery\n", "1\n"), e("Mains\n", "1\n")]),
+            Some(true)
+        );
+        assert_eq!(sysfs_mains_online(&[e("Mains\n", "0\n")]), Some(false));
+        assert_eq!(sysfs_mains_online(&[e("Battery\n", "")]), None);
     }
 
     #[test]

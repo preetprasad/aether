@@ -705,8 +705,27 @@ async fn deliver_ratchet_now(
     })
 }
 
+/// Parse `AETHER_TOR_PROXY` (same variable and `IP:PORT` format as the CLI).
+/// Unset or empty means no proxy; a malformed value is an error, never ignored.
+fn parse_tor_proxy(value: Option<&str>) -> Result<Option<std::net::SocketAddr>, String> {
+    match value.filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) => v
+            .parse()
+            .map(Some)
+            .map_err(|_| "AETHER_TOR_PROXY must be IP:PORT".to_string()),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Dial through Tor when configured; without it the transport still fails
+    // closed for non-local addresses.
+    let proxy = parse_tor_proxy(std::env::var("AETHER_TOR_PROXY").ok().as_deref())
+        .expect("invalid AETHER_TOR_PROXY");
+    if let Some(proxy) = proxy {
+        aether_transport::proxy::set_tor_proxy(proxy).expect("cannot set Tor proxy");
+    }
     tauri::Builder::default()
         .manage(SessionState::default())
         .invoke_handler(tauri::generate_handler![
@@ -745,6 +764,17 @@ mod desktop_service_tests {
         }
         #[cfg(not(unix))]
         tempfile::tempdir()
+    }
+
+    #[test]
+    fn tor_proxy_env_parses_or_fails() {
+        assert_eq!(parse_tor_proxy(None), Ok(None));
+        assert_eq!(parse_tor_proxy(Some("")), Ok(None));
+        assert_eq!(
+            parse_tor_proxy(Some("127.0.0.1:9050")),
+            Ok(Some("127.0.0.1:9050".parse().unwrap()))
+        );
+        assert!(parse_tor_proxy(Some("localhost")).is_err());
     }
 
     #[tokio::test]

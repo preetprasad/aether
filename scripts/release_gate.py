@@ -108,6 +108,25 @@ def gate(native: bool, smoke: bool, validation_only: bool = False) -> tuple[dict
         print('BLOCKED: native tests cannot run: Cargo/Rustc missing.', file=sys.stderr)
         return result, 2
 
+    # Supply chain: any unignored RustSec vulnerability in either lockfile fails
+    # the gate. Missing cargo-audit also fails (never a silent pass).
+    if shutil.which('cargo-audit') is None:
+        print('FAIL supply_chain_audit: cargo-audit not installed; run: cargo install cargo-audit --locked',
+              file=sys.stderr)
+        result['stages'].append({'name': 'supply_chain_audit', 'status': 'failed',
+                                 'reason': 'cargo_audit_missing',
+                                 'hint': 'cargo install cargo-audit --locked'})
+        result['native_status'] = 'failed'
+        return result, 1
+    stage = command_status('supply_chain_audit', [
+        'bash', '-c',
+        'cargo audit && cargo audit --file apps/desktop/src-tauri/Cargo.lock'],
+        log_dir=ROOT / 'target/native-logs')
+    result['stages'].append(stage)
+    if stage['status'] != 'passed':
+        result['native_status'] = 'failed'
+        return result, 1
+
     # Compile FIRST, so genuine compiler errors remain visible even when the
     # previously unformatted source would fail a formatting-only lint.
     native_commands = [

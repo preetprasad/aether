@@ -20,7 +20,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"
 hkdf = "0.12"
 rand_core = { version = "0.6", features = ["getrandom"] }
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.42", features = ["bundled-sqlcipher-vendored-openssl"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -37,4 +37,4 @@ snow = "0.10"
 libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem768"] }
 
 # Matrix Olm implementation: reviewed, maintained external cryptographic protocol.
-vodozemac = "=0.10.0"
+vodozemac = "=0.11.2"

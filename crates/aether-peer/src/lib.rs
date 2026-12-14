@@ -3707,7 +3707,7 @@ mod tests {
                     envelope.message_id,
                     envelope.to,
                     serde_json::to_string(&envelope).unwrap(),
-                    envelope.sent_at_ms
+                    i64::try_from(envelope.sent_at_ms).unwrap()
                 ],
             )
             .unwrap();

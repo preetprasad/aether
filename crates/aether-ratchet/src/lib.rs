@@ -571,7 +571,7 @@ impl RatchetStore {
             params![
                 pinned.id,
                 serde_json::to_string(bundle)?,
-                bundle.issued_at_ms
+                i64::try_from(bundle.issued_at_ms)?
             ],
         )?;
         tx.commit()?;
@@ -1167,7 +1167,7 @@ impl RatchetStore {
             .query_row(
                 "SELECT attempt_count,next_attempt_ms FROM ratchet_outbox WHERE message_id=?1",
                 params![message_id],
-                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u64>(1)?)),
+                |r| Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)? as u64)),
             )
             .optional()
             .map_err(Into::into)
@@ -1397,7 +1397,7 @@ fn issue_prekey_in_tx(
         "INSERT INTO ratchet_prekeys(peer_id,bundle_json,issued_at_ms) VALUES (?1,?2,?3)
          ON CONFLICT(peer_id) DO UPDATE SET bundle_json=excluded.bundle_json,
          issued_at_ms=excluded.issued_at_ms",
-        params![id, serde_json::to_string(&bundle)?, now_ms],
+        params![id, serde_json::to_string(&bundle)?, i64::try_from(now_ms)?],
     )?;
     tx.execute(
         "INSERT INTO ratchet_local_prekey_state
@@ -1406,7 +1406,7 @@ fn issue_prekey_in_tx(
          ON CONFLICT(owner_id) DO UPDATE SET
            one_time_public=excluded.one_time_public,
            issued_at_ms=excluded.issued_at_ms, likely_consumed=0",
-        params![id, bundle.one_time_public, now_ms],
+        params![id, bundle.one_time_public, i64::try_from(now_ms)?],
     )?;
     Ok(bundle)
 }
@@ -1457,6 +1457,31 @@ fn save_session(tx: &Transaction<'_>, owner: &str, peer: &str, session: &Session
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pickles written by vodozemac 0.10.0 (generated with that exact version,
+    /// kept as a fixture) must still load and keep working after the 0.11.x upgrade.
+    #[test]
+    fn vodozemac_0_10_0_pickles_still_load_and_decrypt() {
+        let f: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/vodozemac_0_10_0_pickles.json"
+        ))
+        .unwrap();
+        let get = |k: &str| f[k].as_str().unwrap().to_owned();
+        let _alice = Account::from_pickle(
+            serde_json::from_str::<AccountPickle>(&get("alice_account")).unwrap(),
+        );
+        let bob = Account::from_pickle(
+            serde_json::from_str::<AccountPickle>(&get("bob_account")).unwrap(),
+        );
+        let _ = bob.curve25519_key();
+        let mut session = session_from_json(&get("bob_session")).unwrap();
+        let body = vodozemac::base64_decode(get("msg_body_b64")).unwrap();
+        let msg = OlmMessage::from_parts(f["msg_type"].as_u64().unwrap() as usize, &body).unwrap();
+        assert_eq!(session.decrypt(&msg).unwrap(), b"third-after-fixture");
+        // Re-pickling under the new version round-trips.
+        session_from_json(&serde_json::to_string(&session.pickle()).unwrap()).unwrap();
+        session_from_json(&get("alice_session")).unwrap();
+    }
     // tempfile >= 3.2x creates 0755 dirs; profiles require 0700.
     fn tempdir() -> std::io::Result<tempfile::TempDir> {
         #[cfg(unix)]

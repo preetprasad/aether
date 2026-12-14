@@ -271,7 +271,7 @@ impl LocalStore {
                 envelope.message_id,
                 envelope.to,
                 serde_json::to_string(envelope)?,
-                envelope.sent_at_ms,
+                i64::try_from(envelope.sent_at_ms)?,
                 i64::try_from(current_time_ms()?)?
             ],
         )?;
@@ -292,7 +292,7 @@ impl LocalStore {
                 envelope.message_id,
                 envelope.from,
                 serialized,
-                envelope.sent_at_ms,
+                i64::try_from(envelope.sent_at_ms)?,
                 i64::try_from(current_time_ms()?)?
             ],
         )?;
@@ -673,11 +673,14 @@ impl LocalStore {
 
     pub fn counts(&self) -> Result<Counts> {
         let count = |direction: &str, status: &str| -> Result<u64> {
-            Ok(self.db.query_row(
-                "SELECT COUNT(*) FROM envelopes WHERE direction=?1 AND status=?2",
-                params![direction, status],
-                |r| r.get(0),
-            )?)
+            Ok(self
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM envelopes WHERE direction=?1 AND status=?2",
+                    params![direction, status],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|n| n as u64)?)
         };
         Ok(Counts {
             queued: count("out", "queued")?,
@@ -1130,7 +1133,7 @@ mod tests {
                     e.message_id,
                     e.to,
                     serde_json::to_string(&e).unwrap(),
-                    e.sent_at_ms
+                    i64::try_from(e.sent_at_ms).unwrap()
                 ],
             )
             .unwrap();

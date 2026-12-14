@@ -59,6 +59,36 @@ pub async fn send_jitter() {
     }
 }
 
+static BATCH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Opt-in: hold queued v2 messages and release them together on a fixed
+/// `ms` grid, so send times do not track typing times. 0 (default) = off.
+pub fn set_batch_ms(ms: u64) {
+    BATCH_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Configured batch window in ms (0 = off).
+pub fn batch_ms() -> u64 {
+    BATCH_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Pure: ms from `now_ms` until the next window boundary (always 1..=batch_ms),
+/// so everything queued inside one window shares one release instant.
+pub fn batch_wait_ms(now_ms: u64, batch_ms: u64) -> u64 {
+    batch_ms - now_ms % batch_ms.max(1)
+}
+
+/// Sleep until the next batch boundary (no-op while batching is off).
+pub async fn batch_wait() {
+    let ms = batch_ms();
+    if ms > 0 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        tokio::time::sleep(Duration::from_millis(batch_wait_ms(now, ms))).await;
+    }
+}
+
 pub type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
 /// Object-safe transport boundary: BLE, local Wi-Fi, serial gateways and other
@@ -344,6 +374,17 @@ mod tests {
             start,
             start + Duration::from_secs(600)
         ));
+    }
+
+    #[test]
+    fn messages_queued_in_one_window_share_one_release_instant() {
+        let release = |now: u64| now + batch_wait_ms(now, 1000);
+        // Two messages typed 800 ms apart inside the same window leave together.
+        assert_eq!(release(1_000_100), 1_001_000);
+        assert_eq!(release(1_000_900), 1_001_000);
+        // The next window releases separately; on-boundary waits a full window.
+        assert_eq!(release(1_001_000), 1_002_000);
+        assert_eq!(batch_wait_ms(5, 0), 0);
     }
 
     #[test]

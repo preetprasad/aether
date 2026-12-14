@@ -1180,6 +1180,7 @@ pub async fn flush_ratchet_for(
     recipient: &ContactCard,
     override_tcp: Option<&str>,
 ) -> Result<(usize, usize)> {
+    aether_transport::batch_wait().await;
     let mut delivered = 0usize;
     let own = profile.card()?;
     let bundle =
@@ -1461,10 +1462,34 @@ async fn attempt_due_ratchet_packet(
 /// at most ONE packet per recipient, in persistent queue order, so later
 /// messages cannot overtake a failed earlier ratchet packet. Different peers
 /// may progress in parallel. No UDP or legacy-v1 fallback is allowed here.
+///
+/// With `--batch-ms` this first waits for the next batch boundary, then keeps
+/// passing while packets are delivered, so several messages to one peer also
+/// leave in the same window instead of one per window.
 pub async fn deliver_ratchet_due_once(
     profile: &Profile,
     now_ms: u64,
 ) -> Result<RatchetDeliveryPass> {
+    if aether_transport::batch_ms() == 0 {
+        return deliver_ratchet_pass(profile, now_ms).await;
+    }
+    aether_transport::batch_wait().await;
+    let mut total = RatchetDeliveryPass::default();
+    for _ in 0..16 {
+        let pass = deliver_ratchet_pass(profile, unix_time_ms()?).await?;
+        total.attempted += pass.attempted;
+        total.delivered += pass.delivered;
+        total.deferred += pass.deferred;
+        total.no_route += pass.no_route;
+        total.skipped += pass.skipped;
+        if pass.delivered == 0 {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+async fn deliver_ratchet_pass(profile: &Profile, now_ms: u64) -> Result<RatchetDeliveryPass> {
     let pending = RatchetStore::open(profile.dir(), profile.identity())?
         .due_packets(now_ms, MAX_RATCHET_DUE_PER_PASS)?;
     let operations = stream::iter(pending.into_iter().map(|packet| async move {

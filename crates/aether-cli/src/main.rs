@@ -226,6 +226,10 @@ enum Command {
         to: String,
         #[arg(long)]
         peer: Option<String>,
+        /// Opt-in batching: hold queued v2 messages and release them together
+        /// every N ms (on top of any jitter) so send times do not track typing.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=3_600_000))]
+        batch_ms: Option<u64>,
     },
     /// Show locally decrypted ratcheted history from encrypted storage.
     InboxRatchet {
@@ -380,6 +384,10 @@ enum Command {
         /// delivery attempt.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=60_000))]
         send_jitter_ms: Option<u64>,
+        /// Opt-in batching: hold queued v2 messages and release them together
+        /// every N ms (on top of any jitter) so send times do not track typing.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=3_600_000))]
+        batch_ms: Option<u64>,
         /// Opt-in retention: periodically purge received/delivered messages older
         /// than this many seconds (see `purge`). Off by default.
         #[arg(long, value_name = "SECONDS")]
@@ -1025,7 +1033,15 @@ async fn main() -> Result<()> {
                 println!("v2 TCP: {sent} delivered; {remaining} queued after failed attempt(s)");
             }
         }
-        Command::FlushRatchet { dir, to, peer } => {
+        Command::FlushRatchet {
+            dir,
+            to,
+            peer,
+            batch_ms,
+        } => {
+            if let Some(ms) = batch_ms {
+                aether_transport::set_batch_ms(ms);
+            }
             let profile = load_profile(&dir, password_file)?;
             let pinned = profile.contact(&to)?;
             let (sent, remaining) = flush_ratchet_for(&profile, &pinned, peer.as_deref()).await?;
@@ -1167,6 +1183,7 @@ async fn main() -> Result<()> {
             cover_ms,
             cover_when,
             send_jitter_ms,
+            batch_ms,
             retention_secs,
         } => {
             if !lan_discovery && discovery_target.is_some() {
@@ -1221,6 +1238,9 @@ async fn main() -> Result<()> {
             }
             println!("Local-first daemon: no central connection or central message storage.");
             println!("Polling both local v1 and ratcheted v2 outboxes every {poll_ms} ms. Press Ctrl+C to stop.");
+            if let Some(ms) = batch_ms {
+                aether_transport::set_batch_ms(ms);
+            }
             if let Some(max) = send_jitter_ms {
                 aether_transport::set_send_jitter_ms(max);
             }

@@ -60,6 +60,8 @@ jobs:
           rustc --version
           cargo generate-lockfile
           cargo generate-lockfile --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Install cargo-audit (the gate fails closed without it)
+        run: cargo install cargo-audit --locked
       - name: Compile, test, check desktop on macOS, and run actual P2P smoke tests
         run: python3 scripts/release_gate.py --native --smoke --validation-only --json target/native-report.json
       - name: Explain reproducibility state

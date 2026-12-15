@@ -78,7 +78,8 @@ class GateEvidenceTests(unittest.TestCase):
         with mock.patch.object(environment_doctor, 'diagnose', return_value=fake), \
              mock.patch.object(release_gate, 'command_status', return_value={
                  'name': 'mocked', 'status': 'passed'
-             }), mock.patch.object(release_gate, 'inspect_lockfiles', return_value=uncommitted):
+             }), mock.patch.object(release_gate.shutil, 'which', return_value='/mocked/tool'), \
+             mock.patch.object(release_gate, 'inspect_lockfiles', return_value=uncommitted):
             report, rc = release_gate.gate(native=True, smoke=True, validation_only=True)
         self.assertEqual(0, rc)  # CI validation can be reported as passing
         self.assertFalse(report['release_ready'])
@@ -93,10 +94,47 @@ class GateEvidenceTests(unittest.TestCase):
         with mock.patch.object(environment_doctor, 'diagnose', return_value=fake), \
              mock.patch.object(release_gate, 'command_status', return_value={
                  'name': 'mocked', 'status': 'passed'
-             }):
+             }), mock.patch.object(release_gate.shutil, 'which', return_value='/mocked/tool'):
             report, rc = release_gate.gate(native=True, smoke=False)
         self.assertEqual(2, rc)
         self.assertFalse(report['release_ready'])
+
+    def test_missing_cargo_audit_fails_closed_before_any_native_stage(self):
+        fake = {'native_build_possible_here': True, 'blockers': []}
+        ran = []
+
+        def record(name, *args, **kwargs):
+            ran.append(name)
+            return {'name': name, 'status': 'passed'}
+
+        def which(tool):
+            return None if tool == 'cargo-audit' else '/mocked/' + tool
+
+        with mock.patch.object(environment_doctor, 'diagnose', return_value=fake), \
+             mock.patch.object(release_gate, 'command_status', side_effect=record), \
+             mock.patch.object(release_gate.shutil, 'which', side_effect=which):
+            report, rc = release_gate.gate(native=True, smoke=True, validation_only=True)
+        self.assertEqual(1, rc)
+        self.assertEqual('failed', report['native_status'])
+        self.assertFalse(report['rust_compilation_verified'])
+        self.assertFalse(report['release_ready'])
+        audit = [s for s in report['stages'] if s['name'] == 'supply_chain_audit']
+        self.assertEqual('cargo_audit_missing', audit[0]['reason'])
+        self.assertNotIn('rust_compile', ran)
+
+    def test_failed_supply_chain_audit_stops_the_gate(self):
+        fake = {'native_build_possible_here': True, 'blockers': []}
+
+        def status(name, *args, **kwargs):
+            return {'name': name, 'status': 'failed' if name == 'supply_chain_audit' else 'passed'}
+
+        with mock.patch.object(environment_doctor, 'diagnose', return_value=fake), \
+             mock.patch.object(release_gate, 'command_status', side_effect=status), \
+             mock.patch.object(release_gate.shutil, 'which', return_value='/mocked/tool'):
+            report, rc = release_gate.gate(native=True, smoke=True, validation_only=True)
+        self.assertEqual(1, rc)
+        self.assertEqual('failed', report['native_status'])
+        self.assertFalse(report['rust_compilation_verified'])
 
     def test_failed_process_writes_local_log(self):
         with tempfile.TemporaryDirectory() as d:

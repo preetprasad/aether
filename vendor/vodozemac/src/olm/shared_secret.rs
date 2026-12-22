@@ -1,3 +1,4 @@
+// Modified for Aether (PQXDH hybrid): optional 32-byte ML-KEM secret mixed into the 3DH root-key HKDF.
 // Copyright 2021 Damir Jelić
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -39,26 +40,40 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::{Curve25519PublicKey as PublicKey, types::Curve25519SecretKey as StaticSecret};
 
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub(super) struct Shared3DHSecret(Box<[u8; 96]>);
+pub(super) struct Shared3DHSecret(Box<[u8; 96]>, Option<[u8; 32]>);
 
 #[derive(Zeroize, ZeroizeOnDrop)]
-pub(super) struct RemoteShared3DHSecret(Box<[u8; 96]>);
+pub(super) struct RemoteShared3DHSecret(Box<[u8; 96]>, Option<[u8; 32]>);
 
-fn expand(shared_secret: &[u8; 96]) -> (Box<[u8; 32]>, Box<[u8; 32]>) {
-    let hkdf: Hkdf<Sha256> = Hkdf::new(Some(&[0]), shared_secret);
+fn expand(
+    shared_secret: &[u8; 96],
+    pq_secret: Option<&[u8; 32]>,
+) -> (Box<[u8; 32]>, Box<[u8; 32]>) {
+    // Classic: IKM = 3DH secret, info "OLM_ROOT". Hybrid (Aether): IKM = 3DH secret || pq_secret.
+    let mut hybrid = Box::new([0u8; 128]);
+    let (ikm, info): (&[u8], &[u8]) = match pq_secret {
+        None => (shared_secret, b"OLM_ROOT"),
+        Some(pq) => {
+            hybrid[..96].copy_from_slice(shared_secret);
+            hybrid[96..].copy_from_slice(pq);
+            (&hybrid[..], b"AETHER_PQXDH_OLM_ROOT_V1")
+        }
+    };
+    let hkdf: Hkdf<Sha256> = Hkdf::new(Some(&[0]), ikm);
     let mut root_key = Box::new([0u8; 32]);
     let mut chain_key = Box::new([0u8; 32]);
 
     let mut expanded_keys = [0u8; 64];
 
     #[allow(clippy::expect_used)]
-    hkdf.expand(b"OLM_ROOT", &mut expanded_keys)
+    hkdf.expand(info, &mut expanded_keys)
         .expect("We should be able to expand the shared 3DH secret into the Olm root");
 
     root_key.copy_from_slice(&expanded_keys[0..32]);
     chain_key.copy_from_slice(&expanded_keys[32..64]);
 
     expanded_keys.zeroize();
+    hybrid.zeroize();
 
     (root_key, chain_key)
 }
@@ -88,11 +103,25 @@ impl RemoteShared3DHSecret {
         let second_secret = identity_key.diffie_hellman(remote_one_time_key)?;
         let third_secret = one_time_key.diffie_hellman(remote_one_time_key)?;
 
-        Some(Self(merge_secrets(first_secret, second_secret, third_secret)))
+        Some(Self(merge_secrets(first_secret, second_secret, third_secret), None))
+    }
+
+    /// Hybrid variant: mixes an externally derived 32-byte (ML-KEM) secret into the root key.
+    pub(crate) fn new_pq(
+        identity_key: &StaticSecret,
+        one_time_key: &StaticSecret,
+        remote_identity_key: &PublicKey,
+        remote_one_time_key: &PublicKey,
+        pq_secret: &[u8; 32],
+    ) -> Option<Self> {
+        let mut s =
+            Self::new(identity_key, one_time_key, remote_identity_key, remote_one_time_key)?;
+        s.1 = Some(*pq_secret);
+        Some(s)
     }
 
     pub(super) fn expand(self) -> (Box<[u8; 32]>, Box<[u8; 32]>) {
-        expand(&self.0)
+        expand(&self.0, self.1.as_ref())
     }
 }
 
@@ -107,11 +136,25 @@ impl Shared3DHSecret {
         let second_secret = one_time_key.diffie_hellman(remote_identity_key)?;
         let third_secret = one_time_key.diffie_hellman(remote_one_time_key)?;
 
-        Some(Self(merge_secrets(first_secret, second_secret, third_secret)))
+        Some(Self(merge_secrets(first_secret, second_secret, third_secret), None))
+    }
+
+    /// Hybrid variant: mixes an externally derived 32-byte (ML-KEM) secret into the root key.
+    pub(crate) fn new_pq(
+        identity_key: &StaticSecret,
+        one_time_key: &StaticSecret,
+        remote_identity_key: &PublicKey,
+        remote_one_time_key: &PublicKey,
+        pq_secret: &[u8; 32],
+    ) -> Option<Self> {
+        let mut s =
+            Self::new(identity_key, one_time_key, remote_identity_key, remote_one_time_key)?;
+        s.1 = Some(*pq_secret);
+        Some(s)
     }
 
     pub(super) fn expand(self) -> (Box<[u8; 32]>, Box<[u8; 32]>) {
-        expand(&self.0)
+        expand(&self.0, self.1.as_ref())
     }
 }
 
@@ -189,5 +232,40 @@ mod test {
             bob_secret.is_none(),
             "We should reject shared secrets that are made from non-contributory keys"
         );
+    }
+
+    #[test]
+    fn hybrid_pq_secret() {
+        let (ai, ae) = (StaticSecret::new(), StaticSecret::new());
+        let (bi, be) = (StaticSecret::new(), StaticSecret::new());
+        let pq = [7u8; 32];
+        let alice = |pq: Option<&[u8; 32]>| {
+            let s = match pq {
+                Some(p) => Shared3DHSecret::new_pq(
+                    &ai,
+                    &ae,
+                    &PublicKey::from(&bi),
+                    &PublicKey::from(&be),
+                    p,
+                ),
+                None => {
+                    Shared3DHSecret::new(&ai, &ae, &PublicKey::from(&bi), &PublicKey::from(&be))
+                }
+            };
+            s.unwrap().expand()
+        };
+        let bob = RemoteShared3DHSecret::new_pq(
+            &bi,
+            &be,
+            &PublicKey::from(&ai),
+            &PublicKey::from(&ae),
+            &pq,
+        )
+        .unwrap()
+        .expand();
+        let hybrid = alice(Some(&pq));
+        assert_eq!(hybrid, bob, "both sides agree");
+        assert_ne!(hybrid, alice(None), "differs from classic 3DH");
+        assert_ne!(hybrid.0, alice(Some(&[8u8; 32])).0, "different pq_secret gives different root");
     }
 }

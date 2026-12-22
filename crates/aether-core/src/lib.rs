@@ -18,5 +18,7 @@ pub use crypto::{
 };
 pub use protocol::{DiscoveryChallenge, DiscoveryProof, PrivateLanBeacon};
 
-pub use crypto::{sign_ratchet_receipt, verify_olm_prekey, verify_ratchet_receipt};
+pub use crypto::{
+    sign_ratchet_receipt, verify_olm_prekey, verify_olm_prekey_v3, verify_ratchet_receipt,
+};
 pub use protocol::RatchetReceipt;

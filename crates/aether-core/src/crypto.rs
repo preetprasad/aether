@@ -779,6 +779,80 @@ pub fn verify_olm_prekey(
         .context("ratchet prekey was not signed by the pinned contact")
 }
 
+/// V3 binding (PQXDH-style hybrid): additionally covers the one-time ML-KEM-768
+/// encapsulation key. Every variable field is length-prefixed (u32 BE).
+fn olm_binding_bytes_v3(
+    ratchet_identity: &[u8; 32],
+    one_time_key: &[u8; 32],
+    kem_public: &[u8],
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+) -> Vec<u8> {
+    let mut data = Vec::new();
+    for field in [
+        b"AETHER_PINNED_OLM_PREKEY_V3".as_slice(),
+        ratchet_identity,
+        one_time_key,
+        kem_public,
+        &issued_at_ms.to_be_bytes(),
+        &expires_at_ms.to_be_bytes(),
+    ] {
+        data.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        data.extend_from_slice(field);
+    }
+    data
+}
+
+impl Identity {
+    pub fn sign_olm_prekey_v3(
+        &self,
+        ratchet_identity: &[u8; 32],
+        one_time_key: &[u8; 32],
+        kem_public: &[u8],
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<String> {
+        if expires_at_ms <= issued_at_ms {
+            bail!("invalid prekey expiry");
+        }
+        let payload = olm_binding_bytes_v3(
+            ratchet_identity,
+            one_time_key,
+            kem_public,
+            issued_at_ms,
+            expires_at_ms,
+        );
+        Ok(hex::encode(self.signing_key()?.sign(&payload).to_bytes()))
+    }
+}
+
+pub fn verify_olm_prekey_v3(
+    pinned: &ContactCard,
+    ratchet_identity: &[u8; 32],
+    one_time_key: &[u8; 32],
+    kem_public: &[u8],
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    signature: &str,
+) -> Result<()> {
+    pinned.verify()?;
+    if expires_at_ms <= issued_at_ms {
+        bail!("invalid prekey expiry");
+    }
+    let sign_key: [u8; 32] = decode_array(&pinned.signing_public)?;
+    let signature: [u8; 64] = decode_array(signature)?;
+    let bytes = olm_binding_bytes_v3(
+        ratchet_identity,
+        one_time_key,
+        kem_public,
+        issued_at_ms,
+        expires_at_ms,
+    );
+    VerifyingKey::from_bytes(&sign_key)?
+        .verify_strict(&bytes, &Signature::from_bytes(&signature))
+        .context("ratchet prekey was not signed by the pinned contact")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

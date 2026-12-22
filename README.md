@@ -154,7 +154,7 @@ v2 is never silently downgraded to v1, and the two formats are never mixed.
 
 ### 3.9 Noise IK: authenticating the connection itself
 
-Before any message is sent over TCP, the two devices run a **Noise IK** handshake (`Noise_IK_25519_ChaChaPoly_BLAKE2s`, via the `snow` crate). It uses only the keys they have already pinned for each other. There is no certificate authority. The receiver checks the initiator's key against its pinned contacts **before** completing the handshake, so unknown devices are rejected. When both sides hold v3 contact cards the handshake is hybrid post-quantum (`Noise_IKpsk0+psk2` with ML-KEM-768, see `docs/PQ_TRANSPORT.md`) and a downgrade to classical IK is refused. Everything after the handshake is encrypted and authenticated again at the transport level. Message envelopes, ratchet packets and receipts all travel inside it. Sessions have idle timeouts and are rotated periodically.
+Before any message is sent over TCP, the two devices run a **Noise IK** handshake (`Noise_IK_25519_ChaChaPoly_BLAKE2s`, via the `snow` crate). It uses only the keys they have already pinned for each other. There is no certificate authority. The receiver checks the initiator's key against its pinned contacts **before** completing the handshake, so unknown devices are rejected. When both sides hold v3 contact cards the handshake is hybrid post-quantum (`Noise_IKpsk0+psk2` with ML-KEM-768, see `docs/PQ_TRANSPORT.md`) and a downgrade to classical IK is refused. New Olm sessions are also hybrid (3DH plus an ML-KEM-768 secret, "PQXDH-style"; see `docs/PQXDH.md` for what it does and does not give you). Everything after the handshake is encrypted and authenticated again at the transport level. Message envelopes, ratchet packets and receipts all travel inside it. Sessions have idle timeouts and are rotated periodically.
 
 ### 3.10 Immutable envelopes and "encrypt once"
 
@@ -479,7 +479,7 @@ These rotate on three schedules:
 
 *Aether today has one identity per device, with no root/device split.*
 
-**Session crypto.** The study recommends Signal's **PQXDH** handshake, then the **Triple Ratchet**, which adds post-quantum protection, rather than a new home-made handshake. Aether instead uses **Olm** through vodozemac. Olm is a reviewed, Rust-native Double Ratchet with a licence Aether can use, but it is not post-quantum. Moving to PQXDH and the Triple Ratchet is future work.
+**Session crypto.** The study recommends Signal's **PQXDH** handshake, then the **Triple Ratchet**, which adds post-quantum protection, rather than a new home-made handshake. Aether instead uses **Olm** through vodozemac. Olm is a reviewed, Rust-native Double Ratchet with a licence Aether can use, but it is not post-quantum. Aether patches a vendored copy of vodozemac so that new Olm sessions mix an ML-KEM-768 secret into the 3DH root key ("PQXDH-style", see `docs/PQXDH.md`). The ratchet steps after that stay classical; the Triple Ratchet (SPQR) is future work.
 
 **Never reuse the same visible packet on two paths.** Encrypt a message once, then wrap that ciphertext in a **fresh, randomly re-encrypted delivery wrapper** for every attempt. Each wrapper gets a new attempt ID and a new fragmentation layout. That way a radio observer on BLE and another on LoRa cannot link the two attempts by matching bytes. *Aether does not do this yet: retries currently resend identical bytes, inside a fresh Noise session on TCP.*
 
@@ -600,9 +600,9 @@ Aether's code follows the Rust-core part. It uses JSON on the wire for now, not 
 | Seeded DTN simulator, experiments E1–E8 | Planned (only E2/E3-style behaviour is exercised, on loopback) |
 | Per-route privacy re-wrapping, sealed sender, padding, onion routing | Research (TISM) |
 | Root key + per-device credentials, device revocation | Research (TISM) |
-| PQXDH / Triple Ratchet | Research; Olm used today |
+| PQXDH / Triple Ratchet | PQXDH-style hybrid session setup built (vendored vodozemac + ML-KEM-768, `docs/PQXDH.md`); Triple Ratchet / SPQR not built |
 | Groups (MLS) | Deferred |
-| Post-quantum key agreement | Not built |
+| Post-quantum key agreement | Built: hybrid transport handshake and hybrid Olm session setup; ratchet steps and peer authentication stay classical |
 | Independent security audit | **Not done** |
 
 ---

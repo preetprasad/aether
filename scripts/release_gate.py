@@ -120,7 +120,8 @@ def gate(native: bool, smoke: bool, validation_only: bool = False) -> tuple[dict
         return result, 1
     stage = command_status('supply_chain_audit', [
         'bash', '-c',
-        'cargo audit && cargo audit --file apps/desktop/src-tauri/Cargo.lock'],
+        'cargo audit && cargo audit --file apps/desktop/src-tauri/Cargo.lock'
+        ' && python3 scripts/check_vendored_advisories.py'],
         log_dir=ROOT / 'target/native-logs')
     result['stages'].append(stage)
     if stage['status'] != 'passed':

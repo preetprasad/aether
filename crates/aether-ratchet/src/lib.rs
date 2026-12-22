@@ -8,11 +8,17 @@
 //! Explicit `send-ratchet` is v2-only; legacy `send` remains distinct.
 //! No automatic downgrade and no claim of a production security review.
 use aether_core::{
-    verify_olm_prekey, verify_ratchet_receipt, ContactCard, Identity, RatchetReceipt,
+    verify_olm_prekey_v3, verify_ratchet_receipt, ContactCard, Identity, RatchetReceipt,
 };
 use aether_metrics::{as_microseconds, QueueTiming};
 use aether_storage::{open_ratchet_connection, retry_delay_ms};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use hkdf::Hkdf;
+use libcrux_ml_kem::mlkem768::{
+    decapsulate, encapsulate, generate_key_pair, validate_public_key, MlKem768Ciphertext,
+    MlKem768PrivateKey, MlKem768PublicKey,
+};
+use rand_core::{OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,8 +29,13 @@ use vodozemac::{
     olm::{Account, AccountPickle, OlmMessage, Session, SessionConfig, SessionPickle},
     Curve25519PublicKey,
 };
+use zeroize::Zeroizing;
 
-pub const RATCHET_VERSION: u8 = 2;
+/// v3: every new Olm session is a PQXDH-style hybrid (3DH + ML-KEM-768).
+pub const RATCHET_VERSION: u8 = 3;
+pub const KEM_PUBLIC_BYTES: usize = 1184;
+pub const KEM_SECRET_BYTES: usize = 2400;
+pub const KEM_CIPHERTEXT_BYTES: usize = 1088;
 pub const MAX_RATCHET_PLAINTEXT: usize = 2_048;
 pub const MAX_RATCHET_PACKET_JSON: usize = 16_384;
 pub const BUNDLE_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
@@ -49,9 +60,60 @@ pub struct SignedPrekeyBundle {
     pub peer_id: String,
     pub olm_identity_public: String,
     pub one_time_public: String,
+    /// Lowercase hex of the one-time ML-KEM-768 encapsulation key (1184 bytes).
+    pub kem_public: String,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub pinned_identity_signature: String,
+}
+
+fn random32() -> Zeroizing<[u8; 32]> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut bytes[..]);
+    bytes
+}
+
+/// Decode and validate an ML-KEM-768 encapsulation key.
+fn ek_from_hex(text: &str) -> Result<([u8; KEM_PUBLIC_BYTES], MlKem768PublicKey)> {
+    let raw: [u8; KEM_PUBLIC_BYTES] = hex::decode(text)
+        .map_err(|_| anyhow!("kem_public is not valid hex"))?
+        .try_into()
+        .map_err(|_| anyhow!("ML-KEM public key must be exactly {KEM_PUBLIC_BYTES} bytes"))?;
+    let key = MlKem768PublicKey::from(raw);
+    if !validate_public_key(&key) {
+        bail!("invalid ML-KEM-768 public key");
+    }
+    Ok((raw, key))
+}
+
+fn ct_from_hex(text: &str) -> Result<[u8; KEM_CIPHERTEXT_BYTES]> {
+    hex::decode(text)
+        .map_err(|_| anyhow!("kem_ciphertext is not valid hex"))?
+        .try_into()
+        .map_err(|_| anyhow!("ML-KEM ciphertext must be exactly {KEM_CIPHERTEXT_BYTES} bytes"))
+}
+
+/// pq_secret = HKDF-SHA256(ikm = KEM shared secret, salt, info = SHA256(ek) || ct).
+fn kem_pq_secret(
+    shared: &[u8; 32],
+    ek: &[u8; KEM_PUBLIC_BYTES],
+    ct: &[u8; KEM_CIPHERTEXT_BYTES],
+) -> Result<Zeroizing<[u8; 32]>> {
+    let mut info = Vec::with_capacity(32 + KEM_CIPHERTEXT_BYTES);
+    info.extend_from_slice(&Sha256::digest(ek));
+    info.extend_from_slice(ct);
+    let mut out = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(b"AETHER_PQXDH_KEM_V1"), shared)
+        .expand(&info, &mut out[..])
+        .map_err(|_| anyhow!("PQXDH secret derivation failed"))?;
+    Ok(out)
+}
+
+/// True for a pre-v3 cached bundle (no `kem_public`): intended to be replaced.
+fn is_legacy_bundle_json(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .map(|v| v.get("kem_public").is_none())
+        .unwrap_or(false)
 }
 
 impl SignedPrekeyBundle {
@@ -74,10 +136,12 @@ impl SignedPrekeyBundle {
         let one_time_key: [u8; 32] = hex::decode(&self.one_time_public)?
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid Olm one-time public key size"))?;
-        verify_olm_prekey(
+        ek_from_hex(&self.kem_public)?;
+        verify_olm_prekey_v3(
             pinned,
             &identity_key,
             &one_time_key,
+            &hex::decode(&self.kem_public)?,
             self.issued_at_ms,
             self.expires_at_ms,
             &self.pinned_identity_signature,
@@ -136,6 +200,9 @@ pub struct RatchetPacket {
     pub to: String,
     pub sent_at_ms: u64,
     pub olm_message: OlmMessage,
+    /// Hex ML-KEM-768 ciphertext; present on (and only on) every PreKey message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_ciphertext: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -168,6 +235,14 @@ impl RatchetPacket {
             bail!("invalid ratchet wire version");
         }
         Uuid::parse_str(&self.message_id)?;
+        match (&self.olm_message, &self.kem_ciphertext) {
+            (OlmMessage::PreKey(_), Some(ct)) => {
+                ct_from_hex(ct)?;
+            }
+            (OlmMessage::PreKey(_), None) => bail!("pre-key message without kem_ciphertext"),
+            (OlmMessage::Normal(_), None) => {}
+            (OlmMessage::Normal(_), Some(_)) => bail!("kem_ciphertext on a non-pre-key message"),
+        }
         let encoded = serde_json::to_vec(self)?;
         if encoded.len() > MAX_RATCHET_PACKET_JSON {
             bail!("ratchet packet too large");
@@ -239,6 +314,13 @@ impl RatchetStore {
                 peer_id TEXT PRIMARY KEY,
                 lease_token TEXT NOT NULL,
                 expires_at_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS ratchet_kem_prekeys (
+                owner_id TEXT NOT NULL, one_time_public TEXT PRIMARY KEY,
+                kem_public TEXT NOT NULL, kem_secret BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS ratchet_session_kem (
+                owner_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                kem_ciphertext TEXT NOT NULL, PRIMARY KEY(owner_id,session_id));
              CREATE TABLE IF NOT EXISTS ratchet_local_prekey_state (
                 owner_id TEXT PRIMARY KEY,
                 one_time_public TEXT NOT NULL,
@@ -394,7 +476,11 @@ impl RatchetStore {
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
-                let _: SignedPrekeyBundle = serde_json::from_str(&row?)
+                let json = row?;
+                if is_legacy_bundle_json(&json) {
+                    continue; // pre-v3 cache entry: replaced on next import
+                }
+                let _: SignedPrekeyBundle = serde_json::from_str(&json)
                     .context("unreadable cached public prekey bundle")?;
                 result.cached_prekeys += 1;
             }
@@ -454,17 +540,28 @@ impl RatchetStore {
                 )
                 .optional()?;
             if let Some((json, public, issued, consumed)) = current {
-                let bundle: SignedPrekeyBundle = serde_json::from_str(&json)?;
-                let reusable = consumed == 0
-                    && issued >= 0
-                    && bundle.issued_at_ms == issued as u64
-                    && bundle.one_time_public == public
-                    && bundle.expires_at_ms > now_ms.saturating_add(PREKEY_REFRESH_WINDOW_MS)
-                    && bundle.issued_at_ms <= now_ms.saturating_add(120_000);
-                if reusable {
-                    bundle.verify(&owner.contact_card()?, now_ms)?;
-                    tx.commit()?;
-                    return Ok((bundle, false));
+                // A legacy (pre-v3) bundle fails to parse: rotate instead of erroring.
+                let kem_row: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM ratchet_kem_prekeys WHERE owner_id=?1 AND one_time_public=?2",
+                        params![id, public],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                let bundle = serde_json::from_str::<SignedPrekeyBundle>(&json).ok();
+                if let (true, Some(bundle)) = (kem_row, bundle) {
+                    let reusable = consumed == 0
+                        && issued >= 0
+                        && bundle.issued_at_ms == issued as u64
+                        && bundle.one_time_public == public
+                        && bundle.expires_at_ms > now_ms.saturating_add(PREKEY_REFRESH_WINDOW_MS)
+                        && bundle.issued_at_ms <= now_ms.saturating_add(120_000);
+                    if reusable {
+                        bundle.verify(&owner.contact_card()?, now_ms)?;
+                        tx.commit()?;
+                        return Ok((bundle, false));
+                    }
                 }
             }
         }
@@ -497,9 +594,20 @@ impl RatchetStore {
             )
             .optional()?;
         let (issued_at_ms, expires_at_ms, likely_consumed, suitable_for_export) = match current {
+            Some((json, _)) if is_legacy_bundle_json(&json) => (None, None, true, false),
             Some((json, consumed)) => {
                 let bundle: SignedPrekeyBundle = serde_json::from_str(&json)?;
-                let ready = consumed == 0
+                let has_kem: bool = self
+                    .db
+                    .query_row(
+                        "SELECT 1 FROM ratchet_kem_prekeys WHERE owner_id=?1 AND one_time_public=?2",
+                        params![id, bundle.one_time_public],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                let ready = has_kem
+                    && consumed == 0
                     && bundle.expires_at_ms > now_ms.saturating_add(PREKEY_REFRESH_WINDOW_MS)
                     && bundle.issued_at_ms <= now_ms.saturating_add(120_000)
                     && bundle.verify(&owner.contact_card()?, now_ms).is_ok();
@@ -545,6 +653,8 @@ impl RatchetStore {
                 |r| r.get(0),
             )
             .optional()?;
+        // A legacy (pre-v3) cached bundle is simply replaced.
+        let prior = prior.filter(|json| !is_legacy_bundle_json(json));
         if let Some(json) = prior {
             let previous: SignedPrekeyBundle = serde_json::from_str(&json)?;
             if previous.issued_at_ms > bundle.issued_at_ms {
@@ -556,6 +666,7 @@ impl RatchetStore {
                 if previous.pinned_identity_signature != bundle.pinned_identity_signature
                     || previous.olm_identity_public != bundle.olm_identity_public
                     || previous.one_time_public != bundle.one_time_public
+                    || previous.kem_public != bundle.kem_public
                     || previous.expires_at_ms != bundle.expires_at_ms
                 {
                     bail!("different signed prekey advertised at same timestamp");
@@ -598,6 +709,9 @@ impl RatchetStore {
         let Some(encoded) = encoded else {
             return Ok(RemotePrekeyFreshness::Missing);
         };
+        if is_legacy_bundle_json(&encoded) {
+            return Ok(RemotePrekeyFreshness::Missing);
+        }
         let bundle: SignedPrekeyBundle = serde_json::from_str(&encoded)
             .context("malformed cached signed prekey: refuse automatic replacement")?;
         if bundle.issued_at_ms > now_ms.saturating_add(120_000) {
@@ -755,6 +869,7 @@ impl RatchetStore {
                 |r| r.get(0),
             )
             .optional()?;
+        let mut new_kem_ct: Option<String> = None;
         let mut session = match existing {
             Some(text) => {
                 recipient_bundle.verify(pinned_recipient, recipient_bundle.issued_at_ms)?;
@@ -762,10 +877,16 @@ impl RatchetStore {
             }
             None => {
                 recipient_bundle.verify(pinned_recipient, now_ms)?;
-                load_account(&tx, &from)?.create_outbound_session(
+                let (ek_raw, ek) = ek_from_hex(&recipient_bundle.kem_public)?;
+                let (ct, ss) = encapsulate(&ek, *random32());
+                let ss = Zeroizing::new(ss);
+                let pq = kem_pq_secret(&ss, &ek_raw, ct.as_slice())?;
+                new_kem_ct = Some(hex::encode(ct.as_slice()));
+                load_account(&tx, &from)?.create_outbound_session_pq(
                     SessionConfig::version_1(),
                     recipient_bundle.identity_key()?,
                     recipient_bundle.one_time_key()?,
+                    &pq,
                 )?
             }
         };
@@ -784,6 +905,30 @@ impl RatchetStore {
         let prepared_at = Instant::now();
         let olm_message = session.encrypt(encoded_inner)?;
         let encrypted_at = Instant::now();
+        // Every PreKey message of this session (also retries/requeues) carries the KEM ciphertext.
+        let kem_ciphertext = if matches!(olm_message, OlmMessage::PreKey(_)) {
+            let sid = session.session_id();
+            if let Some(ct) = &new_kem_ct {
+                tx.execute(
+                    "INSERT OR REPLACE INTO ratchet_session_kem(owner_id,session_id,kem_ciphertext)
+                     VALUES (?1,?2,?3)",
+                    params![from, sid, ct],
+                )?;
+                Some(ct.clone())
+            } else {
+                Some(
+                    tx.query_row(
+                        "SELECT kem_ciphertext FROM ratchet_session_kem WHERE owner_id=?1 AND session_id=?2",
+                        params![from, sid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .context("pre-key session has no stored KEM ciphertext (pre-v3 session)")?,
+                )
+            }
+        } else {
+            None
+        };
         let packet = RatchetPacket {
             version: RATCHET_VERSION,
             message_id: inner.message_id,
@@ -791,6 +936,7 @@ impl RatchetStore {
             to: to.clone(),
             sent_at_ms,
             olm_message,
+            kem_ciphertext,
         };
         packet.check()?;
         let commit_started = Instant::now();
@@ -913,12 +1059,49 @@ impl RatchetStore {
             if alternates as usize + usize::from(existing.is_some()) >= MAX_SESSIONS_PER_PEER {
                 bail!("per-contact Olm session capacity exhausted; no state discarded");
             }
+            let otk_hex = hex::encode(prekey.one_time_key().to_bytes());
+            let kem_row: Option<(String, Vec<u8>)> = tx
+                .query_row(
+                    "SELECT kem_public,kem_secret FROM ratchet_kem_prekeys
+                     WHERE owner_id=?1 AND one_time_public=?2",
+                    params![recipient_id, otk_hex],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((kem_public_hex, kem_secret)) = kem_row else {
+                bail!("no ML-KEM prekey for this one-time key; rejecting pre-key message");
+            };
+            let kem_secret = Zeroizing::new(kem_secret);
+            let (ek_raw, _) = ek_from_hex(&kem_public_hex)?;
+            let sk_raw: [u8; KEM_SECRET_BYTES] = kem_secret[..]
+                .try_into()
+                .map_err(|_| anyhow!("stored ML-KEM secret has wrong size"))?;
+            let ct_raw = ct_from_hex(
+                packet
+                    .kem_ciphertext
+                    .as_deref()
+                    .context("pre-key message without kem_ciphertext")?,
+            )?;
+            // ML-KEM decapsulation never fails on a bad ciphertext (implicit rejection):
+            // a tampered ct yields a wrong secret and the session fails to decrypt below.
+            let ss = Zeroizing::new(decapsulate(
+                &MlKem768PrivateKey::from(sk_raw),
+                &MlKem768Ciphertext::from(ct_raw),
+            ));
+            let pq = kem_pq_secret(&ss, &ek_raw, &ct_raw)?;
             let mut account = load_account(&tx, &recipient_id)?;
             let key_count_before = account.stored_one_time_key_count();
-            let result = account.create_inbound_session(
+            let result = account.create_inbound_session_pq(
                 SessionConfig::version_1(),
                 sender_bundle.identity_key()?,
                 prekey,
+                &pq,
+            )?;
+            // Same transaction as the account/session save below: a failure
+            // anywhere earlier rolls back and the KEM prekey survives.
+            tx.execute(
+                "DELETE FROM ratchet_kem_prekeys WHERE owner_id=?1 AND one_time_public=?2",
+                params![recipient_id, otk_hex],
             )?;
             if account.stored_one_time_key_count() < key_count_before {
                 tx.execute(
@@ -1377,20 +1560,37 @@ fn issue_prekey_in_tx(
         .find(|key| !before.contains(key))
         .context("Olm failed to generate a fresh one-time key")?;
     let identity_public = account.curve25519_key();
+    let mut seed = Zeroizing::new([0u8; 64]);
+    OsRng.fill_bytes(&mut seed[..]);
+    let kem = generate_key_pair(*seed);
+    let kem_public = kem.public_key().as_slice().to_vec();
     let bundle = SignedPrekeyBundle {
         version: RATCHET_VERSION,
         peer_id: id.clone(),
         olm_identity_public: hex::encode(identity_public.to_bytes()),
         one_time_public: hex::encode(one_time.to_bytes()),
+        kem_public: hex::encode(&kem_public),
         issued_at_ms: now_ms,
         expires_at_ms,
-        pinned_identity_signature: owner.sign_olm_prekey(
+        pinned_identity_signature: owner.sign_olm_prekey_v3(
             &identity_public.to_bytes(),
             &one_time.to_bytes(),
+            &kem_public,
             now_ms,
             expires_at_ms,
         )?,
     };
+    tx.execute(
+        "INSERT INTO ratchet_kem_prekeys(owner_id,one_time_public,kem_public,kem_secret,created_at_ms)
+         VALUES (?1,?2,?3,?4,?5)",
+        params![
+            id,
+            bundle.one_time_public,
+            bundle.kem_public,
+            kem.private_key().as_slice(),
+            i64::try_from(now_ms)?
+        ],
+    )?;
     account.mark_keys_as_published();
     save_account(tx, &id, &account)?;
     tx.execute(
@@ -2281,6 +2481,235 @@ mod tests {
             params![packet.message_id],
         )?;
         assert!(receiver.recent_inbox_timeline(50).is_err());
+        Ok(())
+    }
+
+    // ---- PQXDH-style hybrid (3DH + ML-KEM-768) -------------------------------
+
+    struct Pair {
+        alice: Identity,
+        bob: Identity,
+        a: RatchetStore,
+        b: RatchetStore,
+        _da: tempfile::TempDir,
+        _db: tempfile::TempDir,
+    }
+
+    fn pair() -> Result<Pair> {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let da = tempdir()?;
+        let db = tempdir()?;
+        let mut a = RatchetStore::open(da.path(), &alice)?;
+        let mut b = RatchetStore::open(db.path(), &bob)?;
+        a.init_account(&alice)?;
+        b.init_account(&bob)?;
+        Ok(Pair {
+            alice,
+            bob,
+            a,
+            b,
+            _da: da,
+            _db: db,
+        })
+    }
+
+    fn kem_rows(store: &RatchetStore) -> Result<i64> {
+        Ok(store
+            .db
+            .query_row("SELECT COUNT(*) FROM ratchet_kem_prekeys", [], |r| r.get(0))?)
+    }
+
+    #[test]
+    fn pq_round_trip_alice_bob_alice() -> Result<()> {
+        let mut p = pair()?;
+        let bob_bundle = p.b.create_prekey_bundle(&p.bob, 1_000)?;
+        let alice_bundle = p.a.create_prekey_bundle(&p.alice, 1_000)?;
+        assert_eq!(bob_bundle.version, 3);
+        assert_eq!(bob_bundle.kem_public.len(), 2 * KEM_PUBLIC_BYTES);
+        assert_eq!(kem_rows(&p.b)?, 1);
+        let (ac, bc) = (p.alice.contact_card()?, p.bob.contact_card()?);
+        let first =
+            p.a.queue_outgoing(&p.alice, &bc, &bob_bundle, "hello bob", 1_100)?;
+        assert!(matches!(first.olm_message, OlmMessage::PreKey(_)));
+        assert_eq!(
+            first.kem_ciphertext.as_ref().unwrap().len(),
+            2 * KEM_CIPHERTEXT_BYTES
+        );
+        let (text, fresh) =
+            p.b.accept_incoming(&p.bob, &ac, &alice_bundle, &first, 1_200)?;
+        assert_eq!((text.as_str(), fresh), ("hello bob", true));
+        assert_eq!(kem_rows(&p.b)?, 0, "consumed KEM prekey is deleted");
+        let reply =
+            p.b.queue_outgoing(&p.bob, &ac, &alice_bundle, "hello alice", 1_300)?;
+        assert!(matches!(reply.olm_message, OlmMessage::Normal(_)));
+        assert!(reply.kem_ciphertext.is_none());
+        let (text, _) =
+            p.a.accept_incoming(&p.alice, &bc, &bob_bundle, &reply, 1_400)?;
+        assert_eq!(text, "hello alice");
+        let again =
+            p.a.queue_outgoing(&p.alice, &bc, &bob_bundle, "second", 1_500)?;
+        assert!(matches!(again.olm_message, OlmMessage::Normal(_)));
+        assert!(again.kem_ciphertext.is_none());
+        // The KEM ciphertext is bound into the packet hash used by receipts.
+        let mut other = first.clone();
+        let mut ct = other.kem_ciphertext.take().unwrap();
+        ct.replace_range(0..2, if &ct[0..2] == "00" { "01" } else { "00" });
+        other.kem_ciphertext = Some(ct);
+        assert_ne!(first.sha256()?, other.sha256()?);
+        Ok(())
+    }
+
+    #[test]
+    fn tampered_kem_ciphertext_fails_and_does_not_burn_the_prekey() -> Result<()> {
+        let mut p = pair()?;
+        let bob_bundle = p.b.create_prekey_bundle(&p.bob, 1_000)?;
+        let alice_bundle = p.a.create_prekey_bundle(&p.alice, 1_000)?;
+        let (ac, bc) = (p.alice.contact_card()?, p.bob.contact_card()?);
+        let genuine =
+            p.a.queue_outgoing(&p.alice, &bc, &bob_bundle, "hi", 1_100)?;
+        let mut tampered = genuine.clone();
+        let mut ct = tampered.kem_ciphertext.take().unwrap();
+        ct.replace_range(100..102, if &ct[100..102] == "00" { "01" } else { "00" });
+        tampered.kem_ciphertext = Some(ct);
+        assert!(p
+            .b
+            .accept_incoming(&p.bob, &ac, &alice_bundle, &tampered, 1_200)
+            .is_err());
+        assert_eq!(kem_rows(&p.b)?, 1, "KEM row survives a tampered ciphertext");
+        let (text, _) =
+            p.b.accept_incoming(&p.bob, &ac, &alice_bundle, &genuine, 1_300)?;
+        assert_eq!(text, "hi");
+        assert_eq!(kem_rows(&p.b)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_with_swapped_kem_public_fails_signature() -> Result<()> {
+        let mut p = pair()?;
+        let one = p.b.create_prekey_bundle(&p.bob, 1_000)?;
+        let two = p.b.create_prekey_bundle(&p.bob, 1_001)?;
+        let bc = p.bob.contact_card()?;
+        one.verify(&bc, 1_100)?;
+        let mut swapped = one.clone();
+        swapped.kem_public = two.kem_public.clone();
+        assert!(swapped.verify(&bc, 1_100).is_err());
+        let mut bad_len = one.clone();
+        bad_len.kem_public.truncate(100);
+        assert!(bad_len.verify(&bc, 1_100).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn v2_bundle_or_bundle_without_kem_public_is_rejected() -> Result<()> {
+        let mut p = pair()?;
+        let bundle = p.b.create_prekey_bundle(&p.bob, 1_000)?;
+        let bc = p.bob.contact_card()?;
+        let mut v: serde_json::Value = serde_json::to_value(&bundle)?;
+        v.as_object_mut().unwrap().remove("kem_public");
+        assert!(serde_json::from_value::<SignedPrekeyBundle>(v.clone()).is_err());
+        v["version"] = 2.into();
+        assert!(serde_json::from_value::<SignedPrekeyBundle>(v).is_err());
+        let mut v2 = bundle.clone();
+        v2.version = 2;
+        assert!(v2.verify(&bc, 1_100).is_err());
+        // A cached pre-v3 bundle must not wedge import of a new one.
+        let legacy = r#"{"version":2,"peer_id":"x"}"#;
+        assert!(is_legacy_bundle_json(legacy));
+        Ok(())
+    }
+
+    #[test]
+    fn export_rotates_when_current_bundle_has_no_kem_row() -> Result<()> {
+        let mut p = pair()?;
+        let (first, rotated) = p.b.export_prekey_bundle(&p.bob, 1_000, false)?;
+        assert!(rotated);
+        let (same, rotated) = p.b.export_prekey_bundle(&p.bob, 1_001, false)?;
+        assert!(!rotated);
+        assert_eq!(same.kem_public, first.kem_public);
+        p.b.db.execute("DELETE FROM ratchet_kem_prekeys", [])?;
+        let (next, rotated) = p.b.export_prekey_bundle(&p.bob, 1_002, false)?;
+        assert!(rotated);
+        assert_ne!(next.kem_public, first.kem_public);
+        Ok(())
+    }
+
+    #[test]
+    fn kem_ciphertext_presence_must_match_message_type() -> Result<()> {
+        let mut p = pair()?;
+        let bob_bundle = p.b.create_prekey_bundle(&p.bob, 1_000)?;
+        let alice_bundle = p.a.create_prekey_bundle(&p.alice, 1_000)?;
+        let (ac, bc) = (p.alice.contact_card()?, p.bob.contact_card()?);
+        let first =
+            p.a.queue_outgoing(&p.alice, &bc, &bob_bundle, "hi", 1_100)?;
+        let mut none = first.clone();
+        none.kem_ciphertext = None;
+        assert!(none.sha256().is_err());
+        assert!(p
+            .b
+            .accept_incoming(&p.bob, &ac, &alice_bundle, &none, 1_200)
+            .is_err());
+        let mut short = first.clone();
+        short.kem_ciphertext = Some("00".repeat(10));
+        assert!(short.sha256().is_err());
+        p.b.accept_incoming(&p.bob, &ac, &alice_bundle, &first, 1_300)?;
+        let reply =
+            p.b.queue_outgoing(&p.bob, &ac, &alice_bundle, "yo", 1_400)?;
+        let mut with_ct = reply.clone();
+        with_ct.kem_ciphertext = first.kem_ciphertext.clone();
+        assert!(with_ct.sha256().is_err());
+        assert!(p
+            .a
+            .accept_incoming(&p.alice, &bc, &bob_bundle, &with_ct, 1_500)
+            .is_err());
+        reply.sha256()?;
+        Ok(())
+    }
+
+    #[test]
+    fn two_prekey_messages_before_any_reply_both_decrypt() -> Result<()> {
+        let mut p = pair()?;
+        let bob_bundle = p.b.create_prekey_bundle(&p.bob, 1_000)?;
+        let alice_bundle = p.a.create_prekey_bundle(&p.alice, 1_000)?;
+        let (ac, bc) = (p.alice.contact_card()?, p.bob.contact_card()?);
+        let m1 =
+            p.a.queue_outgoing(&p.alice, &bc, &bob_bundle, "one", 1_100)?;
+        let m2 =
+            p.a.queue_outgoing(&p.alice, &bc, &bob_bundle, "two", 1_101)?;
+        assert!(matches!(m2.olm_message, OlmMessage::PreKey(_)));
+        assert_eq!(m1.kem_ciphertext, m2.kem_ciphertext);
+        // Delivered out of order: the second arrives first.
+        assert_eq!(
+            p.b.accept_incoming(&p.bob, &ac, &alice_bundle, &m2, 1_200)?
+                .0,
+            "two"
+        );
+        assert_eq!(
+            p.b.accept_incoming(&p.bob, &ac, &alice_bundle, &m1, 1_201)?
+                .0,
+            "one"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn older_retained_prekey_still_works() -> Result<()> {
+        let mut p = pair()?;
+        let first = p.b.create_prekey_bundle(&p.bob, 1_000)?;
+        let _second = p.b.create_prekey_bundle(&p.bob, 2_000)?;
+        assert_eq!(kem_rows(&p.b)?, 2);
+        let alice_bundle = p.a.create_prekey_bundle(&p.alice, 1_000)?;
+        let (ac, bc) = (p.alice.contact_card()?, p.bob.contact_card()?);
+        let packet =
+            p.a.queue_outgoing(&p.alice, &bc, &first, "via older key", 2_100)?;
+        let (text, _) =
+            p.b.accept_incoming(&p.bob, &ac, &alice_bundle, &packet, 2_200)?;
+        assert_eq!(text, "via older key");
+        assert_eq!(
+            kem_rows(&p.b)?,
+            1,
+            "only the consumed key's KEM row is gone"
+        );
         Ok(())
     }
 }

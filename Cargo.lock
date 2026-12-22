@@ -144,6 +144,9 @@ dependencies = [
  "aether-storage",
  "anyhow",
  "hex",
+ "hkdf 0.12.4",
+ "libcrux-ml-kem",
+ "rand_core 0.6.4",
  "rusqlite",
  "serde",
  "serde_json",
@@ -151,6 +154,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "vodozemac",
+ "zeroize",
 ]
 
 [[package]]
@@ -2416,8 +2420,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vodozemac"
 version = "0.11.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cafdb6875115a436251b280d741286a9cec7fc4daab0588ea26481dd8e2bab2f"
 dependencies = [
  "aes",
  "arrayvec",

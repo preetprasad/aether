@@ -1,3 +1,4 @@
+// Modified for Aether (PQXDH hybrid): adds create_outbound_session_pq / create_inbound_session_pq (extra ML-KEM secret in the root HKDF).
 // Copyright 2021 Damir Jelić, Denis Kasak
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -196,15 +197,51 @@ impl Account {
         identity_key: Curve25519PublicKey,
         one_time_key: Curve25519PublicKey,
     ) -> Result<Session, SessionCreationError> {
+        self.create_outbound_session_inner(session_config, identity_key, one_time_key, None)
+    }
+
+    /// Aether: like [`Account::create_outbound_session`] but mixes a 32-byte
+    /// post-quantum (ML-KEM) secret into the root key derivation.
+    pub fn create_outbound_session_pq(
+        &self,
+        session_config: SessionConfig,
+        identity_key: Curve25519PublicKey,
+        one_time_key: Curve25519PublicKey,
+        pq_secret: &[u8; 32],
+    ) -> Result<Session, SessionCreationError> {
+        self.create_outbound_session_inner(
+            session_config,
+            identity_key,
+            one_time_key,
+            Some(pq_secret),
+        )
+    }
+
+    fn create_outbound_session_inner(
+        &self,
+        session_config: SessionConfig,
+        identity_key: Curve25519PublicKey,
+        one_time_key: Curve25519PublicKey,
+        pq_secret: Option<&[u8; 32]>,
+    ) -> Result<Session, SessionCreationError> {
         let base_key = Curve25519SecretKey::new();
         let public_base_key = Curve25519PublicKey::from(&base_key);
 
-        let shared_secret = Shared3DHSecret::new(
-            self.diffie_hellman_key.secret_key(),
-            &base_key,
-            &identity_key,
-            &one_time_key,
-        )
+        let shared_secret = match pq_secret {
+            None => Shared3DHSecret::new(
+                self.diffie_hellman_key.secret_key(),
+                &base_key,
+                &identity_key,
+                &one_time_key,
+            ),
+            Some(pq) => Shared3DHSecret::new_pq(
+                self.diffie_hellman_key.secret_key(),
+                &base_key,
+                &identity_key,
+                &one_time_key,
+                pq,
+            ),
+        }
         .ok_or(SessionCreationError::NonContributoryKey)?;
 
         let session_keys = SessionKeys {
@@ -254,6 +291,39 @@ impl Account {
         their_identity_key: Curve25519PublicKey,
         pre_key_message: &PreKeyMessage,
     ) -> Result<InboundCreationResult, SessionCreationError> {
+        self.create_inbound_session_inner(
+            expected_config,
+            their_identity_key,
+            pre_key_message,
+            None,
+        )
+    }
+
+    /// Aether: like [`Account::create_inbound_session`] but mixes a 32-byte
+    /// post-quantum (ML-KEM) secret into the root key derivation. The one-time
+    /// key is removed only after the first message decrypts.
+    pub fn create_inbound_session_pq(
+        &mut self,
+        expected_config: SessionConfig,
+        their_identity_key: Curve25519PublicKey,
+        pre_key_message: &PreKeyMessage,
+        pq_secret: &[u8; 32],
+    ) -> Result<InboundCreationResult, SessionCreationError> {
+        self.create_inbound_session_inner(
+            expected_config,
+            their_identity_key,
+            pre_key_message,
+            Some(pq_secret),
+        )
+    }
+
+    fn create_inbound_session_inner(
+        &mut self,
+        expected_config: SessionConfig,
+        their_identity_key: Curve25519PublicKey,
+        pre_key_message: &PreKeyMessage,
+        pq_secret: Option<&[u8; 32]>,
+    ) -> Result<InboundCreationResult, SessionCreationError> {
         if their_identity_key != pre_key_message.identity_key() {
             Err(SessionCreationError::MismatchedIdentityKey(
                 their_identity_key,
@@ -287,12 +357,21 @@ impl Account {
                 .ok_or(SessionCreationError::MissingOneTimeKey(public_otk))?;
 
             // Construct a 3DH shared secret from the various curve25519 keys.
-            let shared_secret = RemoteShared3DHSecret::new(
-                self.diffie_hellman_key.secret_key(),
-                private_otk,
-                &pre_key_message.identity_key(),
-                &pre_key_message.base_key(),
-            )
+            let shared_secret = match pq_secret {
+                None => RemoteShared3DHSecret::new(
+                    self.diffie_hellman_key.secret_key(),
+                    private_otk,
+                    &pre_key_message.identity_key(),
+                    &pre_key_message.base_key(),
+                ),
+                Some(pq) => RemoteShared3DHSecret::new_pq(
+                    self.diffie_hellman_key.secret_key(),
+                    private_otk,
+                    &pre_key_message.identity_key(),
+                    &pre_key_message.base_key(),
+                    pq,
+                ),
+            }
             .ok_or(SessionCreationError::NonContributoryKey)?;
 
             // These will be used to uniquely identify the Session.
@@ -1196,6 +1275,50 @@ mod test {
     #[cfg(feature = "experimental-session-config")]
     fn vodozemac_vodozemac_communication_session_config_v2() -> Result<()> {
         vodozemac_vodozemac_communication(SessionConfig::version_2())
+    }
+
+    #[test]
+    fn pq_session_roundtrip_and_wrong_secret_keeps_otk() -> Result<()> {
+        let alice = Account::new();
+        let mut bob = Account::new();
+        bob.generate_one_time_keys(1);
+        let otk = *bob.one_time_keys().values().next().unwrap();
+        let pq = [9u8; 32];
+
+        let mut a = alice.create_outbound_session_pq(
+            SessionConfig::version_1(),
+            bob.curve25519_key(),
+            otk,
+            &pq,
+        )?;
+        let OlmMessage::PreKey(m) = a.encrypt("hi")? else { bail!("expected prekey") };
+
+        // Wrong / missing pq secret fails and must not burn the one-time key.
+        assert!(
+            bob.create_inbound_session_pq(
+                SessionConfig::version_1(),
+                alice.curve25519_key(),
+                &m,
+                &[1u8; 32]
+            )
+            .is_err()
+        );
+        assert!(
+            bob.create_inbound_session(SessionConfig::version_1(), alice.curve25519_key(), &m)
+                .is_err()
+        );
+        assert_eq!(bob.one_time_keys().len(), 1);
+
+        let r = bob.create_inbound_session_pq(
+            SessionConfig::version_1(),
+            alice.curve25519_key(),
+            &m,
+            &pq,
+        )?;
+        assert_eq!(r.plaintext, b"hi");
+        assert_eq!(r.session.session_id(), a.session_id());
+        assert!(bob.one_time_keys().is_empty());
+        Ok(())
     }
 
     #[test]

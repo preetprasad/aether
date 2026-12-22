@@ -178,8 +178,9 @@ Limits:
    contact.
 4. **Tor's own circuit crypto is classical.** This layer protects content inside the circuit
    only.
-5. This is **not PQXDH** and **not Signal's Triple Ratchet**: there is no PQ ratchet, only a
-   per-connection hybrid transport handshake.
+5. This transport layer is **not PQXDH** and **not Signal's Triple Ratchet**: it is a
+   per-connection hybrid handshake. The separate PQXDH-style Olm session setup is described in
+   `docs/PQXDH.md`; there is still no PQ ratchet.
 6. `libcrux-ml-kem` is formally verified by its authors and used by Signal, but is version
    0.0.13 and has **not been independently audited by us**. The Noise PSK construction is our
    own composition (standard Noise PSK modifiers with HKDF-derived PSKs); it has not been
